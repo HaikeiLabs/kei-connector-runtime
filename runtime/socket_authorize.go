@@ -448,14 +448,24 @@ func (l *LocalPDP) flushSession(id string) {
 		return
 	}
 	store := v.(*credrelease.Store)
-	store.Flush()
+	var sharedEntry *credentialCacheEntry
 	l.credentialCacheMu.Lock()
 	for key, entry := range l.credentialCache {
 		if entry.store == store {
+			sharedEntry = entry
 			delete(l.credentialCache, key)
 		}
 	}
 	l.credentialCacheMu.Unlock()
+	if sharedEntry != nil {
+		sharedEntry.mu.Lock()
+		sharedEntry.store.Flush()
+		sharedEntry.status = ""
+		sharedEntry.tokenDigest = [32]byte{}
+		sharedEntry.mu.Unlock()
+	} else {
+		store.Flush()
+	}
 	l.sessionCreds.Range(func(k, candidate any) bool {
 		if candidate.(*credrelease.Store) == store {
 			l.dropSessionCredentials(k.(string))
@@ -468,8 +478,17 @@ func (l *LocalPDP) flushSession(id string) {
 // installation/user cache deliberately survives idle session sweeps so the
 // next chat does not need another credential-release round trip.
 func (l *LocalPDP) dropSessionCredentials(id string) {
+	if value, ok := l.sessionCredentialEntries.LoadAndDelete(id); ok {
+		entry := value.(*credentialCacheEntry)
+		if !entry.shared {
+			entry.store.Flush()
+		}
+	} else if storeValue, ok := l.sessionCreds.Load(id); ok {
+		// Preserve the old flush guarantee for session stores attached directly
+		// by legacy callers that do not have a cache-entry record.
+		storeValue.(*credrelease.Store).Flush()
+	}
 	l.sessionCreds.Delete(id)
-	l.sessionCredentialEntries.Delete(id)
 	l.sessionCredentialStatuses.Delete(id)
 }
 
@@ -562,11 +581,19 @@ func (l *LocalPDP) flushCredentials() {
 	}
 	l.flushConnectorSecrets()
 	l.credentialCacheMu.Lock()
+	entries := make([]*credentialCacheEntry, 0, len(l.credentialCache))
 	for key, entry := range l.credentialCache {
-		entry.store.Flush()
+		entries = append(entries, entry)
 		delete(l.credentialCache, key)
 	}
 	l.credentialCacheMu.Unlock()
+	for _, entry := range entries {
+		entry.mu.Lock()
+		entry.store.Flush()
+		entry.status = ""
+		entry.tokenDigest = [32]byte{}
+		entry.mu.Unlock()
+	}
 	l.sessionCreds.Range(func(k, _ any) bool {
 		l.dropSessionCredentials(k.(string))
 		return true

@@ -20,6 +20,7 @@ type credentialCacheKey struct {
 
 type credentialCacheEntry struct {
 	store       *credrelease.Store
+	shared      bool // true when the store survives an individual chat's end
 	mu          sync.Mutex
 	tokenDigest [32]byte
 	status      string
@@ -51,7 +52,7 @@ func (l *LocalPDP) attachCredentialStore(id string, subject pdp.Subject) {
 		}
 		entry = l.credentialCache[key]
 		if entry == nil {
-			entry = &credentialCacheEntry{store: store}
+			entry = &credentialCacheEntry{store: store, shared: true}
 			l.credentialCache[key] = entry
 		}
 		l.credentialCacheMu.Unlock()
