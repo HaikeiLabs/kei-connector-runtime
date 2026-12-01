@@ -636,6 +636,46 @@ func TestSocketAuthorizeV2HarnessToolRequiresNamedSessionAndUsesToolPolicies(t *
 	}
 }
 
+func TestTokenlessOwnerFailedRefreshKeepsSessionForStaleButValidBundle(t *testing.T) {
+	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
+	now := time.Now().UTC()
+	cfg := testPolicyConfig{policyStateDir: t.TempDir(), token: "runtime-token"}
+	local := NewLocalPDP(cfg, nil)
+	defer local.Close()
+	local.SetTokenlessOwnerSession(true)
+	identity := &Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"), AgentID: "agent-fixture-0001"}
+	local.SetIdentity(identity)
+	var doc map[string]any
+	if err := json.Unmarshal(v2HarnessAuthorizationBundle(t, now), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["subject"] = map[string]any{"user_id": "user-alice", "email": "alice@example.test", "groups": []string{"members"}}
+	bundle, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := policybundle.OpenStore(cfg.PolicyStateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Activate(bundle, identity.ID, identity.OrgID, *identity.WorkspaceID, now); err != nil {
+		t.Fatal(err)
+	}
+	local.AfterSync(nil)
+	initialOwnerSession := local.ownerID
+	if initialOwnerSession == "" {
+		t.Fatal("initial owner session was not created")
+	}
+	staleSince := time.Now().UTC().Add(-10 * time.Minute)
+	if err := store.RefreshSucceeded(staleSince); err != nil {
+		t.Fatal(err)
+	}
+	local.AfterSync(fmt.Errorf("temporary policy refresh failure"))
+	if local.ownerID != initialOwnerSession || !local.Sessions.Exists(initialOwnerSession) || local.ownerUnavailable {
+		t.Fatalf("failed refresh replaced owner session with still-valid stale bundle: ownerID=%q sessions=%d unavailable=%v", local.ownerID, local.Sessions.Len(), local.ownerUnavailable)
+	}
+}
+
 func TestTokenlessOwnerSocketBindsVerifiedBundleSubjectAndKeepsSessionRoutesTokenOnly(t *testing.T) {
 	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
 	now := time.Now().UTC()
@@ -662,6 +702,18 @@ func TestTokenlessOwnerSocketBindsVerifiedBundleSubjectAndKeepsSessionRoutesToke
 		t.Fatal(err)
 	}
 	local.AfterSync(nil)
+	initialOwnerSession := local.ownerID
+	if initialOwnerSession == "" {
+		t.Fatal("initial owner session was not created")
+	}
+	local.AfterSync(fmt.Errorf("temporary policy refresh failure"))
+	if local.ownerID != initialOwnerSession || !local.Sessions.Exists(initialOwnerSession) {
+		t.Fatal("failed policy refresh replaced the live owner session")
+	}
+	local.AfterSync(nil)
+	if local.ownerID != initialOwnerSession || !local.Sessions.Exists(initialOwnerSession) {
+		t.Fatal("unchanged policy bundle replaced the live owner session")
+	}
 	local.SetCommandRunner(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
 	call := func(path, body string) *httptest.ResponseRecorder {

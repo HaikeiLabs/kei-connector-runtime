@@ -222,6 +222,7 @@ type LocalPDP struct {
 	closeOnce             sync.Once
 	ownerMu               sync.RWMutex
 	ownerID               string
+	ownerBundleDigest     string
 	tokenlessOwnerSession bool
 	ownerUnavailable      bool
 	// endHooks run after a named session detaches from the shared credential cache.
@@ -289,6 +290,12 @@ func (l *LocalPDP) reconcileOwnerSession() {
 		l.ownerMu.Unlock()
 		return
 	}
+	status, err := e.BundleStatus()
+	if err != nil {
+		// A transient status read must not invalidate a still-live owner session.
+		l.ownerMu.Unlock()
+		return
+	}
 	bundleSubject, ok := e.BundleInstallationSubject()
 	if !ok {
 		l.endOwnerSessionLocked()
@@ -297,8 +304,13 @@ func (l *LocalPDP) reconcileOwnerSession() {
 		l.ownerMu.Unlock()
 		return
 	}
-	// Recreate on every successful refresh so email/groups never outlive the
-	// currently verified installation subject.
+	if l.ownerID != "" && l.ownerBundleDigest == status.BundleDigest && l.Sessions.Exists(l.ownerID) {
+		l.ownerMu.Unlock()
+		return
+	}
+	// Replace the pinned owner session only when the verified bundle changes.
+	// Recreating it on every poll races with headerless socket requests that
+	// have already been bound to the previous owner session ID.
 	l.endOwnerSessionLocked()
 	// The owner session's policy principal comes from the installation subject.
 	// Credential release, when enabled, still requires user evidence: reuse a
@@ -316,11 +328,13 @@ func (l *LocalPDP) reconcileOwnerSession() {
 		return
 	}
 	l.ownerID = id
+	l.ownerBundleDigest = status.BundleDigest
 	l.ownerUnavailable = false
 	l.attachCredentialStore(id, sub)
 	if !l.Sessions.Exists(id) {
 		l.dropSessionCredentials(id)
 		l.ownerID = ""
+		l.ownerBundleDigest = ""
 		l.ownerUnavailable = true
 		l.releaseOwnerSecretsLocked()
 		l.ownerMu.Unlock()
@@ -340,6 +354,7 @@ func (l *LocalPDP) endOwnerSessionLocked() {
 		l.Sessions.EndID(l.ownerID)
 		l.ownerID = ""
 	}
+	l.ownerBundleDigest = ""
 }
 
 // releaseOwnerSecretsLocked releases the owner session's hold on the shared
@@ -692,7 +707,10 @@ func (l *LocalPDP) AfterSync(err error) {
 		l.ownerMu.Unlock()
 	}
 	if e != nil {
-		// Refresh/revocation is the freshness boundary for the owner session.
+		// Digest-based reconciliation preserves the live owner session after
+		// failed refreshes while its verified bundle remains usable. If the
+		// bundle expires or becomes invalid, it tears the owner session down and
+		// releases its secret-cache hold.
 		l.reconcileOwnerSession()
 		// Each session is reconciled on its own; only revoked ones flush.
 		for _, id := range e.ReconcileSessions() {
