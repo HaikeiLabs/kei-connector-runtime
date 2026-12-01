@@ -47,9 +47,10 @@ type resolver interface {
 	resolveConnector(ctx context.Context, subjectToken, connectorID, resource string) (heldConnectorToken, error)
 }
 
-// Store holds one session's connector credentials in the serve daemon's
-// memory. Load fetches them once at linked session start; Flush zeroes and
-// drops them at session end. Values reach code only through Use.
+// Store holds one subject's connector credentials in the serve daemon's
+// memory. The runtime controls its lifetime (session-scoped or shared across
+// chats); Flush zeroes and drops its values. Credentials reach code only
+// through Use callbacks.
 type Store struct {
 	client resolver
 
@@ -70,14 +71,15 @@ func NewStore(client *Client) *Store {
 	return &Store{client: client}
 }
 
-// NewSession returns a new, empty store on the same I11 client: one per
-// session, so sessions never share credentials.
+// NewSession returns a new, empty store using the same I11 client. Callers
+// choose whether to scope it to one session or share it for a longer-lived
+// subject cache.
 func (s *Store) NewSession() *Store {
 	return &Store{client: s.client}
 }
 
-// Load flushes any held credentials and makes the session's one I11 call
-// for subject (the session's user id) with subjectToken. On error the store
+// Load flushes any held credentials and makes one I11 call for subject
+// (the user's id) with subjectToken. On error the store
 // stays empty, and every Use denies until the next Load. A Flush during the
 // call discards its result.
 func (s *Store) Load(ctx context.Context, subject, subjectToken string) error {
@@ -92,7 +94,7 @@ func (s *Store) Load(ctx context.Context, subject, subjectToken string) error {
 	defer s.mu.Unlock()
 	if gen != s.gen {
 		zeroAll(res.tokens)
-		return errors.New("credrelease: session ended while loading credentials")
+		return errors.New("credrelease: credential store changed while loading")
 	}
 	if err != nil {
 		s.loadErr = err
@@ -120,7 +122,7 @@ func (s *Store) flushLocked() {
 	s.tokens, s.failures, s.subject, s.subjectToken, s.loadErr = nil, nil, "", "", nil
 }
 
-// Use runs fn with the session's credential for provider, if the held
+// Use runs fn with the store's credential for provider, if the held
 // credentials belong to subject; a caller passes the subject its decision was
 // made for, so a session that changed since then denies. The token is a copy
 // and fn must not retain or return it. If fn reports ErrProviderUnauthorized,

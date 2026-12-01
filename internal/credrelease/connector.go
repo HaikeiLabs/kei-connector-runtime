@@ -110,7 +110,46 @@ func (c *Client) resolveConnector(ctx context.Context, subjectToken, connectorID
 
 func connectorKey(connectorID, resource string) string { return connectorID + "|" + resource }
 
-// UseConnector runs fn with the session's credential for connectorID and
+// PrefetchConnector resolves one connector credential into the store without
+// exposing the token to a callback. It is idempotent while the held credential
+// remains cached and is intended for bound MCP credentials loaded at session
+// startup.
+func (s *Store) PrefetchConnector(ctx context.Context, subject, connectorID, resource string) error {
+	key := connectorKey(connectorID, resource)
+	s.mu.Lock()
+	if subject == "" || s.subject != subject || s.subjectToken == "" {
+		s.mu.Unlock()
+		return &DeniedError{Provider: connectorID, Reason: ReasonNoSession}
+	}
+	if _, ok := s.connectorTokens[key]; ok {
+		s.mu.Unlock()
+		return nil
+	}
+	gen, subjectToken := s.gen, s.subjectToken
+	s.mu.Unlock()
+
+	held, err := s.client.resolveConnector(ctx, subjectToken, connectorID, resource)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen || s.subject != subject || s.subjectToken != subjectToken {
+		zero(held.token)
+		return &DeniedError{Provider: connectorID, Reason: ReasonNoSession}
+	}
+	if s.connectorTokens == nil {
+		s.connectorTokens = map[string]heldConnectorToken{}
+	}
+	if _, exists := s.connectorTokens[key]; exists {
+		zero(held.token)
+		return nil
+	}
+	s.connectorTokens[key] = held
+	return nil
+}
+
+// UseConnector runs fn with the store's credential for connectorID and
 // resource, if the held session belongs to subject. The first use resolves
 // it through the bridge; later uses reuse it until DropConnector or Flush.
 // A failure (a *DeniedError with the bridge's reason, such as
