@@ -631,12 +631,11 @@ func (l *LocalPDP) AfterSync(err error) {
 		l.ownerMu.Unlock()
 	}
 	if e != nil {
-		// Failed refreshes do not change the verified owner subject and must
-		// not tear down the live session. Successful refreshes reconcile only
-		// when the bundle digest changes.
-		if err == nil {
-			l.reconcileOwnerSession()
-		}
+		// Digest-based reconciliation preserves the live owner session after
+		// failed refreshes while its bundle is still fresh. If the local bundle
+		// has become stale or invalid, it also tears the owner session down and
+		// releases its secret-cache hold.
+		l.reconcileOwnerSession()
 		// Each session is reconciled on its own; only revoked ones flush.
 		for _, id := range e.ReconcileSessions() {
 			l.flushSession(id)
