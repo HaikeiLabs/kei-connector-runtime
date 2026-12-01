@@ -41,6 +41,26 @@ type Identity struct {
 	// AgentID is the default agent assigned to this installation by whoami.
 	// It is trusted daemon identity, not caller-supplied request data.
 	AgentID string
+	// AgentIDs are all agents assigned to this installation by whoami. Explicit
+	// session selectors must match this trusted assignment set.
+	AgentIDs []string
+}
+
+// IsAgentAssigned reports whether agentID is the default or one of the
+// additional agents assigned to this runtime installation.
+func (i *Identity) IsAgentAssigned(agentID string) bool {
+	if i == nil || agentID == "" {
+		return false
+	}
+	if i.AgentID == agentID {
+		return true
+	}
+	for _, assigned := range i.AgentIDs {
+		if assigned == agentID {
+			return true
+		}
+	}
+	return false
 }
 
 // IdentityFunc is a function that resolves the runtime identity.

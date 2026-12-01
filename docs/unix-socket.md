@@ -155,10 +155,15 @@ The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
 `POST /v1/session:subjectToken` (see below). Session creation accepts only `kei.session/v2`;
 the legacy `kei.session/v1` request is rejected. GET or DELETE without
 `X-Kei-Session` returns `404 session_not_found`; the operations apply only to
-named sessions. `GET /v1/model-config` returns the runtime's
-assigned model profile — model, endpoint, and credential — as a config source;
-inference **never** goes through kei-proxy, and the harness calls the provider
-directly. Governed tool authorization — the PEP — uses the local PDP on the
+named sessions. `GET /v1/model-config` returns the selected assigned profile's
+agent ID, profile ID, model, endpoint, credential, and default flag. Optional
+`agent_id` selects an agent assigned to this runtime; without it, the runtime's
+default agent is used. Optional `profile_id` selects an active profile assigned
+to that agent; without it, that agent's default profile is used. A profile ID
+without an agent ID is checked against the runtime's default agent. The
+control plane validates both assignments, and invalid selections do not fall
+back. Inference **never** goes through kei-proxy, and the harness calls the
+provider directly. Governed tool authorization — the PEP — uses the local PDP on the
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize`
 is the only route that does not require a bearer token on the Unix socket;
 mode `0600` limits access to processes running as the proxy's OS user.
@@ -208,33 +213,37 @@ its own connector credentials, and nothing it holds is visible to another.
 
 - **Create:** `PUT /v1/session` with
   `{"schema":"kei.session/v2","source":"discord","external_id":"..."}` (or
-  `"source":"cli"`) answers `201`. A bound service principal instead uses
+  `"source":"cli"`) answers `201`. An optional host-controlled `agent_id` selects
+  an agent assigned to this runtime installation; if omitted, the default agent
+  is used. The runtime validates the selection against authenticated whoami
+  assignments and pins it to the session. Per-call agent fields cannot change it. A bound service principal instead uses
   exactly one typed selector: `{"schema":"kei.session/v2","service_principal_id":"<id>"}`
-  or `{"schema":"kei.session/v2","service_principal_name":"kei-bug-intake"}`.
-  Supplying both selectors is rejected. The runtime resolves the ID or name only
-  in the fresh bundle identity for its trusted agent; groups and the subject token
-  come from that identity. Caller-supplied
-  user, status, source, group, agent, enrollment, and token fields are rejected.
-  Missing, ambiguous, disabled, expired, or differently bound principals cannot
-  open a session. Names are resolved only among this runtime agent's bundle
-  identities; older bundles without `service_principal_name` still support the ID
-  selector. Principal audit records use `service_principal:<id>`. Principal
+  or `{"schema":"kei.session/v2","service_principal_name":"kei-bug-intake"}`;
+  either request may include the same optional `agent_id` selector. Supplying
+  both principal selectors is rejected. The runtime resolves the ID or
+  name only in the fresh bundle identity for the selected agent; groups and the
+  subject token come from that identity. Caller-supplied user, status, source,
+  group, enrollment, and token fields are rejected.
+  Unassigned agents and missing, ambiguous, disabled, expired, or differently
+  bound principals cannot open a session. Names are resolved only among the
+  selected agent's bundle identities; older bundles without
+  `service_principal_name` still support the ID selector. Principal audit records use `service_principal:<id>`. Principal
   credential release remains tool-bound and supports shared connections only.
   Both forms answer `201`:
 
   ```json
-  {"schema":"kei.session/v2","session_id":"ks_…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800}
+  {"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800}
   ```
 
   A principal session response identifies the typed subject without labeling it
-  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800}`.
+  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800}`.
   `session_id` is opaque and unguessable (`ks_` + 32 random bytes,
   base64url), held in daemon memory only.
 - **Use:** send `X-Kei-Session: <session_id>` on `POST /v1/authorize`,
   `/v1/credentials:release`, `/v1/commands:run`, and
-  `GET`/`DELETE /v1/session`. A decision uses only that session's subject and
-  credentials. A header, not a body field, so one mechanism works on every
-  route (the bodies reject unknown fields).
+  `GET`/`DELETE /v1/session`. A decision uses only that session's subject,
+  validated agent identity, and credentials. A header, not a body field, so one
+  mechanism works on every route (the bodies reject unknown fields).
 - **Fail closed:** an id that was never created, has ended or expired denies
   `session_not_found`: a `deny` decision on `/v1/authorize`, a deny on
   `commands:run`, `404` on `GET`/`DELETE`.

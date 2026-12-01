@@ -121,6 +121,7 @@ type socketCredentialReleaseCred struct {
 
 type socketSessionRequest struct {
 	Schema               string          `json:"schema"`
+	AgentID              string          `json:"agent_id,omitempty"`
 	ServicePrincipalID   string          `json:"service_principal_id,omitempty"`
 	ServicePrincipalName string          `json:"service_principal_name,omitempty"`
 	UserID               string          `json:"user_id,omitempty"`
@@ -581,6 +582,17 @@ func (l *LocalPDP) AuthorizeConnector(ctx context.Context, req pdp.Request) (pdp
 		}
 		return g, nil, ctx.Err()
 	}
+	trustedAgent := l.trustedAgentIDForSession(req.Session)
+	if req.AgentID != "" && req.AgentID != trustedAgent {
+		code, reason := pdp.ReasonCode("agent_mismatch"), "the request agent does not match the session's assigned agent"
+		if trustedAgent == "" {
+			code, reason = "agent_not_assigned", "the session has no assigned Kei agent"
+		}
+		return pdp.ConnectorGrant{Decision: pdp.Decision{ReasonCode: code, DenySource: "identity", Reason: reason, BundleState: "ready"}}, id, ctx.Err()
+	}
+	if trustedAgent != "" {
+		req.AgentID = trustedAgent
+	}
 	g, err := e.EvaluateConnector(ctx, req)
 	return g, id, err
 }
@@ -884,6 +896,11 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l.refreshIdentityForBundle(r.Context())
+	selectedAgentID, assigned := l.resolveSessionAgent(req.AgentID)
+	if !assigned {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "the selected agent is unavailable or not assigned to this runtime installation")
+		return
+	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(body, &fields)
 	_, hasPrincipalID := fields["service_principal_id"]
@@ -893,7 +910,7 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "exactly one non-empty service-principal selector is required")
 			return
 		}
-		for _, forbidden := range []string{"user_id", "email", "status", "source", "external_id", "enrollment", "groups", "subject_token", "agent_id"} {
+		for _, forbidden := range []string{"user_id", "email", "status", "source", "external_id", "enrollment", "groups", "subject_token"} {
 			if _, supplied := fields[forbidden]; supplied {
 				writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "principal sessions do not accept caller-supplied identity fields")
 				return
@@ -903,24 +920,23 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "service principals require a kei.session/v2 request")
 			return
 		}
-		identity := l.identity.Load()
 		e := l.evaluator.Load()
-		if identity == nil || identity.AgentID == "" || e == nil {
+		if selectedAgentID == "" || e == nil {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "the trusted agent identity is unavailable")
 			return
 		}
 		var principal policybundle.ServicePrincipalIdentity
 		var ok bool
 		if hasPrincipalID {
-			principal, ok = e.BundleServicePrincipalIdentity(req.ServicePrincipalID, identity.AgentID)
+			principal, ok = e.BundleServicePrincipalIdentity(req.ServicePrincipalID, selectedAgentID)
 		} else {
-			principal, ok = e.BundleServicePrincipalIdentityByName(req.ServicePrincipalName, identity.AgentID)
+			principal, ok = e.BundleServicePrincipalIdentityByName(req.ServicePrincipalName, selectedAgentID)
 		}
 		if !ok {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "service principal is missing, disabled, expired, or not bound to this agent")
 			return
 		}
-		sub := pdp.Subject{SubjectKind: "service_principal", UserID: principal.ServicePrincipalID, Groups: principal.Groups, Status: pdp.StatusLinked, Source: "cli", Token: principal.SubjectToken}
+		sub := pdp.Subject{AgentID: selectedAgentID, SubjectKind: "service_principal", UserID: principal.ServicePrincipalID, Groups: principal.Groups, Status: pdp.StatusLinked, Source: "cli", Token: principal.SubjectToken}
 		id, err := l.Sessions.Create(sub)
 		if err != nil {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", err.Error())
@@ -931,7 +947,7 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		l.prefetchSharedSecrets(r.Context(), id)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, ServicePrincipalID: principal.ServicePrincipalID, SubjectType: "service_principal", CredentialStatus: credentialStatus, IdleTTLSeconds: l.idleTTLSeconds()})
+		_ = json.NewEncoder(w).Encode(socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, ServicePrincipalID: principal.ServicePrincipalID, SubjectType: "service_principal", CredentialStatus: credentialStatus, IdleTTLSeconds: l.idleTTLSeconds()})
 		return
 	}
 	if req.UserID != "" || req.Email != "" || req.Status != "" || len(req.Enrollment) > 0 {
@@ -972,6 +988,7 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			sub = resolveBundleSubject(e, req.Source, req.ExternalID)
 		}
 	}
+	sub.AgentID = selectedAgentID
 	id, err := l.Sessions.Create(sub)
 	if err != nil {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_session", err.Error())
@@ -983,9 +1000,20 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(socketSessionResponse{
-		Schema: sessionSchemaV2, SessionID: id, UserID: sub.UserID, Status: string(sub.Status),
+		Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, UserID: sub.UserID, Status: string(sub.Status),
 		IdleTTLSeconds: l.idleTTLSeconds(), CredentialStatus: credentialStatus,
 	})
+}
+
+func (l *LocalPDP) resolveSessionAgent(requested string) (string, bool) {
+	identity := l.identity.Load()
+	if requested != "" {
+		return requested, identity != nil && identity.IsAgentAssigned(requested)
+	}
+	if identity == nil {
+		return "", true
+	}
+	return identity.AgentID, true
 }
 
 // resolveBundleSubject looks up (source, external_id) in the evaluator's
@@ -1009,6 +1037,7 @@ func resolveBundleSubject(e *pdp.Evaluator, source, externalID string) pdp.Subje
 type socketSessionResponse struct {
 	Schema             string `json:"schema"`
 	SessionID          string `json:"session_id,omitempty"`
+	AgentID            string `json:"agent_id,omitempty"`
 	UserID             string `json:"user_id,omitempty"`
 	ServicePrincipalID string `json:"service_principal_id,omitempty"`
 	SubjectType        string `json:"subject_type,omitempty"`
@@ -1024,7 +1053,7 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		writeRuntimeError(w, http.StatusNotFound, string(pdp.ReasonSessionNotFound), "the session does not exist or has ended")
 		return
 	}
-	resp := socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, IdleTTLSeconds: l.idleTTLSeconds()}
+	resp := socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: subject.AgentID, IdleTTLSeconds: l.idleTTLSeconds()}
 	if status, ok := l.sessionCredentialStatuses.Load(id); ok {
 		resp.CredentialStatus = status.(string)
 	}
@@ -1098,9 +1127,9 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 	if l.emit != nil {
 		auditReq := req
 		if auditTrustedAgent {
-			// The request's AgentID is untrusted. Record the same assigned
-			// default identity used for the policy decision.
-			auditReq.AgentID = l.trustedAgentID()
+			// The request's AgentID is untrusted. Record the session-bound
+			// identity used for the policy decision.
+			auditReq.AgentID = l.trustedAgentIDForSession(sessionID)
 		}
 		data := l.decisionEventJSONWithUnmatched(auditReq, sessionID, d, "", unmatched)
 		l.emit(data)
@@ -1232,7 +1261,7 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 	if l.emit != nil {
 		auditReq := req
 		if auditTrustedAgent {
-			auditReq.AgentID = l.trustedAgentID()
+			auditReq.AgentID = l.trustedAgentIDForSession(sessionID)
 		}
 		// The record is the decision the caller got: a policy allow whose
 		// release failed is the deny with the release reason. credential_kind
@@ -1416,7 +1445,7 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 	}
 	e := socketDecisionEvent{
 		SpanID: spanID, InvokedAt: time.Now().UTC().Format(time.RFC3339Nano), DelegationDepth: req.DelegationDepth,
-		AgentID: req.AgentID, Framework: req.Framework, ToolName: toolName, ResourcesTouched: []string{},
+		AgentID: l.trustedAgentIDForSession(sessionID), Framework: req.Framework, ToolName: toolName, ResourcesTouched: []string{},
 		Decision: "deny", BundleState: d.BundleState, DenySource: d.DenySource, ReasonCode: string(d.ReasonCode),
 		SyntaxCode: authorizeSyntaxCode(d), CredentialKind: credentialKind,
 	}

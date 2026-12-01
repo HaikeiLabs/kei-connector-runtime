@@ -34,6 +34,9 @@ const (
 // groups a decision matches on are the ones the verified bundle holds for
 // that principal (B-20).
 type Subject struct {
+	// AgentID is the trusted Kei agent selected for this session. It is set
+	// only after the runtime validates the selector against its installation.
+	AgentID string
 	// SubjectKind is the typed security-principal kind recorded in audit.
 	// Empty is the legacy user kind; principal sessions set service_principal.
 	SubjectKind string

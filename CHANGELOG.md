@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added: bind the selected agent to a named socket session
+
+`PUT /v1/session` accepts an optional host-selected `agent_id`, validates it
+against the authenticated installation assignment set, returns the resolved
+agent ID, and pins it to the session. Authorization, connector plans, credential
+release, and their audit attribution use that session-bound agent; per-call
+agent fields cannot switch it. Omitting the selector retains the runtime default.
+
+### Added: resolved agent/profile identity in `/v1/model-config`
+
+The credential-bearing local model config now includes the selected profile's
+`agent_id`, `profile_id`, and `is_default` fields alongside the existing model,
+endpoint, and credential. The runtime API remains responsible for validating
+that the selected agent and profile are assigned to the installation.
+
 ### Added: connector `connection` and `base_url` in `GET /v1/agent-config`
 
 kei-connector-contracts v0.18.0 → v0.21.1. The v2 bundle connector descriptor

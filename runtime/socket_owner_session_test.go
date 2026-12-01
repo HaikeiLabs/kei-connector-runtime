@@ -990,6 +990,11 @@ func v2AgentBoundHarnessBundle(t *testing.T, now time.Time) []byte {
 			"selector": map[string]any{"source_principal": "agent:agent-fixture-0001", "source": "discord", "tool": "github.read_repo"},
 		},
 		map[string]any{
+			"policy_id": "agent-second-policy", "name": "second assigned agent", "effect": "permit", "priority": 20,
+			"scope":    map[string]any{"org_id": "org-fixture-0001", "workspace_id": "ws-fixture-0001", "agent_id": "agent-fixture-0002"},
+			"selector": map[string]any{"source_principal": "agent:agent-fixture-0002", "source": "discord", "tool": "github.read_repo"},
+		},
+		map[string]any{
 			"policy_id": "person-policy", "name": "person", "effect": "permit", "priority": 10,
 			"scope":    map[string]any{"org_id": "org-fixture-0001", "workspace_id": "ws-fixture-0001", "agent_id": nil},
 			"selector": map[string]any{"source_principal": "user:user-alice", "source": "discord", "tool": "github.read_repo"},
@@ -1002,11 +1007,9 @@ func v2AgentBoundHarnessBundle(t *testing.T, now time.Time) []byte {
 	return raw
 }
 
-// The daemon's trusted identity carries one agent: the installation's default
-// (whoami agent_id, or the single is_default assignment). A v2 harness tool is
-// decided for that agent. The request's agent_id is only checked against it:
-// any other agent, including another agent assigned to the installation, is
-// denied as agent_mismatch rather than trusted.
+// The daemon validates each named session's selected agent against the runtime
+// installation assignments. Per-call request agent IDs never select identity:
+// the session-bound agent drives policy and audit, with mismatches denied.
 func TestSocketAuthorizeV2HarnessToolResolvesAgentFromTrustedIdentity(t *testing.T) {
 	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
 	tests := []struct {
@@ -1020,7 +1023,7 @@ func TestSocketAuthorizeV2HarnessToolResolvesAgentFromTrustedIdentity(t *testing
 	}{
 		{name: "agent-bound permit allows with no request agent", defaultAgent: "agent-fixture-0001", wantDecision: "permit", wantPolicy: "agent-bound-policy", wantAuditAgent: "agent-fixture-0001"},
 		{name: "request agent equal to trusted default is accepted", defaultAgent: "agent-fixture-0001", requestAgent: "agent-fixture-0001", wantDecision: "permit", wantPolicy: "agent-bound-policy", wantAuditAgent: "agent-fixture-0001"},
-		{name: "request agent other than trusted default is denied as agent mismatch", defaultAgent: "agent-fixture-0001", requestAgent: "agent-other-0002", wantDecision: "deny", wantReason: "agent_mismatch", wantAuditAgent: "agent-fixture-0001"},
+		{name: "request agent other than trusted default is denied", defaultAgent: "agent-fixture-0001", requestAgent: "agent-other-0002", wantDecision: "deny", wantReason: "agent_mismatch", wantAuditAgent: "agent-fixture-0001"},
 		{name: "request agent with no trusted default is denied as agent not assigned", requestAgent: "agent-fixture-0001", wantDecision: "deny", wantReason: "agent_not_assigned"},
 		{name: "person-sourced permit is denied when no trusted default agent", wantDecision: "deny", wantReason: "agent_not_assigned"},
 	}
@@ -1065,6 +1068,71 @@ func TestSocketAuthorizeV2HarnessToolResolvesAgentFromTrustedIdentity(t *testing
 				t.Fatalf("audit agent_id=%q want %q event=%s", audit.AgentID, tt.wantAuditAgent, auditEvent)
 			}
 		})
+	}
+}
+
+func TestSocketAuthorizeUsesAssignedAgentPinnedToSession(t *testing.T) {
+	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
+	now := time.Now().UTC()
+	cfg := testPolicyConfig{policyStateDir: t.TempDir(), token: "runtime-token"}
+	var auditEvent json.RawMessage
+	local := NewLocalPDP(cfg, func(event json.RawMessage) { auditEvent = append(json.RawMessage(nil), event...) })
+	identity := &Identity{
+		ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"),
+		AgentID: "agent-fixture-0001", AgentIDs: []string{"agent-fixture-0001", "agent-fixture-0002"},
+	}
+	local.SetIdentity(identity)
+	store, err := policybundle.OpenStore(cfg.PolicyStateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Activate(v2AgentBoundHarnessBundle(t, now), identity.ID, identity.OrgID, *identity.WorkspaceID, now); err != nil {
+		t.Fatal(err)
+	}
+	h := local.NewHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+
+	invalid := httptest.NewRecorder()
+	h.ServeHTTP(invalid, httptest.NewRequest(http.MethodPut, "/v1/session", strings.NewReader(`{"schema":"kei.session/v2","source":"discord","external_id":"discord-user-1","agent_id":"agent-unassigned"}`)))
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("unassigned session agent status=%d body=%s", invalid.Code, invalid.Body.String())
+	}
+
+	put := httptest.NewRecorder()
+	h.ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/v1/session", strings.NewReader(`{"schema":"kei.session/v2","source":"discord","external_id":"discord-user-1","agent_id":"agent-fixture-0002"}`)))
+	var sessionResponse socketSessionResponse
+	if put.Code != http.StatusCreated || json.Unmarshal(put.Body.Bytes(), &sessionResponse) != nil || sessionResponse.AgentID != "agent-fixture-0002" {
+		t.Fatalf("selected session status=%d response=%s", put.Code, put.Body.String())
+	}
+
+	// A call with no agent field is authorized under the selected agent.
+	body := `{"schema":"kei.authorize-request/v1","tool":"github.read_repo","framework":"discord"}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/authorize", strings.NewReader(body))
+	withSessionHeader(req, sessionResponse.SessionID)
+	h.ServeHTTP(rec, req)
+	var response socketAuthorizeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != http.StatusOK || response.Decision != "permit" || response.PolicyID != "agent-second-policy" {
+		t.Fatalf("status=%d response=%+v err=%v body=%s", rec.Code, response, err, rec.Body.String())
+	}
+	var audit struct {
+		AgentID string `json:"agent_id"`
+	}
+	if err := json.Unmarshal(auditEvent, &audit); err != nil || audit.AgentID != "agent-fixture-0002" {
+		t.Fatalf("audit agent_id=%q want selected session agent event=%s", audit.AgentID, auditEvent)
+	}
+
+	// A forged per-call agent does not switch identity; it is denied and the
+	// audit still attributes the attempt to the session-bound selected agent.
+	body = `{"schema":"kei.authorize-request/v1","tool":"github.read_repo","framework":"discord","agent_id":"agent-fixture-0001"}`
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/authorize", strings.NewReader(body))
+	withSessionHeader(req, sessionResponse.SessionID)
+	h.ServeHTTP(rec, req)
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Decision != "deny" || response.ReasonCode != "agent_mismatch" {
+		t.Fatalf("forged agent status=%d response=%+v err=%v", rec.Code, response, err)
+	}
+	if err := json.Unmarshal(auditEvent, &audit); err != nil || audit.AgentID != "agent-fixture-0002" {
+		t.Fatalf("forged attempt audit agent_id=%q want selected session agent event=%s", audit.AgentID, auditEvent)
 	}
 }
 

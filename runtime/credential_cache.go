@@ -167,7 +167,14 @@ func retryCredentialLoad(ctx context.Context, load func() error) error {
 func (l *LocalPDP) prefetchBoundMCPCredentials(ctx context.Context, store *credrelease.Store, subject pdp.Subject) error {
 	identity := l.identity.Load()
 	evaluator := l.evaluator.Load()
-	if identity == nil || identity.AgentID == "" || evaluator == nil {
+	if identity == nil || evaluator == nil {
+		return nil
+	}
+	agentID := subject.AgentID
+	if agentID == "" {
+		agentID = identity.AgentID
+	}
+	if agentID == "" {
 		return nil
 	}
 	verified, ok := evaluator.Bundle()
@@ -176,7 +183,7 @@ func (l *LocalPDP) prefetchBoundMCPCredentials(ctx context.Context, store *credr
 	}
 	var firstErr error
 	for _, connector := range verified.Connectors() {
-		if connector.Kind != "mcp" || connector.MCP == nil || connector.CredentialSource != "oauth" || !verified.AgentBoundToConnector(identity.AgentID, connector.ID) {
+		if connector.Kind != "mcp" || connector.MCP == nil || connector.CredentialSource != "oauth" || !verified.AgentBoundToConnector(agentID, connector.ID) {
 			continue
 		}
 		resource, canonicalErr := canonical.Resource(connector.MCP.URL)

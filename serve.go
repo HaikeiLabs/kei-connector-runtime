@@ -419,10 +419,9 @@ func (h *runtimeHTTPHandler) handleHealth(w http.ResponseWriter, r *http.Request
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-// handleModelConfig serves GET /v1/model-config (HAI-671): returns the runtime's
-// assigned model profile as a config source for the harness. The Unix-socket
-// handler applies auth before reaching this method; on the external TCP listener
-// this path requires runtime-token auth.
+// handleModelProfiles serves GET /v1/model-profiles with active assigned
+// profile metadata for the selected agent. The Unix-socket handler applies
+// auth before reaching this method; TCP requires runtime-token auth.
 func (h *runtimeHTTPHandler) handleModelProfiles(w http.ResponseWriter, r *http.Request) {
 	if err := h.runtimeConfigError(); err != nil {
 		writeRuntimeError(w, http.StatusServiceUnavailable, "runtime_not_configured", err.Error())
@@ -467,6 +466,10 @@ func (h *runtimeHTTPHandler) handleModels(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleModelConfig serves GET /v1/model-config (HAI-671): returns the selected
+// assigned profile and its agent/profile identity as a config source for the
+// harness. The Unix-socket handler applies auth before reaching this method;
+// TCP requires runtime-token auth.
 func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Request) {
 	if err := h.runtimeConfigError(); err != nil {
 		writeRuntimeError(w, http.StatusServiceUnavailable, "runtime_not_configured", err.Error())
@@ -517,6 +520,8 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]any{
+		"agent_id":   profile.AgentID,
+		"profile_id": profile.ProfileID,
 		"model":      profile.DefaultModel,
 		"endpoint":   profile.Endpoint,
 		"credential": credential,
