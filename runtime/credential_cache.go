@@ -19,12 +19,16 @@ type credentialCacheKey struct {
 }
 
 type credentialCacheEntry struct {
-	store       *credrelease.Store
-	shared      bool // true when the store survives an individual chat's end
-	mu          sync.Mutex
-	tokenDigest [32]byte
-	status      string
+	store          *credrelease.Store
+	shared         bool // true when the store survives an individual chat's end
+	activeSessions int
+	lastUsed       time.Time
+	mu             sync.Mutex
+	tokenDigest    [32]byte
+	status         string
 }
+
+const credentialCacheIdleTTL = pdp.SessionMaxAge
 
 const (
 	credentialStatusNotConfigured = "not_configured"
@@ -55,7 +59,16 @@ func (l *LocalPDP) attachCredentialStore(id string, subject pdp.Subject) {
 			entry = &credentialCacheEntry{store: store, shared: true}
 			l.credentialCache[key] = entry
 		}
+		entry.mu.Lock()
+		entry.activeSessions++
+		entry.lastUsed = time.Now()
+		entry.mu.Unlock()
 		l.credentialCacheMu.Unlock()
+	} else {
+		entry.mu.Lock()
+		entry.activeSessions = 1
+		entry.lastUsed = time.Now()
+		entry.mu.Unlock()
 	}
 	l.sessionCreds.Store(id, entry.store)
 	l.sessionCredentialEntries.Store(id, entry)
@@ -81,6 +94,7 @@ func (l *LocalPDP) loadCredentials(ctx context.Context, id string, subject pdp.S
 	entry := value.(*credentialCacheEntry)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	entry.lastUsed = time.Now()
 
 	digest := sha256.Sum256([]byte(subject.Token))
 	if (entry.status != credentialStatusReady && entry.status != credentialStatusPartial) || entry.tokenDigest != digest {
@@ -103,6 +117,27 @@ func (l *LocalPDP) loadCredentials(ctx context.Context, id string, subject pdp.S
 		slog.Warn("session_mcp_credentials_unavailable", "error", err)
 	}
 	return l.setCredentialStatus(id, entry.status)
+}
+
+// purgeIdleCredentialCache zeroes shared entries that have no live sessions
+// and have been idle longer than the cache TTL. The TTL matches named-session
+// maximum age while still outliving the normal idle sweep.
+func (l *LocalPDP) purgeIdleCredentialCache(now time.Time) int {
+	l.credentialCacheMu.Lock()
+	defer l.credentialCacheMu.Unlock()
+	purged := 0
+	for key, entry := range l.credentialCache {
+		entry.mu.Lock()
+		if entry.activeSessions == 0 && now.Sub(entry.lastUsed) >= credentialCacheIdleTTL {
+			entry.store.Flush()
+			entry.status = ""
+			entry.tokenDigest = [32]byte{}
+			delete(l.credentialCache, key)
+			purged++
+		}
+		entry.mu.Unlock()
+	}
+	return purged
 }
 
 func (l *LocalPDP) setCredentialStatus(id, status string) string {

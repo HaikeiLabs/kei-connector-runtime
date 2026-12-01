@@ -365,6 +365,9 @@ func (l *LocalPDP) SweepSessions(ctx context.Context) {
 			if ended := l.Sessions.Sweep(); len(ended) > 0 {
 				slog.Info("sessions_expired", "count", len(ended))
 			}
+			if purged := l.purgeIdleCredentialCache(time.Now()); purged > 0 {
+				slog.Info("user_credential_cache_expired", "count", purged)
+			}
 		}
 	}
 }
@@ -433,6 +436,12 @@ func (l *LocalPDP) credentialStore(id string) *credrelease.Store {
 		return nil
 	}
 	if v, ok := l.sessionCreds.Load(id); ok {
+		if entryValue, exists := l.sessionCredentialEntries.Load(id); exists {
+			entry := entryValue.(*credentialCacheEntry)
+			entry.mu.Lock()
+			entry.lastUsed = time.Now()
+			entry.mu.Unlock()
+		}
 		return v.(*credrelease.Store)
 	}
 	return nil
@@ -480,9 +489,17 @@ func (l *LocalPDP) flushSession(id string) {
 func (l *LocalPDP) dropSessionCredentials(id string) {
 	if value, ok := l.sessionCredentialEntries.LoadAndDelete(id); ok {
 		entry := value.(*credentialCacheEntry)
+		entry.mu.Lock()
+		if entry.activeSessions > 0 {
+			entry.activeSessions--
+		}
+		entry.lastUsed = time.Now()
 		if !entry.shared {
 			entry.store.Flush()
+			entry.status = ""
+			entry.tokenDigest = [32]byte{}
 		}
+		entry.mu.Unlock()
 	} else if storeValue, ok := l.sessionCreds.Load(id); ok {
 		// Preserve the old flush guarantee for session stores attached directly
 		// by legacy callers that do not have a cache-entry record.

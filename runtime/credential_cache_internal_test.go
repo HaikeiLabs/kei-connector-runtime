@@ -12,6 +12,36 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 )
 
+func TestPurgeIdleCredentialCacheFlushesUnreferencedStore(t *testing.T) {
+	const credential = "idle-cache-credential"
+	i11 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"credentials": []map[string]string{{"provider": "github", "access_token": credential, "token_type": "Bearer"}},
+		})
+	}))
+	defer i11.Close()
+	store := credrelease.NewStore(credrelease.NewClient(i11.URL, "runtime-token", time.Second))
+	if err := store.Load(context.Background(), "u-idle", "subject-token"); err != nil {
+		t.Fatal(err)
+	}
+	entry := &credentialCacheEntry{
+		store: store, shared: true, status: credentialStatusReady,
+		lastUsed: time.Now().Add(-credentialCacheIdleTTL - time.Second),
+	}
+	local := &LocalPDP{credentialCache: map[credentialCacheKey]*credentialCacheEntry{
+		{installationID: "install", userID: "u-idle"}: entry,
+	}}
+	if purged := local.purgeIdleCredentialCache(time.Now()); purged != 1 {
+		t.Fatalf("purged entries = %d, want 1", purged)
+	}
+	if err := store.Use(context.Background(), "u-idle", "github", func(string) error {
+		t.Fatal("expired cache entry still released a credential")
+		return nil
+	}); err == nil {
+		t.Fatal("expired cache entry did not deny credential use")
+	}
+}
+
 func TestSessionEndFlushesUnsharedCredentialStore(t *testing.T) {
 	const credential = "isolated-session-credential"
 	i11 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
