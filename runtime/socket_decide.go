@@ -35,8 +35,9 @@ func (l *LocalPDP) decideAuthorize(ctx context.Context, sessionID string, req so
 	if e == nil {
 		return d, auditTrustedAgent, false, nil
 	}
+	trustedAgent := l.trustedAgentIDForSession(sessionID)
 	if sub, ok := l.Sessions.Get(sessionID); ok && sub.SubjectKind == "service_principal" {
-		if _, valid := e.BundleServicePrincipalIdentity(sub.UserID, l.trustedAgentID()); !valid {
+		if _, valid := e.BundleServicePrincipalIdentity(sub.UserID, trustedAgent); !valid {
 			return pdp.Decision{ReasonCode: pdp.ReasonSubjectUnlinked, DenySource: "identity", Reason: "the principal is no longer present for this agent", BundleState: "ready"}, auditTrustedAgent, false, nil
 		}
 	}
@@ -62,7 +63,7 @@ func (l *LocalPDP) decideAuthorize(ctx context.Context, sessionID string, req so
 			return pdp.Decision{ReasonCode: pdp.ReasonInvalidToolArgsDigest, DenySource: "policy", Reason: "shell authorization requires a SHA-256 argument digest"}, auditTrustedAgent, false, nil
 		}
 		// The caller's optional AgentID is dropped; Decide uses the
-		// authenticated runtime identity's assigned default.
+		// runtime-validated agent pinned to this session.
 		target = pdp.Target{Shell: req.ShellCommand, ShellKind: shellKind}
 		req.AgentID = ""
 	case req.ShellCommand != "":
@@ -70,13 +71,13 @@ func (l *LocalPDP) decideAuthorize(ctx context.Context, sessionID string, req so
 	}
 	res, err := e.Decide(ctx, pdp.DecideRequest{
 		Session: sessionID, Target: target, AgentID: req.AgentID,
-		TrustedAgent: l.trustedAgentID(), OwnerSession: l.isOwnerSession(sessionID),
+		TrustedAgent: trustedAgent, OwnerSession: l.isOwnerSession(sessionID),
 	})
 	return res.Decision, auditTrustedAgent || res.AuditTrustedAgent, res.Unmatched, err
 }
 
 // decideV2ConnectorPlan evaluates a connector_binding tool's complete plan
-// using the locally held, verified tool manifest and runtime identity.
+// using the locally held, verified tool manifest and session-bound agent identity.
 func (l *LocalPDP) decideV2ConnectorPlan(ctx context.Context, sessionID string, req socketAuthorizeRequest) (pdp.Decision, bool, bool, error) {
 	deny := func(code pdp.ReasonCode, reason string) (pdp.Decision, bool, bool, error) {
 		return pdp.Decision{ReasonCode: code, DenySource: "policy", Reason: reason, BundleState: "ready"}, true, false, nil
@@ -88,9 +89,9 @@ func (l *LocalPDP) decideV2ConnectorPlan(ctx context.Context, sessionID string, 
 	if e == nil || identity == nil {
 		return deny(pdp.ReasonPolicyBundleMissing, "runtime identity or policy bundle is unavailable")
 	}
-	trusted := identity.AgentID
+	trusted := l.trustedAgentIDForSession(sessionID)
 	if trusted == "" || (req.AgentID != "" && req.AgentID != trusted) {
-		return deny("agent_mismatch", "the request agent is not this installation's default agent")
+		return deny("agent_mismatch", "the request agent does not match the session's assigned agent")
 	}
 	contextData := req.ToolContext
 	if len(contextData) == 0 {
@@ -124,9 +125,9 @@ func (l *LocalPDP) decideMCPTool(ctx context.Context, sessionID string, req sock
 	if !ok || !validMCPSlug(slug) || !validMCPToolName(tool) {
 		return deny("invalid_mcp_request", "MCP target must name an exact connector slug and tool")
 	}
-	trusted := l.trustedAgentID()
-	if trusted == "" {
-		return deny("agent_mismatch", "runtime installation has no default agent")
+	trusted := l.trustedAgentIDForSession(sessionID)
+	if trusted == "" || (req.AgentID != "" && req.AgentID != trusted) {
+		return deny("agent_mismatch", "the request agent does not match the session's assigned agent")
 	}
 	verified, ok := l.evaluator.Load().Bundle()
 	if !ok {
@@ -217,9 +218,9 @@ func (l *LocalPDP) decideHarnessToolForTarget(ctx context.Context, sessionID str
 	if e == nil || identity == nil {
 		return deny(pdp.ReasonPolicyBundleMissing, "runtime identity or policy bundle is unavailable")
 	}
-	trusted := identity.AgentID
+	trusted := l.trustedAgentIDForSession(sessionID)
 	if trusted == "" || (req.AgentID != "" && req.AgentID != trusted) {
-		return deny("agent_mismatch", "the request agent is not this installation's default agent")
+		return deny("agent_mismatch", "the request agent does not match the session's assigned agent")
 	}
 	verified, ok := e.Bundle()
 	if !ok || verified.Payload.Schema != "kei.policy-bundle/v2" {
@@ -288,7 +289,7 @@ func (l *LocalPDP) deriveReleaseConnector(req socketAuthorizeRequest) (*socketAu
 }
 
 // decideCredentialReleaseV2 authorizes one exact tool/connector/capability/
-// resource tuple using the trusted installation agent and named session.
+// resource tuple using the agent pinned to the trusted named session.
 func (l *LocalPDP) decideCredentialReleaseV2(ctx context.Context, sessionID string, req socketAuthorizeRequest) (pdp.Decision, bool) {
 	denied := func(code pdp.ReasonCode, reason string) (pdp.Decision, bool) {
 		return pdp.Decision{ReasonCode: code, DenySource: "policy", Reason: reason, BundleState: "ready"}, true
@@ -300,14 +301,14 @@ func (l *LocalPDP) decideCredentialReleaseV2(ctx context.Context, sessionID stri
 	if e == nil || identity == nil {
 		return denied("policy_bundle_missing", "runtime identity or policy bundle is unavailable")
 	}
+	trusted := l.trustedAgentIDForSession(sessionID)
+	if trusted == "" || (req.AgentID != "" && req.AgentID != trusted) {
+		return denied("agent_mismatch", "the request agent does not match the session's assigned agent")
+	}
 	if sub, ok := l.Sessions.Get(sessionID); ok && sub.SubjectKind == "service_principal" {
-		if _, valid := e.BundleServicePrincipalIdentity(sub.UserID, identity.AgentID); !valid {
+		if _, valid := e.BundleServicePrincipalIdentity(sub.UserID, trusted); !valid {
 			return denied("subject_unlinked", "the principal is no longer present for this agent")
 		}
-	}
-	trusted := identity.AgentID
-	if trusted == "" || (req.AgentID != "" && req.AgentID != trusted) {
-		return denied("agent_mismatch", "the request agent is not this installation's default agent")
 	}
 	verified, ok := e.Bundle()
 	if !ok || verified.Payload.Schema != "kei.policy-bundle/v2" {
@@ -404,6 +405,16 @@ func (l *LocalPDP) trustedAgentID() string {
 		return identity.AgentID
 	}
 	return ""
+}
+
+// trustedAgentIDForSession returns the agent validated and pinned to a named
+// session, falling back to the installation default for runtime-owned legacy
+// sessions. Per-call request fields never select the authorization identity.
+func (l *LocalPDP) trustedAgentIDForSession(sessionID string) string {
+	if subject, ok := l.Sessions.Get(sessionID); ok && subject.AgentID != "" {
+		return subject.AgentID
+	}
+	return l.trustedAgentID()
 }
 
 func validArgumentDigest(value string) bool {

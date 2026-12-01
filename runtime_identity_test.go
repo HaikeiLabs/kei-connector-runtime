@@ -30,9 +30,16 @@ func TestRuntimeIdentityDefaultAgentID(t *testing.T) {
 		})
 	}
 
-	identity := identityFromRoot(&RuntimeIdentity{ID: "installation-1", Agents: []RuntimeAgent{{InstallationID: "installation-1", AgentID: "agent-default", IsDefault: true}}})
+	identity := identityFromRoot(&RuntimeIdentity{ID: "installation-1", Agents: []RuntimeAgent{
+		{InstallationID: "installation-1", AgentID: "agent-default", IsDefault: true},
+		{InstallationID: "installation-1", AgentID: "agent-selected"},
+		{InstallationID: "installation-2", AgentID: "agent-other-installation"},
+	}})
 	if identity.AgentID != "agent-default" {
 		t.Fatalf("runtime identity AgentID = %q, want trusted default", identity.AgentID)
+	}
+	if !identity.IsAgentAssigned("agent-selected") || identity.IsAgentAssigned("agent-other-installation") || identity.IsAgentAssigned("agent-unknown") {
+		t.Fatalf("runtime assignment set did not preserve installation scope: %#v", identity.AgentIDs)
 	}
 }
 

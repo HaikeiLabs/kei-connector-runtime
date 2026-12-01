@@ -40,10 +40,16 @@ func identityFromRoot(id *RuntimeIdentity) *keiruntime.Identity {
 	if id == nil {
 		return nil
 	}
-	return &keiruntime.Identity{
+	identity := &keiruntime.Identity{
 		ID:          id.ID,
 		OrgID:       id.OrgID,
 		WorkspaceID: id.WorkspaceID,
 		AgentID:     id.DefaultAgentID(),
 	}
+	for _, agent := range id.Agents {
+		if agent.InstallationID == id.ID && agent.AgentID != "" {
+			identity.AgentIDs = append(identity.AgentIDs, agent.AgentID)
+		}
+	}
+	return identity
 }
