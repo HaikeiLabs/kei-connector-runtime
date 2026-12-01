@@ -231,9 +231,10 @@ func TestServeSessionCredentialsNeverLeak(t *testing.T) {
 	if !strings.Contains(spool, "u-canary") {
 		t.Fatalf("audit spool has no session decision to check: %q", spool)
 	}
-	if calls.Load() != 3 {
-		// start, the github 401 re-fetch, and the failed second session
-		t.Fatalf("I11 calls = %d, want 3", calls.Load())
+	if calls.Load() != 5 {
+		// Initial load, the github 401 re-fetch, and three bounded attempts
+		// for the second session's transiently unavailable load.
+		t.Fatalf("I11 calls = %d, want 5", calls.Load())
 	}
 	if log := logs.String(); !strings.Contains(log, "credential_release_host=127.0.0.1") ||
 		!strings.Contains(log, "credential_release_request_id=") ||
@@ -292,7 +293,7 @@ func TestServeNoSocketRouteReturnsCredential(t *testing.T) {
 		t.Fatalf("GET /v1/session body %q: %v", body, err)
 	}
 	for key := range session {
-		if key != "schema" && key != "user_id" && key != "status" && key != "session_id" && key != "idle_ttl_seconds" {
+		if key != "schema" && key != "user_id" && key != "status" && key != "session_id" && key != "idle_ttl_seconds" && key != "credential_status" {
 			t.Errorf("GET /v1/session has field %q", key)
 		}
 	}
