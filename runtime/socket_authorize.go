@@ -632,8 +632,8 @@ func (l *LocalPDP) AfterSync(err error) {
 	}
 	if e != nil {
 		// Digest-based reconciliation preserves the live owner session after
-		// failed refreshes while its bundle is still fresh. If the local bundle
-		// has become stale or invalid, it also tears the owner session down and
+		// failed refreshes while its verified bundle remains usable. If the
+		// bundle expires or becomes invalid, it tears the owner session down and
 		// releases its secret-cache hold.
 		l.reconcileOwnerSession()
 		// Each session is reconciled on its own; only revoked ones flush.
