@@ -107,6 +107,9 @@ func TestCredentialsReleaseAuditRecord(t *testing.T) {
 		i11.notConnected.Store(true)
 		defer i11.notConnected.Store(false)
 		fresh := createSession(t, h, "ext-alice")
+		// Sessions share the installation/user cache; invalidate the held
+		// connector credential to exercise a genuine release failure.
+		l.DropConnectorCredential(fresh, releaseConnectorID, "")
 		resp, e := release(t, fresh, "issue.get", "repos/missing")
 		if field(resp, "decision") != "deny" || field(resp, "reason_code") == "" {
 			t.Fatalf("response = %v, want a typed deny", resp)
