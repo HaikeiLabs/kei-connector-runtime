@@ -149,7 +149,7 @@ func (s *Store) PrefetchConnector(ctx context.Context, subject, connectorID, res
 	return nil
 }
 
-// UseConnector runs fn with the session's credential for connectorID and
+// UseConnector runs fn with the store's credential for connectorID and
 // resource, if the held session belongs to subject. The first use resolves
 // it through the bridge; later uses reuse it until DropConnector or Flush.
 // A failure (a *DeniedError with the bridge's reason, such as
