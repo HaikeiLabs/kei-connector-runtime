@@ -73,8 +73,10 @@ configuration that "kei harness sync" writes calls it for you.
 	"model": `Usage: kei-proxy model <profile|profiles|invoke> [flags]
 
 Commands:
-  profile    print the assigned model profile, with its credential, as JSON
-             (--agent-id, --profile-id); keep that output private
+  profile    print the assigned model profile and its secret_ref as JSON
+             (--agent-id, --profile-id); until the next minor release it
+             also prints the deprecated api_key unless --metadata-only or
+             KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false
   profiles   list the active model profile assignments, without credentials
              (--agent-id)
   invoke     read a JSON request on stdin and call the assigned model

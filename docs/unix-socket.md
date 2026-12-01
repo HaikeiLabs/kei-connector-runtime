@@ -156,7 +156,9 @@ The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
 the legacy `kei.session/v1` request is rejected. GET or DELETE without
 `X-Kei-Session` returns `404 session_not_found`; the operations apply only to
 named sessions. `GET /v1/model-config` returns the runtime's
-assigned model profile — model, endpoint, and credential — as a config source;
+assigned model profile as a config source, and for an `api_key` profile it
+names where the provider key is stored (`secret_ref`, see
+[Model credentials](#get-v1model-config-model-credentials-by-reference) below);
 inference **never** goes through kei-proxy, and the harness calls the provider
 directly. Governed tool authorization — the PEP — uses the local PDP on the
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize`
@@ -166,6 +168,65 @@ Unauthenticated responses never include enrollment claim URLs. This exception
 is not enabled on TCP. The legacy `kei-proxy authorize` CLI
 subprocess is deprecated; it delegates PDP to the remote catalog and is
 retained for harnesses that have not yet migrated.
+
+### `GET /v1/model-config`: model credentials by reference
+
+ADR-051 (HaikeiLabs/kei) moves model API keys off the socket. Coding harnesses
+run as the runtime's OS user, to reach this socket and to get connector
+credentials injected, so anything the socket returns is within their reach.
+The runtime therefore names where an `api_key` profile's key is stored, and
+the harness reads the key from the customer's credential store with its own
+cloud identity: a bot's pod identity (IRSA, Azure or GCP workload identity),
+or a developer's own credentials. Agentware's `resolve_model_credential`
+helper does that read.
+
+```json
+{
+  "model": "gpt-4.1",
+  "endpoint": "https://api.openai.com/v1",
+  "auth_type": "api_key",
+  "credential_source": "reference",
+  "secret_ref": "aws-secrets-manager://us-east-1/prod/discord/openai",
+  "credential": "sk-…",
+  "deprecations": ["model_credential_in_listing"],
+  "is_default": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `auth_type` | `api_key` or `none` |
+| `credential_source` | `delivered` (credential sync wrote the key), `reference` (the customer wrote it, HAI-1190), or absent when the control plane does not send it |
+| `secret_ref` | Where the key is: `aws-secrets-manager://<region>/<name>`, `https://<vault>.vault.azure.net/secrets/<name>[/<version>]` or `projects/<project>/secrets/<name>[/versions/<n>]`. A location, not a secret: reading it needs store permission. Only for `api_key`. |
+| `credential` | **Deprecated.** The key itself, during the compatibility window only (below). Always `""` for `auth_type` `none`. |
+| `credential_error` | `credential_unavailable` when the runtime could not read the deprecated key; `secret_ref` still answers |
+| `deprecations` | `["model_credential_in_listing"]` whenever `credential` carries a key |
+
+**Compatibility window.** For one minor release the response still carries
+`credential` for an `api_key` profile. Each such response:
+
+- logs `WARN model_credential_listing_deprecated` with the profile id (never
+  the key or the reference);
+- writes a decision audit record: `tool_name` `model-config:<profile_id>`,
+  `decision` `allow`, `reason_code` `model_credential_in_listing_deprecated`,
+  `resources_touched` `["model:<profile_id>"]`, with the session's subject.
+
+Set `KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false` (also `0`, `off`, `no`) to
+drop `credential` now: the runtime then reads no key for this route, logs
+nothing and writes no record. The following minor release removes
+`credential` and ignores the variable. `kei-proxy model profile` follows the
+same rules: it prints `secret_ref` and `credential_source`, prints `api_key`
+with `deprecations` and a stderr warning during the window, and appends the
+same record (`tool_name` `model-profile:<profile_id>`) to the audit spool
+(`KEI_PROXY_AUDIT`, else the spool under `KEI_RUNTIME_STATE_DIR`).
+`--metadata-only` prints the reference and never reads or prints the key.
+
+`auth_type` `none` is unchanged: no `secret_ref`, `credential` `""`, no
+warning and no record; the harness sends no `Authorization` header. A failed
+key read no longer fails the route with `500 credential_unavailable`: it
+answers `200` with `secret_ref` and `credential_error`.
+
+Contract fixtures for each case live in `testdata/model-config/`.
 
 The `kei.authorize-response/v1` `decision` is `permit`, `deny`, or `unmatched`.
 `unmatched` with `reason_code: no_matching_policy` means the local PDP found no

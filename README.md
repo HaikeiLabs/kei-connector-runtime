@@ -81,7 +81,7 @@ kei-proxy policy show
 | `identity link` \| `status` | Link a chat-platform identity to the installation |
 | `collector` | Ship pending audit records to Kei |
 
-Run `kei-proxy <command> --help` for flags. `kei-proxy model profile --metadata-only` resolves the same assigned profile without reading its credential or emitting secret-store references. Use it when a harness receives its model credential from a separate, trusted provider.
+Run `kei-proxy <command> --help` for flags. `kei-proxy model profile` prints the assigned profile with `secret_ref`, where its API key is stored; the harness reads the key with its own cloud identity (ADR-051). Until the compatibility window ends it also prints the deprecated `api_key`; `--metadata-only` or `KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false` leaves it out (see [docs/unix-socket.md](docs/unix-socket.md#get-v1model-config-model-credentials-by-reference)).
 
 ## Documentation
 

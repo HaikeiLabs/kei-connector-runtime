@@ -1,0 +1,10 @@
+{
+  "model": "gpt-4.1",
+  "endpoint": "https://api.openai.com/v1",
+  "auth_type": "api_key",
+  "credential_source": "reference",
+  "secret_ref": "aws-secrets-manager://us-east-1/prod/discord/openai",
+  "credential": "sk-sentinel",
+  "deprecations": ["model_credential_in_listing"],
+  "is_default": true
+}

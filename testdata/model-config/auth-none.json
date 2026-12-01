@@ -1,0 +1,7 @@
+{
+  "model": "llama-3.3-70b",
+  "endpoint": "http://llama.local:8000/v1",
+  "auth_type": "none",
+  "credential": "",
+  "is_default": false
+}

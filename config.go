@@ -35,6 +35,11 @@ type Config struct {
 	SessionIdleTTL time.Duration
 	// TokenlessOwnerSession enables omitted-session calls on the local owner socket.
 	TokenlessOwnerSession bool
+	// OmitModelCredentialInListings drops the model API key from
+	// GET /v1/model-config and `kei-proxy model profile` before the
+	// compatibility window ends (KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false,
+	// ADR-051). The zero value keeps the deprecated key.
+	OmitModelCredentialInListings bool
 	// RuntimeHeartbeatInterval is KEI_RUNTIME_HEARTBEAT_INTERVAL: how often
 	// `kei-proxy serve` reports liveness (Go duration, default 1m).
 	RuntimeHeartbeatInterval time.Duration
@@ -88,6 +93,19 @@ func sessionIdleTTLFromEnv() time.Duration {
 		}
 	}
 	return pdp.DefaultIdleTTL
+}
+
+// omitModelCredentialInListingsFromEnv reads
+// KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS (ADR-051): false, 0, off or no drops
+// the deprecated model API key from the listings now; unset or anything else
+// keeps it until the compatibility window ends.
+func omitModelCredentialInListingsFromEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS"))) {
+	case "0", "false", "off", "no":
+		return true
+	default:
+		return false
+	}
 }
 
 func tokenlessOwnerSessionFromEnv() bool {
@@ -147,6 +165,7 @@ func configFromEnv() Config {
 		CredentialReleaseURL:          os.Getenv("KEI_CREDENTIAL_RELEASE_URL"),
 		SessionIdleTTL:                sessionIdleTTLFromEnv(),
 		TokenlessOwnerSession:         tokenlessOwnerSessionFromEnv(),
+		OmitModelCredentialInListings: omitModelCredentialInListingsFromEnv(),
 		RuntimeHeartbeatInterval:      runtimeHeartbeatIntervalFromEnv(),
 		ExportableServicePrincipals:   exportableServicePrincipalsFromEnv(),
 		SecretsBackend:                os.Getenv("KEI_SECRETS_BACKEND"),

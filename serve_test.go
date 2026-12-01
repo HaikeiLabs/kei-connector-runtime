@@ -947,6 +947,8 @@ func TestHandleModelConfig(t *testing.T) {
 		}
 	})
 
+	// ADR-051: a failed key read no longer fails the route; the response
+	// names the key's location and says the deprecated key is unavailable.
 	t.Run("credential_unavailable", func(t *testing.T) {
 		h := &runtimeHTTPHandler{
 			cfg: cfg,
@@ -965,8 +967,9 @@ func TestHandleModelConfig(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v1/model-config", nil)
 		req.Header.Set("Authorization", "Bearer kh_live_12345678901234567890")
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"credential_error":"credential_unavailable"`) ||
+			!strings.Contains(rec.Body.String(), `"secret_ref":"nonexistent"`) || strings.Contains(rec.Body.String(), `"credential":`) {
+			t.Fatalf("status = %d, want 200 with secret_ref and credential_error; body=%s", rec.Code, rec.Body.String())
 		}
 	})
 }

@@ -68,10 +68,14 @@ func TestRunModelProfileMetadataOnlyDoesNotResolveOrExposeSecret(t *testing.T) {
 	if result["endpoint"] != "https://models.example.test/v1" || result["default_model"] != "example-model" {
 		t.Fatalf("incorrect model metadata: %v", result)
 	}
-	for _, field := range []string{"api_key", "secret_ref", "secret_backend", "credential_store_installation_id"} {
+	// ADR-051: the reference is the harness's input; the key never is.
+	for _, field := range []string{"api_key", "credential_store_installation_id"} {
 		if _, exists := result[field]; exists {
 			t.Fatalf("metadata-only exposed %s", field)
 		}
+	}
+	if result["secret_ref"] != "private-reference" {
+		t.Fatalf("metadata-only secret_ref = %v, want the profile's reference", result["secret_ref"])
 	}
 }
 
