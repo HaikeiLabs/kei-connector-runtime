@@ -662,6 +662,18 @@ func TestTokenlessOwnerSocketBindsVerifiedBundleSubjectAndKeepsSessionRoutesToke
 		t.Fatal(err)
 	}
 	local.AfterSync(nil)
+	initialOwnerSession := local.ownerID
+	if initialOwnerSession == "" {
+		t.Fatal("initial owner session was not created")
+	}
+	local.AfterSync(fmt.Errorf("temporary policy refresh failure"))
+	if local.ownerID != initialOwnerSession || !local.Sessions.Exists(initialOwnerSession) {
+		t.Fatal("failed policy refresh replaced the live owner session")
+	}
+	local.AfterSync(nil)
+	if local.ownerID != initialOwnerSession || !local.Sessions.Exists(initialOwnerSession) {
+		t.Fatal("unchanged policy bundle replaced the live owner session")
+	}
 	local.SetCommandRunner(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
 	call := func(path, body string) *httptest.ResponseRecorder {
