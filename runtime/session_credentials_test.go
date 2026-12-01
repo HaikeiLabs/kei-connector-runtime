@@ -268,7 +268,7 @@ func TestSessionCredentialsReconcileRevocationFlushes(t *testing.T) {
 	activateBundle(t, dir, bundleWithIdentities(t, []policybundle.Identity{
 		{Source: "discord", ExternalID: "ext-linked", UserID: "u-alice", Status: "linked", SubjectToken: "es256-subject-alice"},
 	}))
-	l, _ := newCredentialPDP(t, dir)
+	l, f := newCredentialPDP(t, dir)
 	l.SetIdentity(&keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001")})
 	h := sessionHandler(t, l)
 	id := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"discord","external_id":"ext-linked"}`)
@@ -281,6 +281,19 @@ func TestSessionCredentialsReconcileRevocationFlushes(t *testing.T) {
 	activateBundle(t, dir, bytes.Replace(next, []byte(`"bundle_version":1`), []byte(`"bundle_version":2`), 1))
 	l.AfterSync(nil)
 	requireFlushed(t, l, id, "u-alice")
+
+	// A subsequent relink must create a fresh cache entry rather than reusing
+	// the credentials flushed by revocation.
+	relinked := bundleWithIdentities(t, []policybundle.Identity{
+		{Source: "discord", ExternalID: "ext-linked", UserID: "u-alice", Status: "linked", SubjectToken: "es256-subject-alice"},
+	})
+	activateBundle(t, dir, bytes.Replace(relinked, []byte(`"bundle_version":1`), []byte(`"bundle_version":3`), 1))
+	l.AfterSync(nil)
+	fresh := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"discord","external_id":"ext-linked"}`)
+	requireHeld(t, l, fresh, "u-alice")
+	if got := f.calls(); len(got) != 2 {
+		t.Fatalf("I11 calls after relink = %d, want a new load after revocation", len(got))
+	}
 }
 
 func TestSessionCredentialsLegacyModeNeverFetches(t *testing.T) {
