@@ -155,10 +155,15 @@ The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
 `POST /v1/session:subjectToken` (see below). Session creation accepts only `kei.session/v2`;
 the legacy `kei.session/v1` request is rejected. GET or DELETE without
 `X-Kei-Session` returns `404 session_not_found`; the operations apply only to
-named sessions. `GET /v1/model-config` returns the runtime's
-assigned model profile — model, endpoint, and credential — as a config source;
-inference **never** goes through kei-proxy, and the harness calls the provider
-directly. Governed tool authorization — the PEP — uses the local PDP on the
+named sessions. `GET /v1/model-config` returns the selected assigned profile's
+agent ID, profile ID, model, endpoint, credential, and default flag. Optional
+`agent_id` selects an agent assigned to this runtime; without it, the runtime's
+default agent is used. Optional `profile_id` selects an active profile assigned
+to that agent; without it, that agent's default profile is used. A profile ID
+without an agent ID is checked against the runtime's default agent. The
+control plane validates both assignments, and invalid selections do not fall
+back. Inference **never** goes through kei-proxy, and the harness calls the
+provider directly. Governed tool authorization — the PEP — uses the local PDP on the
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize`
 is the only route that does not require a bearer token on the Unix socket;
 mode `0600` limits access to processes running as the proxy's OS user.
