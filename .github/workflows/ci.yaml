@@ -98,9 +98,12 @@ jobs:
 
   docker-runtime:
     name: Same-container runtime smoke test
-    # kei-docker-ci is a dedicated no-AWS rootless-DinD runner (kei PR #650).
-    # It has no EKS or AWS access — the smoke must not need cluster creds.
-    runs-on: kei-docker-ci
+    # Cloudflare pilot runner: one ephemeral Container, with no EKS or AWS access.
+    # Keep this smoke self-contained; it must not need cluster credentials.
+    runs-on:
+      group: cloudflare-docker-ci
+      labels: kei-docker-ci-cf-pilot
+    timeout-minutes: 15
     env:
       # The daemon is shared across jobs, so every resource is run-unique.
       SMOKE_IMAGE: kei-connector-runtime:ci-${{ github.run_id }}-${{ github.run_attempt }}
