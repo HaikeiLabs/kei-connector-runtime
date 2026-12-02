@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
@@ -104,5 +105,44 @@ func runCredentialSync(args []string, stdout, stderr io.Writer, cfg CredentialCo
 		return 1
 	}
 
+	// A sync that did not succeed must not exit 0: operators and health
+	// checks read exit 0 as success. A claimed delivery that could not be
+	// processed is already acknowledged to the control plane as a failure,
+	// and an external credential ref the configured store could not validate
+	// because the backend could not be reached is a failed check, so both
+	// fail the command. The stderr message names the backend kind that could
+	// not be reached or written; it never carries a reference or a value.
+	if !output.Success {
+		backend := output.Backend
+		if strings.TrimSpace(backend) == "" {
+			backend = secrets.ConfiguredBackendName()
+		}
+		switch output.Error {
+		case "backend_write_error", "validation_error":
+			fmt.Fprintf(stderr, "credential sync failed: secret store backend %q could not be written or verified\n", backend)
+		default:
+			fmt.Fprintf(stderr, "credential sync failed: delivery not processed (%s)\n", output.Error)
+		}
+		return 1
+	}
+	if externalRefsStoreUnreachable(external) {
+		fmt.Fprintf(stderr, "credential sync failed: secret store backend %q could not be reached\n", secrets.ConfiguredBackendName())
+		return 1
+	}
 	return 0
+}
+
+// externalRefsStoreUnreachable reports whether any listed external credential
+// ref could not be checked because the configured secret store could not be
+// reached.
+func externalRefsStoreUnreachable(out *credentials.ExternalRefsOutput) bool {
+	if out == nil {
+		return false
+	}
+	for _, ref := range out.UnresolvedRefs {
+		if ref.Reason == credentials.ReasonBackendError {
+			return true
+		}
+	}
+	return false
 }

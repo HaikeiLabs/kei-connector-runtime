@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed: `credential sync` exits non-zero when the secret store cannot be reached
+
+`kei-proxy credential sync` used to exit 0 even when the configured
+`KEI_SECRETS_BACKEND` store could not be reached: an external credential ref
+that could not be checked reported `backend_error` in the JSON output, and a
+claimed delivery whose backend write failed reported `backend_write_error`,
+while the command itself still succeeded. Both now exit 1 and print a stderr
+message naming the backend kind that could not be reached or written (never a
+reference or a value). The JSON output is unchanged, and other unresolved
+external-ref reasons (`not_found`, `permission_denied`, `no_backend`,
+`unqualified_name`), a catalog that cannot be listed, and usage errors keep
+their previous exit behavior.
+
 ### Added: bind the selected agent to a named socket session
 
 `PUT /v1/session` accepts an optional host-selected `agent_id`, validates it

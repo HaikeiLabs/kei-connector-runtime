@@ -53,6 +53,10 @@ Commands:
          to the configured secret store (KEI_SECRETS_BACKEND) and acknowledge
          them
 
+Exits 0 on success and 1 when the sync fails, including when a delivery
+cannot be processed or the configured secret store cannot be reached; exits
+2 on usage errors.
+
 Run "kei-proxy credential sync -h" for flags.
 `,
 	"identity": `Usage: kei-proxy identity <link|status> [flags]
