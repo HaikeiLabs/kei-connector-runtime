@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -97,5 +99,68 @@ func TestRuntimeBootstrapRejectsMissingWorkspaceAudience(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := runRuntimeBootstrap(nil, &stdout, &stderr, cfg, func(string, time.Duration) RuntimeClient { return client }); code != 1 || !strings.Contains(stderr.String(), "workspace audience") {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func credentialSyncKeyFile(t *testing.T, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sync.key")
+	if err := os.WriteFile(path, []byte(base64.RawStdEncoding.EncodeToString(make([]byte, 32))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRuntimeBootstrapRegistersCredentialSyncKeyFromFile(t *testing.T) {
+	workspace := "workspace-1"
+	client := &recordingRuntimeClient{identity: &RuntimeIdentity{ID: "installation-1", OrgID: "org-1", WorkspaceID: &workspace, Platform: "teams", Status: "active"}}
+	catalog := newNotReadyBundleServer()
+	defer catalog.Close()
+	cfg := Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: catalog.URL, RuntimeStateDir: t.TempDir(), CredentialStoreInstallationID: "store-1", CredentialSyncKeyID: "key-1", CredentialSyncPrivateKeyFile: credentialSyncKeyFile(t, 0o400)}
+	var stdout, stderr bytes.Buffer
+	if code := runRuntimeBootstrap(nil, &stdout, &stderr, cfg, func(string, time.Duration) RuntimeClient { return client }); code != 0 {
+		t.Fatalf("bootstrap=%d stderr=%s", code, stderr.String())
+	}
+	if client.registerCalls != 1 || strings.Contains(stderr.String(), "WARN") {
+		t.Fatalf("register calls=%d stderr=%q", client.registerCalls, stderr.String())
+	}
+}
+
+func TestRuntimeBootstrapRefusesGroupReadableCredentialSyncKeyFile(t *testing.T) {
+	workspace := "workspace-1"
+	client := &recordingRuntimeClient{identity: &RuntimeIdentity{ID: "installation-1", OrgID: "org-1", WorkspaceID: &workspace, Platform: "teams", Status: "active"}}
+	catalog := newNotReadyBundleServer()
+	defer catalog.Close()
+	cfg := Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: catalog.URL, RuntimeStateDir: t.TempDir(), CredentialStoreInstallationID: "store-1", CredentialSyncKeyID: "key-1", CredentialSyncPrivateKeyFile: credentialSyncKeyFile(t, 0o640)}
+	var stdout, stderr bytes.Buffer
+	code := runRuntimeBootstrap(nil, &stdout, &stderr, cfg, func(string, time.Duration) RuntimeClient { return client })
+	if code == 0 || client.registerCalls != 0 || !strings.Contains(stderr.String(), "KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE") {
+		t.Fatalf("exit=%d register calls=%d stderr=%q", code, client.registerCalls, stderr.String())
+	}
+}
+
+func TestRuntimeBootstrapWarnsOnEnvCredentialSyncKey(t *testing.T) {
+	workspace := "workspace-1"
+	client := &recordingRuntimeClient{identity: &RuntimeIdentity{ID: "installation-1", OrgID: "org-1", WorkspaceID: &workspace, Platform: "teams", Status: "active"}}
+	catalog := newNotReadyBundleServer()
+	defer catalog.Close()
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	cfg := Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: catalog.URL, RuntimeStateDir: t.TempDir(), CredentialStoreInstallationID: "store-1", CredentialSyncKeyID: "key-1", CredentialSyncPrivateKey: key}
+	var stdout, stderr bytes.Buffer
+	if code := runRuntimeBootstrap(nil, &stdout, &stderr, cfg, func(string, time.Duration) RuntimeClient { return client }); code != 0 {
+		t.Fatalf("bootstrap=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "WARN") || !strings.Contains(stderr.String(), "deprecated") || strings.Contains(stderr.String(), key) {
+		t.Fatalf("stderr=%q", stderr.String())
+	}
+}
+
+func TestConfigFromEnvReadsCredentialSyncKeyFilePath(t *testing.T) {
+	t.Setenv("KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE", "/run/secrets/sync.key")
+	if got := configFromEnv().CredentialSyncPrivateKeyFile; got != "/run/secrets/sync.key" {
+		t.Fatalf("CredentialSyncPrivateKeyFile=%q", got)
 	}
 }

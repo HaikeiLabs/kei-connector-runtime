@@ -225,7 +225,11 @@ Environment:
   KEI_RUNTIME_TOKEN          installation credential from the customer secret manager
   KEI_CREDENTIAL_STORE_INSTALLATION_ID credential store to register for sync
   KEI_CREDENTIAL_SYNC_KEY_ID sync recipient key identifier
-  KEI_CREDENTIAL_SYNC_PRIVATE_KEY base64 X25519 private key for sync
+  KEI_CREDENTIAL_SYNC_PRIVATE_KEY base64 X25519 private key for sync (deprecated;
+                            prefer the key file below, which other same-user processes cannot read)
+  KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE file holding the base64 X25519 private key for sync;
+                            must be a regular file with 0400 or 0600 permissions; wins over the
+                            environment variable
   KEI_PROXY_AUDIT           audit JSONL file path (authorize appends, collector ships; when
                             unset, hooks append to and the collector ships
                             $KEI_RUNTIME_STATE_DIR/audit/harness-tool.jsonl)
