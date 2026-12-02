@@ -642,8 +642,9 @@ beside `serve` refuses to run; a `serve` started after a heartbeat already owns
 the state directory exits non-zero. See "Runtime heartbeat" in the README.
 
 For the existing OpenWebUI deployment the runtime also keeps its TCP listener on
-`KEI_PROXY_LISTEN_ADDR` (default `:8085`). OpenWebUI continues to reach the
-runtime at `http://connector-runtime:8085/v1` as before.
+`KEI_PROXY_LISTEN_ADDR` (default `127.0.0.1:8085`, loopback only). An Open WebUI
+in the same container reaches it at `http://127.0.0.1:8085/v1`. One in another
+container needs an explicit wider address (see [The TCP listener](#the-tcp-listener)).
 
 ### Optional: companion container in Kubernetes
 
@@ -723,9 +724,10 @@ policy-only route.
    `/run/kei-proxy/runtime.sock`) and confirm `GET /readyz` succeeds through
    that client. Keep bearer authentication for model and session routes; the
    local `POST /v1/authorize` route is the sole socket-only exception.
-4. Keep Docker/OpenWebUI clients on `http://connector-runtime:8085/v1` during
-   rollout. Once a deployment no longer needs TCP, bind it to loopback with
-   `KEI_PROXY_LISTEN_ADDR=127.0.0.1:8085` and avoid publishing the port.
+4. Keep the TCP listener on its loopback default (`127.0.0.1:8085`) and do not
+   publish the port. A client in another container needs an explicit wider
+   `KEI_PROXY_LISTEN_ADDR` during rollout; remove it once that client uses the
+   socket.
 5. Confirm runtime logs contain `runtime_unix_listener_started` with the
    expected path and mode. A stale socket file left by a crash is replaced
    automatically. An active socket at the path (another runtime is serving),
@@ -734,8 +736,10 @@ policy-only route.
 
 ## The TCP listener
 
-`serve` still opens the TCP listener on `KEI_PROXY_LISTEN_ADDR` (default
-`:8085`) for the existing Docker same-container OpenWebUI deployment. Harness
-deployments that use the socket should not publish this port. To disable
-external TCP access, bind the listener to loopback with
-`KEI_PROXY_LISTEN_ADDR=127.0.0.1:8085`.
+`serve` still opens the TCP listener on `KEI_PROXY_LISTEN_ADDR` for the
+existing Docker same-container OpenWebUI deployment. It defaults to
+`127.0.0.1:8085`, loopback only, so nothing outside the host or container can
+reach it. Binding beyond loopback takes an explicit address, such as
+`KEI_PROXY_LISTEN_ADDR=0.0.0.0:8085`, and `serve` logs the WARN
+`runtime_http_listener_not_loopback` at startup when it does. The governed
+surface is the owner-only Unix socket; do not publish the TCP port.
