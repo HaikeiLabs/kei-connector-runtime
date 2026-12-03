@@ -9,18 +9,21 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 	"github.com/google/uuid"
 )
 
-// runModelProfile resolves a runtime model profile and, when applicable,
-// reads its credential from the configured external secret store. The command
-// is intended for a local runtime process such as Pedro; credentials are
-// emitted only on stdout and are never logged by the proxy.
+// runModelProfile resolves the runtime's assigned model profile and prints it
+// with its secret_ref (ADR-051): the harness reads the key from that
+// reference with its own identity. Until the compatibility window ends it
+// also prints the key as api_key, read from the configured secret store,
+// unless --metadata-only or KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false. The
+// key goes only to stdout and is never logged.
 func runModelProfile(args []string) int {
 	fs := flag.NewFlagSet("model profile", flag.ContinueOnError)
 	agentID := fs.String("agent-id", "", "agent UUID whose assigned model profile to resolve")
 	profileID := fs.String("profile-id", "", "model profile ID (must be assigned to the selected agent)")
-	metadataOnly := fs.Bool("metadata-only", false, "return assigned model metadata without resolving or exposing credentials")
+	metadataOnly := fs.Bool("metadata-only", false, "print the profile and its secret_ref without reading or printing the API key")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -80,12 +83,10 @@ func runModelProfile(args []string) int {
 		fmt.Fprintln(os.Stderr, "model profile is not active")
 		return 2
 	}
-	if *metadataOnly {
-		// Callers configuring an external credential source need no secret-store
-		// access or backend references. Keep the same assignment checks above.
+	if *metadataOnly || profile.AuthType != "api_key" || cfg.OmitModelCredentialInListings {
+		// ADR-051: the profile and its secret_ref, never the key. A harness
+		// reads the key from secret_ref with its own identity.
 		metadata := *profile
-		metadata.SecretBackend = ""
-		metadata.SecretRef = ""
 		metadata.CredentialStoreInstallation = ""
 		if err := json.NewEncoder(os.Stdout).Encode(metadata); err != nil {
 			fmt.Fprintf(os.Stderr, "write model profile metadata: %v\n", err)
@@ -93,28 +94,43 @@ func runModelProfile(args []string) int {
 		}
 		return 0
 	}
+	// Compatibility window (ADR-051): still print the key, marked
+	// deprecated, with a warning and an audit record.
+	value, getErr := modelProfileSecretGet(ctx, profile.SecretBackend, profile.SecretRef)
+	if getErr != nil || value == nil {
+		fmt.Fprintf(os.Stderr, "model profile credential unavailable: %v\n", getErr)
+		return 1
+	}
 	response := struct {
 		*ModelProfile
-		APIKey string `json:"api_key,omitempty"`
-	}{ModelProfile: profile}
-	if profile.AuthType == "api_key" {
-		store, storeErr := secrets.NewStoreFromEnv()
-		if storeErr != nil {
-			fmt.Fprintf(os.Stderr, "model profile credential store unavailable: %v\n", storeErr)
-			return 1
-		}
-		value, getErr := store.Get(ctx, profile.SecretBackend, profile.SecretRef)
-		if getErr != nil || value == nil {
-			fmt.Fprintf(os.Stderr, "model profile credential unavailable: %v\n", getErr)
-			return 1
-		}
-		response.APIKey = *value
-	}
+		APIKey       string   `json:"api_key"`
+		Deprecations []string `json:"deprecations"`
+	}{ModelProfile: profile, APIKey: *value, Deprecations: []string{keiruntime.ModelCredentialListingDeprecation}}
+	fmt.Fprintln(os.Stderr, "warning: api_key in `kei-proxy model profile` is deprecated (ADR-051) and is removed in the next minor release; read the key from secret_ref with the harness's own identity, then set KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false")
+	auditModelProfileCredentialRead(cfg, profile)
 	if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {
 		fmt.Fprintf(os.Stderr, "write model profile response: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// auditModelProfileCredentialRead appends the decision audit record for a
+// deprecated key read to the runtime's audit spool (KEI_PROXY_AUDIT, else the
+// spool under KEI_RUNTIME_STATE_DIR), which the collector ships. With neither
+// set, or when the append fails, the read is not audited and a warning says so.
+func auditModelProfileCredentialRead(cfg Config, profile *ModelProfile) {
+	path := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "warning: no audit spool (KEI_PROXY_AUDIT or KEI_RUNTIME_STATE_DIR); this key read is not audited")
+		return
+	}
+	record := keiruntime.ModelCredentialListingAuditEvent(keiruntime.ModelCredentialListingRead{
+		Surface: keiruntime.ModelCredentialSurfaceCLI, ProfileID: profile.ProfileID, AgentID: profile.AgentID, OrgID: profile.OrgID,
+	})
+	if err := keiruntime.NewAuditSpool(path, cfg.AuditMaxBytes).Append(keiruntime.EventClassDecision, record); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: audit spool append failed; this key read is not audited: %v\n", err)
+	}
 }
 
 func runModelProfiles(args []string) int {
@@ -150,4 +166,14 @@ func runModelProfiles(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// modelProfileSecretGet reads a model profile's API key from the configured
+// secret store. A variable so tests can stand in for the store.
+var modelProfileSecretGet = func(ctx context.Context, backend, ref string) (*string, error) {
+	store, err := secrets.NewStoreFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return store.Get(ctx, backend, ref)
 }

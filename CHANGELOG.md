@@ -11,6 +11,21 @@ catalog is unreachable before the first snapshot, the connector is unavailable;
 a later failed refresh retains the previous snapshot and cached credentials.
 Credential sync continues writing the local reference index for rollback.
 
+### Changed: model credentials by reference; the key in listings is deprecated (ADR-051)
+
+`GET /v1/model-config` and `kei-proxy model profile` now return an
+`api_key` profile's `secret_ref` (where its key is stored) and
+`credential_source` (`delivered` or `reference`). A harness reads the key
+from the customer's credential store with its own identity. For one minor
+release they still return the key (`credential`, `api_key`) with
+`deprecations: ["model_credential_in_listing"]`, a warning log and a
+decision audit record (`reason_code` `model_credential_in_listing_deprecated`);
+`KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false` drops the key now. The next
+minor release removes it. `--metadata-only` now prints `secret_ref` (still
+never the key). A failed key read on `/v1/model-config` answers `200` with
+`secret_ref` and `credential_error: credential_unavailable` instead of `500`.
+`auth_type` `none` is unchanged.
+
 ### Added: key file for the credential-sync private key
 
 `KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE` names a file that holds the base64

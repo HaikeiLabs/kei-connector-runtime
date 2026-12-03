@@ -12,14 +12,19 @@ import (
 )
 
 type ModelProfile struct {
-	ProfileID                   string `json:"profile_id"`
-	OrgID                       string `json:"org_id"`
-	AgentID                     string `json:"agent_id,omitempty"`
-	DisplayName                 string `json:"display_name"`
-	Endpoint                    string `json:"endpoint"`
-	DefaultModel                string `json:"default_model"`
-	AuthType                    string `json:"auth_type"`
-	Status                      string `json:"status"`
+	ProfileID    string `json:"profile_id"`
+	OrgID        string `json:"org_id"`
+	AgentID      string `json:"agent_id,omitempty"`
+	DisplayName  string `json:"display_name"`
+	Endpoint     string `json:"endpoint"`
+	DefaultModel string `json:"default_model"`
+	AuthType     string `json:"auth_type"`
+	Status       string `json:"status"`
+	// CredentialSource is how an api_key profile's key reaches the
+	// customer's credential store: "delivered" (credential sync writes it) or
+	// "reference" (the customer wrote it, HAI-1190). Empty for auth_type none,
+	// and empty when the control plane does not send it.
+	CredentialSource            string `json:"credential_source,omitempty"`
 	SecretBackend               string `json:"secret_backend,omitempty"`
 	SecretRef                   string `json:"secret_ref,omitempty"`
 	CredentialStoreInstallation string `json:"credential_store_installation_id,omitempty"`
@@ -205,6 +210,7 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 		CredentialStoreInstallationID *uuid.UUID `json:"credential_store_installation_id,omitempty"`
 		SecretBackend                 string     `json:"secret_backend"`
 		SecretRef                     string     `json:"secret_ref,omitempty"`
+		CredentialSource              string     `json:"credential_source,omitempty"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
 		return nil, fmt.Errorf("unmarshal model profile response: %w", err)
@@ -221,6 +227,8 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 		IsDefault:     profile.IsDefault,
 		SecretRef:     profile.SecretRef,
 		SecretBackend: profile.SecretBackend,
+		// ADR-051: passed through as sent; older control planes send none.
+		CredentialSource: profile.CredentialSource,
 	}
 	if profile.CredentialStoreInstallationID != nil {
 		result.CredentialStoreInstallation = profile.CredentialStoreInstallationID.String()
