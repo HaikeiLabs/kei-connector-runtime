@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added: key file for the credential-sync private key
+
+`KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE` names a file that holds the base64
+X25519 private key for credential sync. The file must be a regular file with
+owner-only permissions (`0400` or `0600`); `runtime bootstrap`, `runtime
+heartbeat` and `credential sync` refuse any wider permissions with an error
+that names the variable, so the key cannot sit in a group- or world-readable
+path. The file wins when the environment variable is also set, and every use
+of `KEI_CREDENTIAL_SYNC_PRIVATE_KEY` logs a deprecation warning; the key value
+is never printed or logged. Provision the key as a 0400 file owned by a user
+the harness does not run as, instead of exporting it in the environment where
+every same-user process can read it.
+
 ### Added: bind the selected agent to a named socket session
 
 `PUT /v1/session` accepts an optional host-selected `agent_id`, validates it
