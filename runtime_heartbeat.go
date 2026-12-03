@@ -92,7 +92,7 @@ func resolveIdentity(ctx context.Context, client RuntimeClient, loop *keiruntime
 				loop.Events.Terminal(keiruntime.ReasonContractMismatch)
 				return nil, heartbeatExitContract
 			}
-			if err := registerCredentialSyncKey(ctx, client, cfg); err != nil {
+			if err := registerCredentialSyncKey(ctx, client, cfg, loop.Warn); err != nil {
 				fmt.Fprintf(loop.Warn, "runtime heartbeat failed: %v\n", err)
 				return nil, heartbeatExitTransient
 			}

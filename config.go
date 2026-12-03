@@ -15,11 +15,15 @@ import (
 )
 
 type Config struct {
-	RuntimeControlPlaneURL        string
-	RuntimeToken                  string
-	RuntimeStateDir               string
-	CredentialSyncKeyID           string
-	CredentialSyncPrivateKey      string
+	RuntimeControlPlaneURL   string
+	RuntimeToken             string
+	RuntimeStateDir          string
+	CredentialSyncKeyID      string
+	CredentialSyncPrivateKey string
+	// CredentialSyncPrivateKeyFile is KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE:
+	// a file holding the base64 X25519 private key for sync. It wins over the
+	// deprecated KEI_CREDENTIAL_SYNC_PRIVATE_KEY environment variable.
+	CredentialSyncPrivateKeyFile  string
 	CredentialStoreInstallationID string
 	ProviderUserID                string
 	AuditPath                     string
@@ -137,6 +141,7 @@ func configFromEnv() Config {
 		RuntimeStateDir:               envOr("KEI_RUNTIME_STATE_DIR", statedir.DefaultPathOS()),
 		CredentialSyncKeyID:           os.Getenv("KEI_CREDENTIAL_SYNC_KEY_ID"),
 		CredentialSyncPrivateKey:      os.Getenv("KEI_CREDENTIAL_SYNC_PRIVATE_KEY"),
+		CredentialSyncPrivateKeyFile:  os.Getenv("KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE"),
 		CredentialStoreInstallationID: os.Getenv("KEI_CREDENTIAL_STORE_INSTALLATION_ID"),
 		ProviderUserID:                os.Getenv("KEI_PROXY_PROVIDER_USER"),
 		AuditPath:                     os.Getenv("KEI_PROXY_AUDIT"),
@@ -160,6 +165,7 @@ func (c Config) PolicyAuditPath() string    { return c.AuditPath }
 func (c Config) PolicyAuditMaxBytes() int64 { return c.AuditMaxBytes }
 func (c Config) SyncKeyID() string          { return c.CredentialSyncKeyID }
 func (c Config) SyncPrivateKey() string     { return c.CredentialSyncPrivateKey }
+func (c Config) SyncPrivateKeyFile() string { return c.CredentialSyncPrivateKeyFile }
 
 // IsRuntime identifies the customer-hosted installation path.
 func (c Config) IsRuntime() bool {

@@ -21,11 +21,12 @@ const (
 
 type fakeCredentialConfig struct{ url string }
 
-func (fakeCredentialConfig) IsRuntime() bool           { return true }
-func (c fakeCredentialConfig) ControlPlaneURL() string { return c.url }
-func (fakeCredentialConfig) Token() string             { return syncTestToken }
-func (fakeCredentialConfig) SyncKeyID() string         { return "sync-key-1" }
-func (fakeCredentialConfig) SyncPrivateKey() string    { return "unused-no-delivery-pending" }
+func (fakeCredentialConfig) IsRuntime() bool            { return true }
+func (c fakeCredentialConfig) ControlPlaneURL() string  { return c.url }
+func (fakeCredentialConfig) Token() string              { return syncTestToken }
+func (fakeCredentialConfig) SyncKeyID() string          { return "sync-key-1" }
+func (fakeCredentialConfig) SyncPrivateKey() string     { return "unused-no-delivery-pending" }
+func (fakeCredentialConfig) SyncPrivateKeyFile() string { return "" }
 
 type syncCatalog struct {
 	mu        sync.Mutex

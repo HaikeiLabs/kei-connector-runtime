@@ -17,6 +17,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/crypto"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/synckey"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
@@ -73,7 +74,7 @@ func runRuntimeBootstrap(args []string, stdout, stderr io.Writer, cfg Config, ne
 		fmt.Fprintln(stderr, "runtime bootstrap accepts no positional arguments and requires a positive --timeout")
 		return 2
 	}
-	identity, err := bootstrapRuntimeWithClient(context.Background(), cfg, *timeout, newClient)
+	identity, err := bootstrapRuntimeWithClient(context.Background(), cfg, *timeout, newClient, stderr)
 	if err != nil {
 		if IsRuntimeRevocation(err) {
 			RevokePolicyState(cfg)
@@ -133,7 +134,7 @@ func runRuntimeHeartbeat(ctx context.Context, args []string, stdin io.Reader, st
 		return heartbeatExitTransient
 	}
 	defer stateDir.release()
-	identity, err := bootstrapRuntimeWithClient(ctx, cfg, *timeout, newClient)
+	identity, err := bootstrapRuntimeWithClient(ctx, cfg, *timeout, newClient, stderr)
 	if err != nil {
 		if IsRuntimeRevocation(err) {
 			RevokePolicyState(cfg)
@@ -348,7 +349,7 @@ func heartbeatExitFor(err error, events *keiruntime.HeartbeatEmitter) int {
 	}
 }
 
-func bootstrapRuntimeWithClient(ctx context.Context, cfg Config, timeout time.Duration, newClient runtimeClientFactory) (*RuntimeIdentity, error) {
+func bootstrapRuntimeWithClient(ctx context.Context, cfg Config, timeout time.Duration, newClient runtimeClientFactory, warn io.Writer) (*RuntimeIdentity, error) {
 	if !cfg.IsRuntime() {
 		return nil, errors.New("KEI_RUNTIME_TOKEN is required for runtime bootstrap")
 	}
@@ -366,7 +367,7 @@ func bootstrapRuntimeWithClient(ctx context.Context, cfg Config, timeout time.Du
 	if err := client.Heartbeat(ctx, cfg.RuntimeToken, HeartbeatReport{RuntimeVersion: version}); err != nil {
 		return nil, fmt.Errorf("report runtime heartbeat: %w", err)
 	}
-	if err := registerCredentialSyncKey(ctx, client, cfg); err != nil {
+	if err := registerCredentialSyncKey(ctx, client, cfg, warn); err != nil {
 		return nil, err
 	}
 	return identity, nil
@@ -397,11 +398,15 @@ func syncToolManifest(ctx context.Context, cfg Config, timeout time.Duration, ne
 	}
 }
 
-func registerCredentialSyncKey(ctx context.Context, client RuntimeClient, cfg Config) error {
-	if cfg.CredentialStoreInstallationID == "" || cfg.CredentialSyncKeyID == "" || cfg.CredentialSyncPrivateKey == "" {
+func registerCredentialSyncKey(ctx context.Context, client RuntimeClient, cfg Config, warn io.Writer) error {
+	if cfg.CredentialStoreInstallationID == "" || cfg.CredentialSyncKeyID == "" || !synckey.Configured(cfg.CredentialSyncPrivateKey, cfg.CredentialSyncPrivateKeyFile) {
 		return nil
 	}
-	publicKey, err := crypto.PublicKey(cfg.CredentialSyncPrivateKey)
+	key, err := synckey.Resolve(cfg.CredentialSyncPrivateKey, cfg.CredentialSyncPrivateKeyFile, warn)
+	if err != nil {
+		return fmt.Errorf("resolve credential sync private key: %w", err)
+	}
+	publicKey, err := crypto.PublicKey(key)
 	if err != nil {
 		return fmt.Errorf("derive credential sync public key: %w", err)
 	}

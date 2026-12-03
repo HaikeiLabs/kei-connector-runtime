@@ -91,6 +91,7 @@ type CredentialConfig interface {
 	Token() string
 	SyncKeyID() string
 	SyncPrivateKey() string
+	SyncPrivateKeyFile() string
 }
 
 // HeartbeatClient is the subset of the root RuntimeClient that the heartbeat
