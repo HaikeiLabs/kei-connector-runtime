@@ -16,6 +16,12 @@ Use `PUT /v1/session` with a `kei.session/v2` request to create a named session.
 
 Regular named sessions expire after the configured idle TTL (30 minutes by default) and are recycled after the eight-hour maximum age (`pkg/pdp/session.go:63-65,96-97,236-264`). A session can also end through an explicit `DELETE /v1/session`, revocation, or daemon exit (`pkg/pdp/session.go:266-289,339-369`; `runtime/socket_authorize.go:745-760`). The pinned owner session does not expire from idleness; owner-session reconciliation ends and recreates it from the currently verified bundle subject (`runtime/socket_authorize.go:237-286`).
 
+## Credential-load lifecycle
+
+When identity credential release is enabled, linked sessions use an in-memory credential cache scoped to the runtime installation and user. Opening another chat for that user reuses the loaded credentials; ending a chat detaches only that chat, so its replacement does not repeat the I11 credential load. Bound OAuth MCP credentials are prefetched at session start and held in the same user-scoped cache. The cache is flushed when the installation is revoked or the daemon exits; policy reconciliation also flushes credentials for revoked sessions. Unreferenced user entries are zeroed after eight hours without an active chat, limiting idle credential retention while outliving the normal 30-minute session sweep.
+
+`PUT /v1/session` includes `credential_status` so harnesses can distinguish credential setup from session creation: `ready` means the credential load completed, `partial` means the load completed but one or more bound MCP prefetches failed, `unavailable` means the identity credential load failed after transient retries, `not_applicable` means this subject has no linked subject token, and `not_configured` means credential release is disabled. Session creation remains successful if credential loading is unavailable; the response status is diagnostic, and credential use continues to fail closed. `GET /v1/session` reports the status while that chat session is active.
+
 Session failures are distinct:
 
 - `session_not_found` means an ID was never created, has ended, or expired from idleness (`pkg/pdp/session.go:55-57,300-316`).

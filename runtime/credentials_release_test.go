@@ -111,11 +111,11 @@ func releaseBundle(t *testing.T) []byte {
 }
 
 func releasePDP(t *testing.T) http.Handler {
-	h, _ := releasePDPWithI11(t)
+	h, _, _ := releasePDPWithI11(t)
 	return h
 }
 
-func releasePDPWithI11(t *testing.T) (http.Handler, *releaseI11) {
+func releasePDPWithI11(t *testing.T) (http.Handler, *releaseI11, *keiruntime.LocalPDP) {
 	t.Helper()
 	dir := t.TempDir()
 	activateBundle(t, dir, releaseBundle(t))
@@ -128,14 +128,14 @@ func releasePDPWithI11(t *testing.T) (http.Handler, *releaseI11) {
 	t.Cleanup(l.Close)
 	l.SetIdentity(&keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"), AgentID: "agent-fixture-0001"})
 	l.SetCredentialStore(credrelease.NewStore(credrelease.NewClient(srv.URL, policyTestToken, 5*time.Second)))
-	return sessionHandler(t, l), i11
+	return sessionHandler(t, l), i11, l
 }
 
 // TestCredentialsReleaseRoute is the failing (red) test for the HAI-722
 // credential pass-through route. It fails until POST /v1/credentials:release
 // is implemented to match the contract.
 func TestCredentialsReleaseRoute(t *testing.T) {
-	h, i11 := releasePDPWithI11(t)
+	h, i11, l := releasePDPWithI11(t)
 	alice := createSession(t, h, "ext-alice")
 
 	release := func(capability, resource string) *httptest.ResponseRecorder {
@@ -197,6 +197,9 @@ func TestCredentialsReleaseRoute(t *testing.T) {
 		defer i11.notConnected.Store(false)
 		// A new session: alice's holds the credential the first case released.
 		fresh := createSession(t, h, "ext-alice")
+		// The user-scoped cache intentionally survives chat boundaries; drop
+		// this connector to model a missing/expired held credential.
+		l.DropConnectorCredential(fresh, releaseConnectorID, "")
 		rec := sessionRequest(h, http.MethodPost, "/v1/credentials:release", fresh,
 			fmt.Sprintf(`{"schema":"kei.credential-release-request/v1","tool":"github.get_issue","connector":{"connector_id":"%s","capability":"issue.get"},"resource":"repos/missing"}`, releaseConnectorID))
 		if rec.Code != http.StatusOK {

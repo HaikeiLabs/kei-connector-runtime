@@ -27,7 +27,8 @@ Environment:
   KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required)
   KEI_RUNTIME_TOKEN              runtime installation credential (required)
   KEI_RUNTIME_SOCKET_PATH        Unix socket path (default platform-dependent)
-  KEI_PROXY_LISTEN_ADDR          TCP listener address (default :8085)
+  KEI_PROXY_LISTEN_ADDR          TCP listener address (default 127.0.0.1:8085;
+                                 a wider address logs a warning)
   KEI_RUNTIME_STATE_DIR          policy bundle and audit state directory
 `,
 	"runtime": `Usage: kei-proxy runtime <bootstrap|heartbeat> [flags]
@@ -52,6 +53,10 @@ Commands:
   sync   process pending connector credential deliveries from Kei, write them
          to the configured secret store (KEI_SECRETS_BACKEND) and acknowledge
          them
+
+Exits 0 on success and 1 when the sync fails, including when a delivery
+cannot be processed or the configured secret store cannot be reached; exits
+2 on usage errors.
 
 Run "kei-proxy credential sync -h" for flags.
 `,

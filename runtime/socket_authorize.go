@@ -121,6 +121,7 @@ type socketCredentialReleaseCred struct {
 
 type socketSessionRequest struct {
 	Schema               string          `json:"schema"`
+	AgentID              string          `json:"agent_id,omitempty"`
 	ServicePrincipalID   string          `json:"service_principal_id,omitempty"`
 	ServicePrincipalName string          `json:"service_principal_name,omitempty"`
 	UserID               string          `json:"user_id,omitempty"`
@@ -146,12 +147,18 @@ func (r runtimeToolRegistrar) RegisterTools(ctx context.Context, token string, m
 }
 
 type socketDecisionEvent struct {
-	SpanID              string   `json:"span_id"`
-	InvokedAt           string   `json:"invoked_at"`
-	DelegationDepth     int      `json:"delegation_depth"`
-	AgentID             string   `json:"agent_id"`
-	Framework           string   `json:"framework"`
-	ToolName            string   `json:"tool_name"`
+	SpanID          string `json:"span_id"`
+	InvokedAt       string `json:"invoked_at"`
+	DelegationDepth int    `json:"delegation_depth"`
+	AgentID         string `json:"agent_id"`
+	Framework       string `json:"framework"`
+	ToolName        string `json:"tool_name"`
+	// ConnectorID and ConnectorCapability are set when the request named a
+	// connector capability. tool_name keeps the harness tool name the caller
+	// sent; the connector is recorded here so the two never overwrite each
+	// other and connector rows stay queryable by connector.
+	ConnectorID         *string  `json:"connector_id,omitempty"`
+	ConnectorCapability *string  `json:"connector_capability,omitempty"`
 	InvokingSubject     string   `json:"invoking_subject"`
 	OnBehalfOf          string   `json:"on_behalf_of,omitempty"`
 	ResourcesTouched    []string `json:"resources_touched"`
@@ -200,8 +207,13 @@ type LocalPDP struct {
 	emit              EmitAuditFunc
 	keychain          SessionKeychain
 
-	// creds creates per-session credential stores held in sessionCreds.
-	creds *credrelease.Store
+	// creds is the credential-release client template. Linked user sessions
+	// share one store per installation and user in credentialCache.
+	creds                     *credrelease.Store
+	credentialCacheMu         sync.Mutex
+	credentialCache           map[credentialCacheKey]*credentialCacheEntry
+	sessionCredentialEntries  sync.Map
+	sessionCredentialStatuses sync.Map
 	// secrets holds shared opaque_ref connector credentials in memory
 	// (HAI-1071); see connector_secrets.go.
 	secretsMu             sync.Mutex
@@ -220,7 +232,7 @@ type LocalPDP struct {
 	ownerBundleDigest     string
 	tokenlessOwnerSession bool
 	ownerUnavailable      bool
-	// endHooks run after a named session's credentials are dropped.
+	// endHooks run after a named session detaches from the shared credential cache.
 	endHooksMu sync.Mutex
 	endHooks   []func(id string)
 	// exportable is the KEI_EXPORTABLE_SERVICE_PRINCIPALS allow-list for
@@ -325,17 +337,15 @@ func (l *LocalPDP) reconcileOwnerSession() {
 	l.ownerID = id
 	l.ownerBundleDigest = status.BundleDigest
 	l.ownerUnavailable = false
-	if l.creds != nil {
-		l.sessionCreds.Store(id, l.creds.NewSession())
-		if !l.Sessions.Exists(id) {
-			l.dropSessionCredentials(id)
-			l.ownerID = ""
-			l.ownerBundleDigest = ""
-			l.ownerUnavailable = true
-			l.releaseOwnerSecretsLocked()
-			l.ownerMu.Unlock()
-			return
-		}
+	l.attachCredentialStore(id, sub)
+	if !l.Sessions.Exists(id) {
+		l.dropSessionCredentials(id)
+		l.ownerID = ""
+		l.ownerBundleDigest = ""
+		l.ownerUnavailable = true
+		l.releaseOwnerSecretsLocked()
+		l.ownerMu.Unlock()
+		return
 	}
 	l.ownerMu.Unlock()
 	if l.creds != nil {
@@ -376,6 +386,9 @@ func (l *LocalPDP) SweepSessions(ctx context.Context) {
 		case <-t.C:
 			if ended := l.Sessions.Sweep(); len(ended) > 0 {
 				slog.Info("sessions_expired", "count", len(ended))
+			}
+			if purged := l.purgeIdleCredentialCache(time.Now()); purged > 0 {
+				slog.Info("user_credential_cache_expired", "count", purged)
 			}
 		}
 	}
@@ -445,26 +458,82 @@ func (l *LocalPDP) credentialStore(id string) *credrelease.Store {
 		return nil
 	}
 	if v, ok := l.sessionCreds.Load(id); ok {
+		if entryValue, exists := l.sessionCredentialEntries.Load(id); exists {
+			entry := entryValue.(*credentialCacheEntry)
+			entry.mu.Lock()
+			entry.lastUsed = time.Now()
+			entry.mu.Unlock()
+		}
 		return v.(*credrelease.Store)
 	}
 	return nil
 }
 
-// flushSession zeroes session id's credentials; a named session's store is
-// also dropped.
+// flushSession zeroes credentials for a revoked session and removes its
+// shared user cache entry. Other active sessions for that user are revoked by
+// the same reconciliation and must not retain a credential copy.
 func (l *LocalPDP) flushSession(id string) {
-	l.dropSessionCredentials(id)
+	v, ok := l.sessionCreds.Load(id)
+	if !ok {
+		l.dropSessionCredentials(id)
+		return
+	}
+	store := v.(*credrelease.Store)
+	var sharedEntry *credentialCacheEntry
+	l.credentialCacheMu.Lock()
+	for key, entry := range l.credentialCache {
+		if entry.store == store {
+			sharedEntry = entry
+			delete(l.credentialCache, key)
+		}
+	}
+	l.credentialCacheMu.Unlock()
+	if sharedEntry != nil {
+		sharedEntry.mu.Lock()
+		sharedEntry.store.Flush()
+		sharedEntry.status = ""
+		sharedEntry.tokenDigest = [32]byte{}
+		sharedEntry.mu.Unlock()
+	} else {
+		store.Flush()
+	}
+	l.sessionCreds.Range(func(k, candidate any) bool {
+		if candidate.(*credrelease.Store) == store {
+			l.dropSessionCredentials(k.(string))
+		}
+		return true
+	})
 }
 
+// dropSessionCredentials detaches an ended chat from its user cache. The
+// installation/user cache deliberately survives idle session sweeps so the
+// next chat does not need another credential-release round trip.
 func (l *LocalPDP) dropSessionCredentials(id string) {
-	if v, ok := l.sessionCreds.LoadAndDelete(id); ok {
-		v.(*credrelease.Store).Flush()
+	if value, ok := l.sessionCredentialEntries.LoadAndDelete(id); ok {
+		entry := value.(*credentialCacheEntry)
+		entry.mu.Lock()
+		if entry.activeSessions > 0 {
+			entry.activeSessions--
+		}
+		entry.lastUsed = time.Now()
+		if !entry.shared {
+			entry.store.Flush()
+			entry.status = ""
+			entry.tokenDigest = [32]byte{}
+		}
+		entry.mu.Unlock()
+	} else if storeValue, ok := l.sessionCreds.Load(id); ok {
+		// Preserve the old flush guarantee for session stores attached directly
+		// by legacy callers that do not have a cache-entry record.
+		storeValue.(*credrelease.Store).Flush()
 	}
+	l.sessionCreds.Delete(id)
+	l.sessionCredentialStatuses.Delete(id)
 }
 
 // OnSessionEnd registers fn to run, once per named session, when the session
-// ends for any reason, after its credentials are dropped. fn runs on the
-// ending goroutine and must not block.
+// ends for any reason, after its credential-store reference is detached. fn
+// runs on the ending goroutine and must not block.
 func (l *LocalPDP) OnSessionEnd(fn func(id string)) {
 	l.endHooksMu.Lock()
 	defer l.endHooksMu.Unlock()
@@ -519,6 +588,17 @@ func (l *LocalPDP) AuthorizeConnector(ctx context.Context, req pdp.Request) (pdp
 		}
 		return g, nil, ctx.Err()
 	}
+	trustedAgent := l.trustedAgentIDForSession(req.Session)
+	if req.AgentID != "" && req.AgentID != trustedAgent {
+		code, reason := pdp.ReasonCode("agent_mismatch"), "the request agent does not match the session's assigned agent"
+		if trustedAgent == "" {
+			code, reason = "agent_not_assigned", "the session has no assigned Kei agent"
+		}
+		return pdp.ConnectorGrant{Decision: pdp.Decision{ReasonCode: code, DenySource: "identity", Reason: reason, BundleState: "ready"}}, id, ctx.Err()
+	}
+	if trustedAgent != "" {
+		req.AgentID = trustedAgent
+	}
 	g, err := e.EvaluateConnector(ctx, req)
 	return g, id, err
 }
@@ -544,12 +624,26 @@ func (l *LocalPDP) Close() {
 	l.stopConnectorSecrets()
 }
 
-// flushCredentials flushes every session's credentials.
+// flushCredentials flushes every held user and session credential.
 func (l *LocalPDP) flushCredentials() {
 	if l.creds != nil {
 		l.creds.Flush()
 	}
 	l.flushConnectorSecrets()
+	l.credentialCacheMu.Lock()
+	entries := make([]*credentialCacheEntry, 0, len(l.credentialCache))
+	for key, entry := range l.credentialCache {
+		entries = append(entries, entry)
+		delete(l.credentialCache, key)
+	}
+	l.credentialCacheMu.Unlock()
+	for _, entry := range entries {
+		entry.mu.Lock()
+		entry.store.Flush()
+		entry.status = ""
+		entry.tokenDigest = [32]byte{}
+		entry.mu.Unlock()
+	}
 	l.sessionCreds.Range(func(k, _ any) bool {
 		l.dropSessionCredentials(k.(string))
 		return true
@@ -736,8 +830,9 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 	})
 }
 
-// handleSessionEnd serves DELETE /v1/session: it ends the named session (or
-// the default one) and flushes only that session's credentials.
+// handleSessionEnd serves DELETE /v1/session and ends the named session. A
+// user-scoped credential cache, when enabled, remains available to that user's
+// other chats.
 func (l *LocalPDP) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 	id := session.FromRequest(r)
 	if !l.Sessions.EndID(id) {
@@ -807,6 +902,11 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l.refreshIdentityForBundle(r.Context())
+	selectedAgentID, assigned := l.resolveSessionAgent(req.AgentID)
+	if !assigned {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "the selected agent is unavailable or not assigned to this runtime installation")
+		return
+	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(body, &fields)
 	_, hasPrincipalID := fields["service_principal_id"]
@@ -816,7 +916,7 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "exactly one non-empty service-principal selector is required")
 			return
 		}
-		for _, forbidden := range []string{"user_id", "email", "status", "source", "external_id", "enrollment", "groups", "subject_token", "agent_id"} {
+		for _, forbidden := range []string{"user_id", "email", "status", "source", "external_id", "enrollment", "groups", "subject_token"} {
 			if _, supplied := fields[forbidden]; supplied {
 				writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "principal sessions do not accept caller-supplied identity fields")
 				return
@@ -826,40 +926,34 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "service principals require a kei.session/v2 request")
 			return
 		}
-		identity := l.identity.Load()
 		e := l.evaluator.Load()
-		if identity == nil || identity.AgentID == "" || e == nil {
+		if selectedAgentID == "" || e == nil {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "the trusted agent identity is unavailable")
 			return
 		}
 		var principal policybundle.ServicePrincipalIdentity
 		var ok bool
 		if hasPrincipalID {
-			principal, ok = e.BundleServicePrincipalIdentity(req.ServicePrincipalID, identity.AgentID)
+			principal, ok = e.BundleServicePrincipalIdentity(req.ServicePrincipalID, selectedAgentID)
 		} else {
-			principal, ok = e.BundleServicePrincipalIdentityByName(req.ServicePrincipalName, identity.AgentID)
+			principal, ok = e.BundleServicePrincipalIdentityByName(req.ServicePrincipalName, selectedAgentID)
 		}
 		if !ok {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "service principal is missing, disabled, expired, or not bound to this agent")
 			return
 		}
-		sub := pdp.Subject{SubjectKind: "service_principal", UserID: principal.ServicePrincipalID, Groups: principal.Groups, Status: pdp.StatusLinked, Source: "cli", Token: principal.SubjectToken}
+		sub := pdp.Subject{AgentID: selectedAgentID, SubjectKind: "service_principal", UserID: principal.ServicePrincipalID, Groups: principal.Groups, Status: pdp.StatusLinked, Source: "cli", Token: principal.SubjectToken}
 		id, err := l.Sessions.Create(sub)
 		if err != nil {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", err.Error())
 			return
 		}
-		if l.creds != nil {
-			l.sessionCreds.Store(id, l.creds.NewSession())
-			if !l.Sessions.Exists(id) {
-				l.dropSessionCredentials(id)
-			}
-		}
-		l.loadCredentials(r.Context(), id, sub)
+		l.attachCredentialStore(id, sub)
+		credentialStatus := l.loadCredentials(r.Context(), id, sub)
 		l.prefetchSharedSecrets(r.Context(), id)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, ServicePrincipalID: principal.ServicePrincipalID, SubjectType: "service_principal", IdleTTLSeconds: l.idleTTLSeconds()})
+		_ = json.NewEncoder(w).Encode(socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, ServicePrincipalID: principal.ServicePrincipalID, SubjectType: "service_principal", CredentialStatus: credentialStatus, IdleTTLSeconds: l.idleTTLSeconds()})
 		return
 	}
 	if req.UserID != "" || req.Email != "" || req.Status != "" || len(req.Enrollment) > 0 {
@@ -900,50 +994,32 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 			sub = resolveBundleSubject(e, req.Source, req.ExternalID)
 		}
 	}
+	sub.AgentID = selectedAgentID
 	id, err := l.Sessions.Create(sub)
 	if err != nil {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_session", err.Error())
 		return
 	}
-	if l.creds != nil {
-		l.sessionCreds.Store(id, l.creds.NewSession())
-		if !l.Sessions.Exists(id) {
-			// Ended before its store was attached: drop the orphan.
-			l.dropSessionCredentials(id)
-		}
-	}
-	l.loadCredentials(r.Context(), id, sub)
+	l.attachCredentialStore(id, sub)
+	credentialStatus := l.loadCredentials(r.Context(), id, sub)
 	l.prefetchSharedSecrets(r.Context(), id)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(socketSessionResponse{
-		Schema: sessionSchemaV2, SessionID: id, UserID: sub.UserID, Status: string(sub.Status),
-		IdleTTLSeconds: l.idleTTLSeconds(),
+		Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, UserID: sub.UserID, Status: string(sub.Status),
+		IdleTTLSeconds: l.idleTTLSeconds(), CredentialStatus: credentialStatus,
 	})
 }
 
-// loadCredentials makes the session's one I11 call for a linked subject. A
-// failure leaves the session without credentials (every use denies) but does
-// not fail the session itself; only the error class and safe request metadata
-// are logged.
-func (l *LocalPDP) loadCredentials(ctx context.Context, id string, sub pdp.Subject) {
-	store := l.credentialStore(id)
-	if store == nil || sub.Status != pdp.StatusLinked || sub.Token == "" {
-		return
+func (l *LocalPDP) resolveSessionAgent(requested string) (string, bool) {
+	identity := l.identity.Load()
+	if requested != "" {
+		return requested, identity != nil && identity.IsAgentAssigned(requested)
 	}
-	if err := store.Load(ctx, sub.UserID, sub.Token); err != nil {
-		attrs := []any{"error", err}
-		if host, requestID, responseRequestID, ok := credrelease.RequestDiagnostics(err); ok {
-			attrs = append(attrs, "credential_release_host", host, "credential_release_request_id", requestID)
-			if responseRequestID != "" && responseRequestID != requestID {
-				attrs = append(attrs, "credential_release_response_request_id", responseRequestID)
-			}
-		}
-		slog.Warn("session_credentials_unavailable", attrs...)
-		return
+	if identity == nil {
+		return "", true
 	}
-	// A DELETE or another PUT that landed before Load began must still win.
-	// A named session's end flushes its store, which discards this load.
+	return identity.AgentID, true
 }
 
 // resolveBundleSubject looks up (source, external_id) in the evaluator's
@@ -967,11 +1043,13 @@ func resolveBundleSubject(e *pdp.Evaluator, source, externalID string) pdp.Subje
 type socketSessionResponse struct {
 	Schema             string `json:"schema"`
 	SessionID          string `json:"session_id,omitempty"`
+	AgentID            string `json:"agent_id,omitempty"`
 	UserID             string `json:"user_id,omitempty"`
 	ServicePrincipalID string `json:"service_principal_id,omitempty"`
 	SubjectType        string `json:"subject_type,omitempty"`
 	Status             string `json:"status,omitempty"`
 	IdleTTLSeconds     int64  `json:"idle_ttl_seconds,omitempty"`
+	CredentialStatus   string `json:"credential_status,omitempty"`
 }
 
 func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
@@ -981,7 +1059,10 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		writeRuntimeError(w, http.StatusNotFound, string(pdp.ReasonSessionNotFound), "the session does not exist or has ended")
 		return
 	}
-	resp := socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, IdleTTLSeconds: l.idleTTLSeconds()}
+	resp := socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: subject.AgentID, IdleTTLSeconds: l.idleTTLSeconds()}
+	if status, ok := l.sessionCredentialStatuses.Load(id); ok {
+		resp.CredentialStatus = status.(string)
+	}
 	if subject.SubjectKind == "service_principal" {
 		resp.ServicePrincipalID = subject.UserID
 		resp.SubjectType = subject.SubjectKind
@@ -1052,9 +1133,9 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 	if l.emit != nil {
 		auditReq := req
 		if auditTrustedAgent {
-			// The request's AgentID is untrusted. Record the same assigned
-			// default identity used for the policy decision.
-			auditReq.AgentID = l.trustedAgentID()
+			// The request's AgentID is untrusted. Record the session-bound
+			// identity used for the policy decision.
+			auditReq.AgentID = l.trustedAgentIDForSession(sessionID)
 		}
 		data := l.decisionEventJSONWithUnmatched(auditReq, sessionID, d, "", unmatched)
 		l.emit(data)
@@ -1186,7 +1267,7 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 	if l.emit != nil {
 		auditReq := req
 		if auditTrustedAgent {
-			auditReq.AgentID = l.trustedAgentID()
+			auditReq.AgentID = l.trustedAgentIDForSession(sessionID)
 		}
 		// The record is the decision the caller got: a policy allow whose
 		// release failed is the deny with the release reason. credential_kind
@@ -1365,12 +1446,21 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 		spanID = uuid.NewString()
 	}
 	toolName := req.Tool
+	var connectorID, connectorCapability *string
 	if req.Connector != nil {
-		toolName = "connector:" + req.Connector.ConnectorID + "/" + req.Connector.Capability
+		connectorID = &req.Connector.ConnectorID
+		connectorCapability = &req.Connector.Capability
+		if toolName == "" {
+			// A request that never named a harness tool keeps the connector
+			// form in tool_name: connector calls stay queryable as a class and
+			// tool_name stays non-empty.
+			toolName = "connector:" + req.Connector.ConnectorID + "/" + req.Connector.Capability
+		}
 	}
 	e := socketDecisionEvent{
 		SpanID: spanID, InvokedAt: time.Now().UTC().Format(time.RFC3339Nano), DelegationDepth: req.DelegationDepth,
-		AgentID: req.AgentID, Framework: req.Framework, ToolName: toolName, ResourcesTouched: []string{},
+		AgentID: l.trustedAgentIDForSession(sessionID), Framework: req.Framework, ToolName: toolName, ResourcesTouched: []string{},
+		ConnectorID: connectorID, ConnectorCapability: connectorCapability,
 		Decision: "deny", BundleState: d.BundleState, DenySource: d.DenySource, ReasonCode: string(d.ReasonCode),
 		SyntaxCode: authorizeSyntaxCode(d), CredentialKind: credentialKind,
 	}

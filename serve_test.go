@@ -864,8 +864,8 @@ func TestHandleModelConfig(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
-		if response["model"] != "selected-model" || response["is_default"] != false {
-			t.Fatalf("response = %v, want selected non-default profile", response)
+		if response["agent_id"] != agentID || response["profile_id"] != profileID || response["model"] != "selected-model" || response["is_default"] != false {
+			t.Fatalf("response = %v, want selected agent and non-default profile identity", response)
 		}
 	})
 

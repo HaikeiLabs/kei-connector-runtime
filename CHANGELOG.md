@@ -17,6 +17,47 @@ never the key). A failed key read on `/v1/model-config` answers `200` with
 `secret_ref` and `credential_error: credential_unavailable` instead of `500`.
 `auth_type` `none` is unchanged.
 
+### Added: key file for the credential-sync private key
+
+`KEI_CREDENTIAL_SYNC_PRIVATE_KEY_FILE` names a file that holds the base64
+X25519 private key for credential sync. The file must be a regular file with
+owner-only permissions (`0400` or `0600`); `runtime bootstrap`, `runtime
+heartbeat` and `credential sync` refuse any wider permissions with an error
+that names the variable, so the key cannot sit in a group- or world-readable
+path. The file wins when the environment variable is also set, and every use
+of `KEI_CREDENTIAL_SYNC_PRIVATE_KEY` logs a deprecation warning; the key value
+is never printed or logged. Provision the key as a 0400 file owned by a user
+the harness does not run as, instead of exporting it in the environment where
+every same-user process can read it.
+
+### Fixed: `credential sync` exits non-zero when the secret store cannot be reached
+
+`kei-proxy credential sync` used to exit 0 even when the configured
+`KEI_SECRETS_BACKEND` store could not be reached: an external credential ref
+that could not be checked reported `backend_error` in the JSON output, and a
+claimed delivery whose backend write failed reported `backend_write_error`,
+while the command itself still succeeded. Both now exit 1 and print a stderr
+message naming the backend kind that could not be reached or written (never a
+reference or a value). The JSON output is unchanged, and other unresolved
+external-ref reasons (`not_found`, `permission_denied`, `no_backend`,
+`unqualified_name`), a catalog that cannot be listed, and usage errors keep
+their previous exit behavior.
+
+### Added: bind the selected agent to a named socket session
+
+`PUT /v1/session` accepts an optional host-selected `agent_id`, validates it
+against the authenticated installation assignment set, returns the resolved
+agent ID, and pins it to the session. Authorization, connector plans, credential
+release, and their audit attribution use that session-bound agent; per-call
+agent fields cannot switch it. Omitting the selector retains the runtime default.
+
+### Added: resolved agent/profile identity in `/v1/model-config`
+
+The credential-bearing local model config now includes the selected profile's
+`agent_id`, `profile_id`, and `is_default` fields alongside the existing model,
+endpoint, and credential. The runtime API remains responsible for validating
+that the selected agent and profile are assigned to the installation.
+
 ### Added: connector `connection` and `base_url` in `GET /v1/agent-config`
 
 kei-connector-contracts v0.18.0 → v0.21.1. The v2 bundle connector descriptor

@@ -127,6 +127,27 @@ func TestUseConnectorReleasesTheConnectorsToken(t *testing.T) {
 	}
 }
 
+func TestPrefetchConnectorCachesWithoutExposingTheToken(t *testing.T) {
+	bridge := &fakeConnectorResolve{t: t, replies: []func(http.ResponseWriter, string, string){released(canary)}}
+	s := loadedStore(t, bridge)
+	if err := s.PrefetchConnector(context.Background(), testSubject, testConnector, testResource); err != nil {
+		t.Fatal(err)
+	}
+	if bridge.count() != 1 {
+		t.Fatalf("prefetch calls = %d, want 1", bridge.count())
+	}
+	got, err := useConnector(s, testSubject, testResource)
+	if err != nil || got.AccessToken != canary {
+		t.Fatalf("cached use = %+v, %v", got, err)
+	}
+	if err := s.PrefetchConnector(context.Background(), testSubject, testConnector, testResource); err != nil {
+		t.Fatal(err)
+	}
+	if bridge.count() != 1 {
+		t.Fatalf("repeated prefetch calls = %d, want cached result", bridge.count())
+	}
+}
+
 func TestUseConnectorCachesPerConnectorAndResource(t *testing.T) {
 	bridge := &fakeConnectorResolve{t: t, replies: []func(http.ResponseWriter, string, string){released(canary)}}
 	s := loadedStore(t, bridge)

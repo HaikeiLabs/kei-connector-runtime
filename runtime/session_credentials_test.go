@@ -20,13 +20,20 @@ import (
 // sessionI11 is a fake identity service that records the subject token of
 // each connectorCredentials:resolve call and returns one github credential.
 type sessionI11 struct {
-	mu       sync.Mutex
-	subjects []string
+	mu           sync.Mutex
+	subjects     []string
+	failuresLeft int
 }
 
 func (f *sessionI11) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.subjects = append(f.subjects, r.Header.Get("X-Kei-Subject-Token"))
+	if f.failuresLeft > 0 {
+		f.failuresLeft--
+		f.mu.Unlock()
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	f.mu.Unlock()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"credentials": []map[string]string{{"provider": "github", "access_token": "gh-session-token", "token_type": "Bearer"}},
@@ -77,6 +84,79 @@ func requireFlushed(t *testing.T, l *keiruntime.LocalPDP, sessionID, subject str
 	var denied *credrelease.DeniedError
 	if !errors.As(err, &denied) {
 		t.Fatalf("err = %v, want a denial", err)
+	}
+}
+
+func TestSessionCredentialsCacheSurvivesIdleSweep(t *testing.T) {
+	l, f := newCredentialPDP(t, t.TempDir())
+	l.SetIdentity(&keiruntime.Identity{ID: "inst-cache-test", OrgID: "org-cache-test", WorkspaceID: strPtr("ws-cache-test")})
+	l.SetKeychain(&fakeKeychain{token: "cli-subject-token", userID: "u-1"})
+	l.SetSessionIdleTTL(10 * time.Millisecond)
+	h := sessionHandler(t, l)
+
+	firstResponse := sessionRequest(h, http.MethodPut, "/v1/session", "", `{"schema":"kei.session/v2","source":"cli"}`)
+	if firstResponse.Code != http.StatusCreated {
+		t.Fatalf("first session = %d %s", firstResponse.Code, firstResponse.Body.String())
+	}
+	var first struct {
+		SessionID        string `json:"session_id"`
+		CredentialStatus string `json:"credential_status"`
+	}
+	if err := json.Unmarshal(firstResponse.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.CredentialStatus != "ready" {
+		t.Fatalf("credential_status = %q, want ready", first.CredentialStatus)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if ended := l.Sessions.Sweep(); len(ended) != 1 || ended[0] != first.SessionID {
+		t.Fatalf("swept sessions = %v, want %q", ended, first.SessionID)
+	}
+	requireFlushed(t, l, first.SessionID, "u-1")
+
+	second := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"cli"}`)
+	requireHeld(t, l, second, "u-1")
+	if got := f.calls(); len(got) != 1 {
+		t.Fatalf("I11 calls after idle sweep = %d, want one shared user load", len(got))
+	}
+}
+
+func TestSessionCredentialsAreScopedByUser(t *testing.T) {
+	l, f := newCredentialPDP(t, t.TempDir())
+	l.SetIdentity(&keiruntime.Identity{ID: "inst-cache-test", OrgID: "org-cache-test", WorkspaceID: strPtr("ws-cache-test")})
+	keychain := &fakeKeychain{token: "first-subject-token", userID: "u-1"}
+	l.SetKeychain(keychain)
+	h := sessionHandler(t, l)
+	first := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"cli"}`)
+	keychain.token, keychain.userID = "second-subject-token", "u-2"
+	second := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"cli"}`)
+	requireHeld(t, l, first, "u-1")
+	requireHeld(t, l, second, "u-2")
+	if got := f.calls(); len(got) != 2 {
+		t.Fatalf("I11 calls for separate users = %d, want 2", len(got))
+	}
+}
+
+func TestSessionCredentialLoadRetriesTransientFailure(t *testing.T) {
+	l, f := newCredentialPDP(t, t.TempDir())
+	f.failuresLeft = 2
+	l.SetKeychain(&fakeKeychain{token: "cli-subject-token", userID: "u-1"})
+	h := sessionHandler(t, l)
+	response := sessionRequest(h, http.MethodPut, "/v1/session", "", `{"schema":"kei.session/v2","source":"cli"}`)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("session = %d %s", response.Code, response.Body.String())
+	}
+	var out struct {
+		CredentialStatus string `json:"credential_status"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.CredentialStatus != "ready" {
+		t.Fatalf("credential_status = %q, want ready", out.CredentialStatus)
+	}
+	if got := len(f.calls()); got != 3 {
+		t.Fatalf("I11 attempts = %d, want 3", got)
 	}
 }
 
@@ -188,7 +268,7 @@ func TestSessionCredentialsReconcileRevocationFlushes(t *testing.T) {
 	activateBundle(t, dir, bundleWithIdentities(t, []policybundle.Identity{
 		{Source: "discord", ExternalID: "ext-linked", UserID: "u-alice", Status: "linked", SubjectToken: "es256-subject-alice"},
 	}))
-	l, _ := newCredentialPDP(t, dir)
+	l, f := newCredentialPDP(t, dir)
 	l.SetIdentity(&keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001")})
 	h := sessionHandler(t, l)
 	id := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"discord","external_id":"ext-linked"}`)
@@ -201,6 +281,19 @@ func TestSessionCredentialsReconcileRevocationFlushes(t *testing.T) {
 	activateBundle(t, dir, bytes.Replace(next, []byte(`"bundle_version":1`), []byte(`"bundle_version":2`), 1))
 	l.AfterSync(nil)
 	requireFlushed(t, l, id, "u-alice")
+
+	// A subsequent relink must create a fresh cache entry rather than reusing
+	// the credentials flushed by revocation.
+	relinked := bundleWithIdentities(t, []policybundle.Identity{
+		{Source: "discord", ExternalID: "ext-linked", UserID: "u-alice", Status: "linked", SubjectToken: "es256-subject-alice"},
+	})
+	activateBundle(t, dir, bytes.Replace(relinked, []byte(`"bundle_version":1`), []byte(`"bundle_version":3`), 1))
+	l.AfterSync(nil)
+	fresh := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"discord","external_id":"ext-linked"}`)
+	requireHeld(t, l, fresh, "u-alice")
+	if got := f.calls(); len(got) != 2 {
+		t.Fatalf("I11 calls after relink = %d, want a new load after revocation", len(got))
+	}
 }
 
 func TestSessionCredentialsLegacyModeNeverFetches(t *testing.T) {

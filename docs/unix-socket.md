@@ -155,12 +155,17 @@ The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
 `POST /v1/session:subjectToken` (see below). Session creation accepts only `kei.session/v2`;
 the legacy `kei.session/v1` request is rejected. GET or DELETE without
 `X-Kei-Session` returns `404 session_not_found`; the operations apply only to
-named sessions. `GET /v1/model-config` returns the runtime's
-assigned model profile as a config source, and for an `api_key` profile it
-names where the provider key is stored (`secret_ref`, see
-[Model credentials](#get-v1model-config-model-credentials-by-reference) below);
-inference **never** goes through kei-proxy, and the harness calls the provider
-directly. Governed tool authorization — the PEP — uses the local PDP on the
+named sessions. `GET /v1/model-config` returns the selected assigned profile's
+agent ID, profile ID, model, endpoint and default flag, and for an `api_key`
+profile it names where the provider key is stored (`secret_ref`, see
+[Model credentials](#get-v1model-config-model-credentials-by-reference) below).
+Optional `agent_id` selects an agent assigned to this runtime; without it, the
+runtime's default agent is used. Optional `profile_id` selects an active profile
+assigned to that agent; without it, that agent's default profile is used. A
+profile ID without an agent ID is checked against the runtime's default agent.
+The control plane validates both assignments, and invalid selections do not fall
+back. Inference **never** goes through kei-proxy, and the harness calls the
+provider directly. Governed tool authorization — the PEP — uses the local PDP on the
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize`
 is the only route that does not require a bearer token on the Unix socket;
 mode `0600` limits access to processes running as the proxy's OS user.
@@ -182,6 +187,8 @@ helper does that read.
 
 ```json
 {
+  "agent_id": "00000000-0000-4000-8000-0000000c0002",
+  "profile_id": "00000000-0000-4000-8000-0000000c0001",
   "model": "gpt-4.1",
   "endpoint": "https://api.openai.com/v1",
   "auth_type": "api_key",
@@ -195,6 +202,7 @@ helper does that read.
 
 | Field | Meaning |
 |---|---|
+| `agent_id`, `profile_id` | The selected agent and profile (see the `agent_id` and `profile_id` query parameters above) |
 | `auth_type` | `api_key` or `none` |
 | `credential_source` | `delivered` (credential sync wrote the key), `reference` (the customer wrote it, HAI-1190), or absent when the control plane does not send it |
 | `secret_ref` | Where the key is: `aws-secrets-manager://<region>/<name>`, `https://<vault>.vault.azure.net/secrets/<name>[/<version>]` or `projects/<project>/secrets/<name>[/versions/<n>]`. A location, not a secret: reading it needs store permission. Only for `api_key`. |
@@ -269,33 +277,37 @@ its own connector credentials, and nothing it holds is visible to another.
 
 - **Create:** `PUT /v1/session` with
   `{"schema":"kei.session/v2","source":"discord","external_id":"..."}` (or
-  `"source":"cli"`) answers `201`. A bound service principal instead uses
+  `"source":"cli"`) answers `201`. An optional host-controlled `agent_id` selects
+  an agent assigned to this runtime installation; if omitted, the default agent
+  is used. The runtime validates the selection against authenticated whoami
+  assignments and pins it to the session. Per-call agent fields cannot change it. A bound service principal instead uses
   exactly one typed selector: `{"schema":"kei.session/v2","service_principal_id":"<id>"}`
-  or `{"schema":"kei.session/v2","service_principal_name":"kei-bug-intake"}`.
-  Supplying both selectors is rejected. The runtime resolves the ID or name only
-  in the fresh bundle identity for its trusted agent; groups and the subject token
-  come from that identity. Caller-supplied
-  user, status, source, group, agent, enrollment, and token fields are rejected.
-  Missing, ambiguous, disabled, expired, or differently bound principals cannot
-  open a session. Names are resolved only among this runtime agent's bundle
-  identities; older bundles without `service_principal_name` still support the ID
-  selector. Principal audit records use `service_principal:<id>`. Principal
+  or `{"schema":"kei.session/v2","service_principal_name":"kei-bug-intake"}`;
+  either request may include the same optional `agent_id` selector. Supplying
+  both principal selectors is rejected. The runtime resolves the ID or
+  name only in the fresh bundle identity for the selected agent; groups and the
+  subject token come from that identity. Caller-supplied user, status, source,
+  group, enrollment, and token fields are rejected.
+  Unassigned agents and missing, ambiguous, disabled, expired, or differently
+  bound principals cannot open a session. Names are resolved only among the
+  selected agent's bundle identities; older bundles without
+  `service_principal_name` still support the ID selector. Principal audit records use `service_principal:<id>`. Principal
   credential release remains tool-bound and supports shared connections only.
   Both forms answer `201`:
 
   ```json
-  {"schema":"kei.session/v2","session_id":"ks_…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800}
+  {"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800}
   ```
 
   A principal session response identifies the typed subject without labeling it
-  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800}`.
+  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800}`.
   `session_id` is opaque and unguessable (`ks_` + 32 random bytes,
   base64url), held in daemon memory only.
 - **Use:** send `X-Kei-Session: <session_id>` on `POST /v1/authorize`,
   `/v1/credentials:release`, `/v1/commands:run`, and
-  `GET`/`DELETE /v1/session`. A decision uses only that session's subject and
-  credentials. A header, not a body field, so one mechanism works on every
-  route (the bodies reject unknown fields).
+  `GET`/`DELETE /v1/session`. A decision uses only that session's subject,
+  validated agent identity, and credentials. A header, not a body field, so one
+  mechanism works on every route (the bodies reject unknown fields).
 - **Fail closed:** an id that was never created, has ended or expired denies
   `session_not_found`: a `deny` decision on `/v1/authorize`, a deny on
   `commands:run`, `404` on `GET`/`DELETE`.
@@ -694,8 +706,9 @@ beside `serve` refuses to run; a `serve` started after a heartbeat already owns
 the state directory exits non-zero. See "Runtime heartbeat" in the README.
 
 For the existing OpenWebUI deployment the runtime also keeps its TCP listener on
-`KEI_PROXY_LISTEN_ADDR` (default `:8085`). OpenWebUI continues to reach the
-runtime at `http://connector-runtime:8085/v1` as before.
+`KEI_PROXY_LISTEN_ADDR` (default `127.0.0.1:8085`, loopback only). An Open WebUI
+in the same container reaches it at `http://127.0.0.1:8085/v1`. One in another
+container needs an explicit wider address (see [The TCP listener](#the-tcp-listener)).
 
 ### Optional: companion container in Kubernetes
 
@@ -775,9 +788,10 @@ policy-only route.
    `/run/kei-proxy/runtime.sock`) and confirm `GET /readyz` succeeds through
    that client. Keep bearer authentication for model and session routes; the
    local `POST /v1/authorize` route is the sole socket-only exception.
-4. Keep Docker/OpenWebUI clients on `http://connector-runtime:8085/v1` during
-   rollout. Once a deployment no longer needs TCP, bind it to loopback with
-   `KEI_PROXY_LISTEN_ADDR=127.0.0.1:8085` and avoid publishing the port.
+4. Keep the TCP listener on its loopback default (`127.0.0.1:8085`) and do not
+   publish the port. A client in another container needs an explicit wider
+   `KEI_PROXY_LISTEN_ADDR` during rollout; remove it once that client uses the
+   socket.
 5. Confirm runtime logs contain `runtime_unix_listener_started` with the
    expected path and mode. A stale socket file left by a crash is replaced
    automatically. An active socket at the path (another runtime is serving),
@@ -786,8 +800,10 @@ policy-only route.
 
 ## The TCP listener
 
-`serve` still opens the TCP listener on `KEI_PROXY_LISTEN_ADDR` (default
-`:8085`) for the existing Docker same-container OpenWebUI deployment. Harness
-deployments that use the socket should not publish this port. To disable
-external TCP access, bind the listener to loopback with
-`KEI_PROXY_LISTEN_ADDR=127.0.0.1:8085`.
+`serve` still opens the TCP listener on `KEI_PROXY_LISTEN_ADDR` for the
+existing Docker same-container OpenWebUI deployment. It defaults to
+`127.0.0.1:8085`, loopback only, so nothing outside the host or container can
+reach it. Binding beyond loopback takes an explicit address, such as
+`KEI_PROXY_LISTEN_ADDR=0.0.0.0:8085`, and `serve` logs the WARN
+`runtime_http_listener_not_loopback` at startup when it does. The governed
+surface is the owner-only Unix socket; do not publish the TCP port.

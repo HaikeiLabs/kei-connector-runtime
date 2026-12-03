@@ -24,6 +24,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/listenaddr"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
@@ -33,7 +34,7 @@ import (
 )
 
 const (
-	defaultListenAddr     = ":8085"
+	defaultListenAddr     = "127.0.0.1:8085"
 	shutdownFlushTimeout  = 5 * time.Second
 	collectorPollInterval = time.Minute
 )
@@ -95,6 +96,10 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		_ = unixListener.Close()
 		_ = os.Remove(socketPath)
 	}()
+	if !listenaddr.IsLoopback(addr) {
+		slog.Warn("runtime_http_listener_not_loopback", "addr", addr,
+			"hint", "KEI_PROXY_LISTEN_ADDR binds the TCP listener beyond loopback; the governed surface is the owner-only Unix socket, so keep this port off any network you do not control")
+	}
 	tcpListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		slog.Error("runtime_http_listener_failed", "addr", addr, "error", err)
@@ -429,10 +434,9 @@ func (h *runtimeHTTPHandler) handleHealth(w http.ResponseWriter, r *http.Request
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-// handleModelConfig serves GET /v1/model-config (HAI-671): returns the runtime's
-// assigned model profile as a config source for the harness. The Unix-socket
-// handler applies auth before reaching this method; on the external TCP listener
-// this path requires runtime-token auth.
+// handleModelProfiles serves GET /v1/model-profiles with active assigned
+// profile metadata for the selected agent. The Unix-socket handler applies
+// auth before reaching this method; TCP requires runtime-token auth.
 func (h *runtimeHTTPHandler) handleModelProfiles(w http.ResponseWriter, r *http.Request) {
 	if err := h.runtimeConfigError(); err != nil {
 		writeRuntimeError(w, http.StatusServiceUnavailable, "runtime_not_configured", err.Error())
@@ -477,6 +481,10 @@ func (h *runtimeHTTPHandler) handleModels(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleModelConfig serves GET /v1/model-config (HAI-671): returns the selected
+// assigned profile and its agent/profile identity as a config source for the
+// harness. The Unix-socket handler applies auth before reaching this method;
+// TCP requires runtime-token auth.
 func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Request) {
 	if err := h.runtimeConfigError(); err != nil {
 		writeRuntimeError(w, http.StatusServiceUnavailable, "runtime_not_configured", err.Error())
@@ -515,6 +523,7 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 	}
 
 	resp := modelConfigResponse{
+		AgentID: profile.AgentID, ProfileID: profile.ProfileID,
 		Model: profile.DefaultModel, Endpoint: profile.Endpoint, AuthType: profile.AuthType, IsDefault: profile.IsDefault,
 	}
 	if profile.AuthType == "api_key" {
@@ -539,6 +548,8 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 // it names the key's location (secret_ref) and, until the ADR-051
 // compatibility window ends, still carries the key as credential.
 type modelConfigResponse struct {
+	AgentID          string   `json:"agent_id"`
+	ProfileID        string   `json:"profile_id"`
 	Model            string   `json:"model"`
 	Endpoint         string   `json:"endpoint"`
 	AuthType         string   `json:"auth_type,omitempty"`
