@@ -36,6 +36,9 @@ jobs:
           go-version: "1.27"
           cache-dependency-path: go.sum
 
+      - name: Mark the mounted workspace as a safe Git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Build
         run: go build ./...
 
