@@ -57,7 +57,8 @@ func TestDeliveredRunResolverAuthorizesThenReadsFakeBackend(t *testing.T) {
 	value := "fake-secret-value"
 	store := &fakeRunSecretStore{value: &value}
 	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "api_token"}, CredentialBackend: "aws-secrets-manager", CredentialSecretRef: secretRef}}}
-	resolver := deliveredRunResolver{cfg: Config{RuntimeStateDir: filepath.Dir(index)}, store: store, authorization: auth}
+	server := runLocationServer(t, id, "api_token", "delivered", "aws-secrets-manager", secretRef)
+	resolver := deliveredRunResolver{cfg: Config{ControlPlaneURL: server.URL, RuntimeToken: "token"}, store: store, authorization: auth}
 	got, _, err := resolver.Resolve(context.Background(), id, "api_token")
 	if err != nil || got != value || store.reads != 1 || auth.gotResource != "kei://connectors/"+id+"/api_token" {
 		t.Fatalf("resolve=%q err=%v reads=%d resource=%q", got, err, store.reads, auth.gotResource)
@@ -415,15 +416,17 @@ func TestDeliveredRunResolverReadsAnExternalRef(t *testing.T) {
 	}
 	value := "fake-external-value"
 	store := &recordingRunSecretStore{value: value}
-	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: externalRef, CredentialSource: contract.CredentialSourceOpaqueRef}, CredentialBackend: "aws-secrets-manager"}}}
-	got, _, err := (deliveredRunResolver{cfg: Config{RuntimeStateDir: filepath.Dir(index)}, store: store, authorization: auth}).Resolve(context.Background(), id, "api_key")
+	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "kei://connectors/" + id + "/api_key", CredentialSource: contract.CredentialSourceOpaqueRef}, CredentialBackend: "aws-secrets-manager"}}}
+	server := runLocationServer(t, id, "api_key", "reference", "aws-secrets-manager", externalRef)
+	cfg := Config{ControlPlaneURL: server.URL, RuntimeToken: "token"}
+	got, _, err := (deliveredRunResolver{cfg: cfg, store: store, authorization: auth}).Resolve(context.Background(), id, "api_key")
 	if err != nil || got != value || len(store.refs) != 1 || store.refs[0] != externalRef {
 		t.Fatalf("resolve=%q err=%v refs=%v", got, err, store.refs)
 	}
 	// Another backend on the descriptor is refused before any read.
 	auth.response.Connector.CredentialBackend = "azure-key-vault"
 	store.refs = nil
-	if _, _, err := (deliveredRunResolver{cfg: Config{RuntimeStateDir: filepath.Dir(index)}, store: store, authorization: auth}).Resolve(context.Background(), id, "api_key"); err == nil || len(store.refs) != 0 {
+	if _, _, err := (deliveredRunResolver{cfg: cfg, store: store, authorization: auth}).Resolve(context.Background(), id, "api_key"); err == nil || len(store.refs) != 0 {
 		t.Fatalf("backend mismatch: err=%v refs=%v", err, store.refs)
 	}
 }
@@ -442,20 +445,35 @@ func (*recordingRunSecretStore) Put(context.Context, string, string, string) err
 func (*recordingRunSecretStore) Delete(context.Context, string, string) error      { return nil }
 func (*recordingRunSecretStore) Validate(context.Context, string, string) error    { return nil }
 
-// HAI-1023: kei-proxy run verifies an external entry by its bare
-// credential_ref, so a catalog-qualified Azure ref needs no vault env.
-func TestDeliveredRunResolverVerifiesCatalogSecretRefWithoutVaultEnv(t *testing.T) {
-	t.Setenv("KEI_SECRETS_AZURE_VAULT_URL", "")
-	const id = "00000000-0000-4000-8000-000000001000"
-	const qualified = "https://acme.vault.azure.net/secrets/crm-api-key"
-	index := filepath.Join(t.TempDir(), "connector-credentials.json")
-	if err := credentials.WriteExternalConnectorReference(index, credentials.ConnectorReference{ConnectorID: id, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: qualified, External: true}, "crm-api-key"); err != nil {
-		t.Fatal(err)
-	}
-	store := &recordingRunSecretStore{value: "fake-external-value"}
-	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "crm-api-key", CredentialSource: contract.CredentialSourceOpaqueRef}, CredentialBackend: "azure-key-vault"}}}
-	got, _, err := (deliveredRunResolver{cfg: Config{RuntimeStateDir: filepath.Dir(index)}, store: store, authorization: auth}).Resolve(context.Background(), id, "api_key")
-	if err != nil || got != "fake-external-value" || len(store.refs) != 1 || store.refs[0] != qualified {
-		t.Fatalf("resolve=%q err=%v refs=%v", got, err, store.refs)
+func runLocationServer(t *testing.T, id, field, source, backend, ref string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runtime/connector-credential-locations" || r.Header.Get("Authorization") != "Bearer token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"connector_credential_locations":[{"connector_id":%q,"field":%q,"credential_source":%q,"secret_backend":%q,"secret_ref":%q}],"next_page_token":""}`, id, field, source, backend, ref)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestDeliveredRunResolverUsesCatalogWithoutLocalIndex(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000123"
+	ref := "aws-secrets-manager://region/connectors/" + id + "/api_token"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runtime/connector-credential-locations" || r.Header.Get("Authorization") != "Bearer token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"connector_credential_locations":[{"connector_id":%q,"field":"api_token","credential_source":"delivered","secret_backend":"aws-secrets-manager","secret_ref":%q,"generation":1}],"next_page_token":""}`, id, ref)
+	}))
+	defer server.Close()
+	value := "secret-value"
+	store := &fakeRunSecretStore{value: &value}
+	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "api_token", CredentialSource: contract.CredentialSourceOpaqueRef}, CredentialBackend: "aws-secrets-manager", CredentialSecretRef: ref}}}
+	resolver := deliveredRunResolver{cfg: Config{RuntimeStateDir: t.TempDir(), ControlPlaneURL: server.URL, RuntimeToken: "token"}, store: store, authorization: auth}
+	if got, _, err := resolver.Resolve(context.Background(), id, "api_token"); err != nil || got != value {
+		t.Fatalf("resolve from catalog: %v", err)
 	}
 }

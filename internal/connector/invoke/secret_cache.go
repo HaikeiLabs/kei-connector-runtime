@@ -49,9 +49,10 @@ type SecretCacheOptions struct {
 // SecretCache is the daemon's in-memory store of shared connector
 // credentials. The zero value is not usable; call NewSecretCache.
 type SecretCache struct {
-	resolver SecretResolver
-	opts     SecretCacheOptions
-	wake     chan struct{}
+	resolver  SecretResolver
+	refreshMu sync.Mutex
+	opts      SecretCacheOptions
+	wake      chan struct{}
 
 	mu       sync.Mutex
 	entries  map[string]*secretEntry // by connector id
@@ -86,6 +87,9 @@ func NewSecretCache(r SecretResolver, opts SecretCacheOptions) *SecretCache {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if r.Locations != nil {
+		r.snapshot = &locationSnapshot{}
 	}
 	return &SecretCache{
 		resolver: r,
@@ -233,8 +237,7 @@ func (c *SecretCache) Resolve(ctx context.Context, conn policybundle.Connector) 
 	return "", &SecretError{"credential_unavailable", "the connector credential is not loaded"}
 }
 
-// CheckExternalField checks an external reference against the local
-// connector reference index; it reads no secret.
+// CheckExternalField checks an external reference against the current snapshot.
 func (c *SecretCache) CheckExternalField(conn policybundle.Connector, field string) error {
 	return c.resolver.CheckExternalField(conn, field)
 }
@@ -292,6 +295,17 @@ func (c *SecretCache) nextWait() time.Duration {
 // Refresh loads every due entry now, concurrently, and waits for the loads.
 // With no live session nothing is loaded.
 func (c *SecretCache) Refresh(ctx context.Context) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.mu.Lock()
+	active := len(c.sessions) > 0
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+	if c.resolver.Locations != nil && !c.refreshLocations(ctx) {
+		return
+	}
 	c.mu.Lock()
 	if len(c.sessions) == 0 {
 		c.mu.Unlock()
@@ -351,7 +365,7 @@ func (c *SecretCache) load(ctx context.Context, e *secretEntry, epoch uint64) {
 		slog.Warn("shared_credential_refresh_failed", "connector_id", conn.ID, "reason_code", se.Code, "failures", e.failures, "kept_loaded_value", true)
 		return
 	}
-	// The descriptor or index no longer resolves: drop any held value.
+	// The descriptor or location no longer resolves: drop any held value.
 	e.value, e.loaded, e.err = "", false, se
 	slog.Warn("shared_credential_load_failed", "connector_id", conn.ID, "reason_code", se.Code, "failures", e.failures)
 }
@@ -363,4 +377,63 @@ func (c *SecretCache) backoff(n int) time.Duration {
 		d *= 2
 	}
 	return min(d, c.opts.MaxBackoff)
+}
+
+func (c *SecretCache) refreshLocations(ctx context.Context) bool {
+	snap := c.resolver.snapshot
+	snap.mu.RLock()
+	etag := snap.etag
+	snap.mu.RUnlock()
+	rows, tag, unchanged, err := c.resolver.Locations.List(ctx, etag)
+	if err != nil {
+		c.mu.Lock()
+		now := c.opts.Now()
+		for _, e := range c.entries {
+			if !now.Before(e.nextAttempt) {
+				e.failures++
+				e.nextAttempt = now.Add(c.backoff(e.failures))
+				if !e.loaded {
+					e.err = &SecretError{"credential_unavailable", "the connector credential is not available"}
+				}
+			}
+		}
+		c.mu.Unlock()
+		return false
+	}
+	if unchanged {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap.mu.Lock()
+	old := snap.rows
+	snap.rows, snap.etag = append([]CredentialLocation(nil), rows...), tag
+	snap.mu.Unlock()
+	for id, e := range c.entries {
+		before, after := []CredentialLocation{}, []CredentialLocation{}
+		for _, row := range old {
+			if row.ConnectorID == id {
+				before = append(before, row)
+			}
+		}
+		for _, row := range rows {
+			if row.ConnectorID == id {
+				after = append(after, row)
+			}
+		}
+		changed := len(before) != len(after)
+		if !changed {
+			for i := range before {
+				if before[i] != after[i] {
+					changed = true
+					break
+				}
+			}
+		}
+		if changed {
+			e.value, e.loaded, e.err, e.failures, e.nextAttempt = "", false, nil, 0, c.opts.Now()
+			c.epoch++
+		}
+	}
+	return true
 }

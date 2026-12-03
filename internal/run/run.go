@@ -13,14 +13,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/google/uuid"
@@ -89,20 +87,34 @@ func (r deliveredRunResolver) Resolve(ctx context.Context, connectorID, field st
 	if source != contract.CredentialSourceOpaqueRef {
 		return "", "", runReasonError{"unresolved_reference"}
 	}
-	indexPath := filepath.Join(r.cfg.RuntimeStateDir, "connector-credentials.json")
-	entry, err := credentials.ReadConnectorReference(indexPath, connectorID, field)
-	if err != nil || entry.SecretBackend != response.Connector.CredentialBackend || response.Connector.CredentialRef == "" {
+	client := invoke.NewConnectorCredentialLocationsClient(r.cfg.ControlPlaneURL, r.cfg.RuntimeToken, 10*time.Second)
+	rows, _, _, err := client.List(ctx, "")
+	if err != nil {
 		return "", "", runReasonError{"unresolved_reference"}
 	}
-	if entry.External {
-		// An external credential_ref (HAI-1000) resolved by credential sync:
-		// the descriptor names the customer's own secret.
-		if !credentials.ExternalReferenceNames(indexPath, entry, response.Connector.CredentialRef) {
+	var entry invoke.CredentialLocation
+	found := false
+	for _, row := range rows {
+		if row.ConnectorID == connectorID && row.Field == field {
+			entry, found = row, true
+			break
+		}
+	}
+	descriptor := response.Connector
+	if !found || entry.SecretBackend != descriptor.CredentialBackend || descriptor.CredentialRef == "" {
+		return "", "", runReasonError{"unresolved_reference"}
+	}
+	if descriptor.CredentialRef != field && descriptor.CredentialRef != resource {
+		return "", "", runReasonError{"unresolved_reference"}
+	}
+	if entry.CredentialSource == "delivered" {
+		if !invoke.ConnectorSecretRefNamesField(entry.SecretRef, connectorID, field) {
 			return "", "", runReasonError{"unresolved_reference"}
 		}
-	} else if entry.SecretRef != response.Connector.CredentialSecretRef || !strings.HasSuffix(entry.SecretRef, "/"+response.Connector.CredentialRef) {
+	} else if entry.CredentialSource != "reference" {
 		return "", "", runReasonError{"unresolved_reference"}
 	}
+
 	value, err := r.store.Get(ctx, entry.SecretBackend, entry.SecretRef)
 	if err != nil || value == nil || *value == "" {
 		return "", "", runReasonError{"unresolved_reference"}

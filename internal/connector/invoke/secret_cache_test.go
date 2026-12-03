@@ -103,7 +103,7 @@ func newCacheRig(t *testing.T) *cacheRig {
 		t.Fatal(err)
 	}
 	rig := &cacheRig{store: &cacheStore{value: cacheValue}, logs: logs, now: time.Unix(1_800_000_000, 0)}
-	rig.cache = NewSecretCache(SecretResolver{IndexPath: index, Store: rig.store, Timeout: 50 * time.Millisecond}, SecretCacheOptions{
+	rig.cache = NewSecretCache(SecretResolver{Locations: &testLocationSource{rows: []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}}}, Store: rig.store, Timeout: 50 * time.Millisecond}, SecretCacheOptions{
 		RefreshInterval: time.Minute, MinBackoff: time.Second, MaxBackoff: 8 * time.Second,
 		Now: func() time.Time { rig.mu.Lock(); defer rig.mu.Unlock(); return rig.now },
 	})
@@ -344,5 +344,115 @@ func TestSecretCacheValueNeverPrinted(t *testing.T) {
 		if text := fmt.Sprintf(format, rig.cache); strings.Contains(text, cacheValue) {
 			t.Fatalf("%s of the cache prints the value", format)
 		}
+	}
+}
+
+type testLocationSource struct {
+	rows []CredentialLocation
+	fail bool
+}
+
+func (s *testLocationSource) List(context.Context, string) ([]CredentialLocation, string, bool, error) {
+	if s.fail {
+		return nil, "", false, errors.New("catalog down")
+	}
+	return s.rows, `"version"`, false, nil
+}
+
+func TestSecretCacheUsesCatalogSnapshotAndReloadsRotation(t *testing.T) {
+	source := &testLocationSource{rows: []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}}}
+	store := &cacheStore{value: cacheValue}
+	cache := NewSecretCache(SecretResolver{Store: store, Locations: source}, SecretCacheOptions{})
+	cache.SetConnectors([]policybundle.Connector{cacheDescriptor()})
+	cache.SessionStarted(context.Background(), "s")
+	if got, err := cache.Resolve(context.Background(), cacheDescriptor()); err != nil || got != cacheValue {
+		t.Fatalf("initial resolution: %v", err)
+	}
+	source.fail = true
+	cache.Refresh(context.Background())
+	if got, err := cache.Resolve(context.Background(), cacheDescriptor()); err != nil || got != cacheValue {
+		t.Fatalf("failed refresh lost snapshot: %v", err)
+	}
+	source.fail = false
+	source.rows[0].Generation++
+	store.set(func(s *cacheStore) { s.value = cacheRotated })
+	cache.Refresh(context.Background())
+	if got, err := cache.Resolve(context.Background(), cacheDescriptor()); err != nil || got != cacheRotated {
+		t.Fatalf("rotation not loaded: %v", err)
+	}
+}
+
+func TestSecretCacheCatalogFailureAndBackendMismatch(t *testing.T) {
+	source := &testLocationSource{fail: true}
+	store := &cacheStore{value: cacheValue}
+	cache := NewSecretCache(SecretResolver{Store: store, Locations: source}, SecretCacheOptions{})
+	cache.SetConnectors([]policybundle.Connector{cacheDescriptor()})
+	cache.SessionStarted(context.Background(), "s")
+	if _, err := cache.Resolve(context.Background(), cacheDescriptor()); codeOf(err) != "credential_unavailable" {
+		t.Fatalf("catalog unavailable: %v", err)
+	}
+	source.fail = false
+	source.rows = []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: "azure-key-vault", SecretRef: cacheRef, Generation: 1}}
+	cache.Refresh(context.Background())
+	if _, err := cache.Resolve(context.Background(), cacheDescriptor()); codeOf(err) != "credential_backend_mismatch" {
+		t.Fatalf("backend mismatch: %v", err)
+	}
+}
+
+func TestSecretResolverDoesNotReadLocalIndexWithoutSnapshot(t *testing.T) {
+	index := runtimecredentials.ConnectorIndexPath(filepath.Join(t.TempDir(), "state"))
+	if err := runtimecredentials.WriteConnectorReference(index, runtimecredentials.ConnectorReference{ConnectorID: cacheConnectorID, Field: cacheField, SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	resolver := SecretResolver{Store: &cacheStore{value: cacheValue}}
+	if _, err := resolver.Resolve(context.Background(), cacheDescriptor()); codeOf(err) != "credential_unavailable" {
+		t.Fatalf("local index bypassed catalog: %v", err)
+	}
+}
+
+type conditionalLocationSource struct{ calls int }
+
+func (s *conditionalLocationSource) List(_ context.Context, etag string) ([]CredentialLocation, string, bool, error) {
+	s.calls++
+	if etag == `"version"` {
+		return nil, etag, true, nil
+	}
+	return []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}}, `"version"`, false, nil
+}
+func TestSecretCacheKeepsSnapshotOnNotModified(t *testing.T) {
+	source := &conditionalLocationSource{}
+	cache := NewSecretCache(SecretResolver{Store: &cacheStore{value: cacheValue}, Locations: source}, SecretCacheOptions{})
+	cache.SetConnectors([]policybundle.Connector{cacheDescriptor()})
+	cache.SessionStarted(context.Background(), "s")
+	cache.Refresh(context.Background())
+	if got, err := cache.Resolve(context.Background(), cacheDescriptor()); err != nil || got != cacheValue || source.calls != 2 {
+		t.Fatalf("conditional refresh lost value: %v", err)
+	}
+}
+
+func TestLocationSnapshotFormattingRedactsReference(t *testing.T) {
+	location := CredentialLocation{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}
+	snapshot := &locationSnapshot{rows: []CredentialLocation{location}}
+	cache := NewSecretCache(SecretResolver{snapshot: snapshot, Store: &cacheStore{value: cacheValue}}, SecretCacheOptions{})
+	for _, formatted := range []string{fmt.Sprintf("%v %#v", location, location), fmt.Sprintf("%v %#v", snapshot, snapshot), fmt.Sprintf("%v %#v", cache, cache)} {
+		if strings.Contains(formatted, cacheRef) || strings.Contains(formatted, cacheValue) {
+			t.Fatal("format leaked a credential or location")
+		}
+	}
+}
+
+func TestCatalogOutageKeepsLoadedValueWithoutStoreRefresh(t *testing.T) {
+	now := time.Now()
+	source := &testLocationSource{rows: []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}}}
+	store := &cacheStore{value: cacheValue}
+	cache := NewSecretCache(SecretResolver{Store: store, Locations: source}, SecretCacheOptions{RefreshInterval: time.Minute, Now: func() time.Time { return now }})
+	cache.SetConnectors([]policybundle.Connector{cacheDescriptor()})
+	cache.SessionStarted(context.Background(), "s")
+	source.fail = true
+	store.set(func(s *cacheStore) { s.value = cacheRotated })
+	now = now.Add(time.Minute)
+	cache.Refresh(context.Background())
+	if value, err := cache.Resolve(context.Background(), cacheDescriptor()); err != nil || value != cacheValue {
+		t.Fatalf("catalog outage changed the held value: %v", err)
 	}
 }

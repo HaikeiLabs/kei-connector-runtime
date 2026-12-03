@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 )
 
@@ -33,6 +34,11 @@ func newRunExternalRig(t *testing.T, descriptorRef string, entry credentials.Con
 	if err := credentials.WriteConnectorReference(rig.index, entry); err != nil {
 		t.Fatal(err)
 	}
+	source := "delivered"
+	if entry.External {
+		source = "reference"
+	}
+	rig.rows = []invoke.CredentialLocation{{ConnectorID: entry.ConnectorID, Field: entry.Field, CredentialSource: source, SecretBackend: entry.SecretBackend, SecretRef: entry.SecretRef, Generation: int64(entry.Generation)}}
 	rig.store.values = map[string]string{runDescriptorBackend + "|" + runExternalRef: runDescriptorSentinel}
 	rig.grant.Connector.CredentialRef = descriptorRef
 	return rig
@@ -54,10 +60,7 @@ func (rig *runDescriptorRig) assertNoExternalLeak(out runOutcome) {
 
 func TestDaemonRunResolvesExternalRef(t *testing.T) {
 	for name, descriptorRef := range map[string]string{
-		// The catalog names every opaque_ref by its kei:// reference.
-		"descriptor names the kei reference": runDescriptorRef,
-		// SecretResolver also accepts the external ref itself on a descriptor.
-		"descriptor names the external bare ref": runExternalBareRef,
+		"descriptor names the connector field": runDescriptorRef,
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig := newRunExternalRig(t, descriptorRef, runExternalEntry())
@@ -78,32 +81,20 @@ func TestDaemonRunResolvesExternalRef(t *testing.T) {
 
 func TestDaemonRunExternalRefDenyMatrix(t *testing.T) {
 	for name, tc := range map[string]struct {
-		descriptorRef string
-		entry         credentials.ConnectorReference
-		want          string
+		entry credentials.ConnectorReference
+		want  string
 	}{
-		"external ref never resolved by sync": {runExternalBareRef, credentials.ConnectorReference{
-			ConnectorID: runDescriptorConnector, Field: "other_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true,
-		}, "unresolved_reference"},
-		"index entry is not external": {runExternalBareRef, credentials.ConnectorReference{
-			ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: runDescriptorSecretRef, Generation: 1,
-		}, "unresolved_reference"},
-		"external entry names another secret": {runExternalBareRef, credentials.ConnectorReference{
-			ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: "aws-secrets-manager:///customer/other", External: true,
-		}, "unresolved_reference"},
-		"external entry in another backend": {runExternalBareRef, credentials.ConnectorReference{
-			ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: "https://acme.vault.azure.net/secrets/crm-dsn", External: true,
-		}, "credential_backend_mismatch"},
-		"descriptor names a URL-shaped ref": {"https://evil.example/" + runExternalBareRef, runExternalEntry(), "unresolved_reference"},
+		"missing field":    {credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "other_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true}, "credential_unavailable"},
+		"backend mismatch": {credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: "https://acme.vault.azure.net/secrets/crm-dsn", External: true}, "credential_backend_mismatch"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rig := newRunExternalRig(t, tc.descriptorRef, tc.entry)
+			rig := newRunExternalRig(t, runDescriptorRef, tc.entry)
 			out := rig.run()
 			if out.done.Decision != "deny" || out.done.ReasonCode != tc.want {
-				t.Fatalf("done = %+v, want deny %s", out.done, tc.want)
+				t.Fatalf("decision %s reason %s, want %s", out.done.Decision, out.done.ReasonCode, tc.want)
 			}
 			if _, err := os.Stat(rig.marker); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("the child ran on a deny")
+				t.Fatal("child ran on denial")
 			}
 			rig.assertNoExternalLeak(out)
 		})
