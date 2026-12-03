@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"context"
+	"io"
 	"time"
 
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -34,9 +35,9 @@ func NewRuntimeClient(baseURL string, timeout time.Duration) RuntimeClient {
 // before normal proxy work begins and records a liveness heartbeat. It does
 // not turn a pending installation active; only the verified deployment flow
 // may perform that lifecycle transition.
-func bootstrapRuntime(ctx context.Context, cfg Config, timeout time.Duration) (*RuntimeIdentity, error) {
+func bootstrapRuntime(ctx context.Context, cfg Config, timeout time.Duration, warn io.Writer) (*RuntimeIdentity, error) {
 	if !cfg.IsRuntime() {
 		return nil, nil
 	}
-	return bootstrapRuntimeWithClient(ctx, cfg, timeout, NewRuntimeClient)
+	return bootstrapRuntimeWithClient(ctx, cfg, timeout, NewRuntimeClient, warn)
 }

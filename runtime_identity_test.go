@@ -3,6 +3,7 @@ package connectorruntime
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,7 +76,7 @@ func TestBootstrapRuntimeResolvesInstallationAndReportsHeartbeat(t *testing.T) {
 	}))
 	defer server.Close()
 
-	identity, err := bootstrapRuntime(context.Background(), Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: server.URL}, time.Second)
+	identity, err := bootstrapRuntime(context.Background(), Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: server.URL}, time.Second, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
