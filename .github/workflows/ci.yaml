@@ -101,6 +101,9 @@ jobs:
 
   docker-runtime:
     name: Same-container runtime smoke test
+    # The pilot runs one Container at a time; wait for Build and test instead
+    # of placing both jobs in its webhook queue at once.
+    needs: verify
     # Cloudflare pilot runner: one ephemeral Container, with no EKS or AWS access.
     # Keep this smoke self-contained; it must not need cluster credentials.
     runs-on:
