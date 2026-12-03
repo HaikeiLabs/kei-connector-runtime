@@ -24,6 +24,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/listenaddr"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
@@ -33,7 +34,7 @@ import (
 )
 
 const (
-	defaultListenAddr     = ":8085"
+	defaultListenAddr     = "127.0.0.1:8085"
 	shutdownFlushTimeout  = 5 * time.Second
 	collectorPollInterval = time.Minute
 )
@@ -95,6 +96,10 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		_ = unixListener.Close()
 		_ = os.Remove(socketPath)
 	}()
+	if !listenaddr.IsLoopback(addr) {
+		slog.Warn("runtime_http_listener_not_loopback", "addr", addr,
+			"hint", "KEI_PROXY_LISTEN_ADDR binds the TCP listener beyond loopback; the governed surface is the owner-only Unix socket, so keep this port off any network you do not control")
+	}
 	tcpListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		slog.Error("runtime_http_listener_failed", "addr", addr, "error", err)

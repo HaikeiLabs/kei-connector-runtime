@@ -37,10 +37,11 @@ type fakeCredentialConfig struct {
 	priv string
 }
 
-func (fakeCredentialConfig) IsRuntime() bool           { return true }
-func (c fakeCredentialConfig) ControlPlaneURL() string { return c.url }
-func (fakeCredentialConfig) Token() string             { return syncTestToken }
-func (fakeCredentialConfig) SyncKeyID() string         { return "sync-key-1" }
+func (fakeCredentialConfig) IsRuntime() bool            { return true }
+func (c fakeCredentialConfig) ControlPlaneURL() string  { return c.url }
+func (fakeCredentialConfig) Token() string              { return syncTestToken }
+func (fakeCredentialConfig) SyncKeyID() string          { return "sync-key-1" }
+func (fakeCredentialConfig) SyncPrivateKeyFile() string { return "" }
 
 func (c fakeCredentialConfig) SyncPrivateKey() string {
 	if c.priv != "" {

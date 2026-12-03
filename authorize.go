@@ -89,7 +89,7 @@ func runAuthorize(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return authorizeExitError
 	}
-	identity, err := bootstrapRuntime(context.Background(), cfg, time.Duration(*timeout)*time.Second)
+	identity, err := bootstrapRuntime(context.Background(), cfg, time.Duration(*timeout)*time.Second, os.Stderr)
 	if err != nil {
 		if IsRuntimeRevocation(err) {
 			RevokePolicyState(cfg)

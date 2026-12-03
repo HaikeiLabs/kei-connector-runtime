@@ -12,6 +12,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/synckey"
 )
 
 // RunCredential provides credential management commands including sync.
@@ -53,8 +54,13 @@ func runCredentialSync(args []string, stdout, stderr io.Writer, cfg CredentialCo
 		fmt.Fprintln(stderr, "credential sync requires KEI_RUNTIME_CONTROL_PLANE_URL to be set")
 		return 1
 	}
-	if cfg.SyncKeyID() == "" || cfg.SyncPrivateKey() == "" {
-		fmt.Fprintln(stderr, "credential sync requires KEI_CREDENTIAL_SYNC_KEY_ID and KEI_CREDENTIAL_SYNC_PRIVATE_KEY")
+	key, err := synckey.Resolve(cfg.SyncPrivateKey(), cfg.SyncPrivateKeyFile(), stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "credential sync failed: %v\n", err)
+		return 1
+	}
+	if cfg.SyncKeyID() == "" || key == "" {
+		fmt.Fprintf(stderr, "credential sync requires KEI_CREDENTIAL_SYNC_KEY_ID and %s (or the deprecated %s)\n", synckey.EnvFile, synckey.EnvKey)
 		return 1
 	}
 
@@ -71,7 +77,7 @@ func runCredentialSync(args []string, stdout, stderr io.Writer, cfg CredentialCo
 		ControlPlaneURL: cfg.ControlPlaneURL(),
 		RuntimeToken:    cfg.Token(),
 		KeyID:           cfg.SyncKeyID(),
-		PrivateKey:      cfg.SyncPrivateKey(),
+		PrivateKey:      key,
 		Timeout:         *timeout,
 		SecretsBackend:  secrets.ConfiguredBackendName(),
 		Warnings:        stderr,

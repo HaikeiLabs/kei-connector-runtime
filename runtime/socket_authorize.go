@@ -147,12 +147,18 @@ func (r runtimeToolRegistrar) RegisterTools(ctx context.Context, token string, m
 }
 
 type socketDecisionEvent struct {
-	SpanID              string   `json:"span_id"`
-	InvokedAt           string   `json:"invoked_at"`
-	DelegationDepth     int      `json:"delegation_depth"`
-	AgentID             string   `json:"agent_id"`
-	Framework           string   `json:"framework"`
-	ToolName            string   `json:"tool_name"`
+	SpanID          string `json:"span_id"`
+	InvokedAt       string `json:"invoked_at"`
+	DelegationDepth int    `json:"delegation_depth"`
+	AgentID         string `json:"agent_id"`
+	Framework       string `json:"framework"`
+	ToolName        string `json:"tool_name"`
+	// ConnectorID and ConnectorCapability are set when the request named a
+	// connector capability. tool_name keeps the harness tool name the caller
+	// sent; the connector is recorded here so the two never overwrite each
+	// other and connector rows stay queryable by connector.
+	ConnectorID         *string  `json:"connector_id,omitempty"`
+	ConnectorCapability *string  `json:"connector_capability,omitempty"`
 	InvokingSubject     string   `json:"invoking_subject"`
 	OnBehalfOf          string   `json:"on_behalf_of,omitempty"`
 	ResourcesTouched    []string `json:"resources_touched"`
@@ -1440,12 +1446,21 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 		spanID = uuid.NewString()
 	}
 	toolName := req.Tool
+	var connectorID, connectorCapability *string
 	if req.Connector != nil {
-		toolName = "connector:" + req.Connector.ConnectorID + "/" + req.Connector.Capability
+		connectorID = &req.Connector.ConnectorID
+		connectorCapability = &req.Connector.Capability
+		if toolName == "" {
+			// A request that never named a harness tool keeps the connector
+			// form in tool_name: connector calls stay queryable as a class and
+			// tool_name stays non-empty.
+			toolName = "connector:" + req.Connector.ConnectorID + "/" + req.Connector.Capability
+		}
 	}
 	e := socketDecisionEvent{
 		SpanID: spanID, InvokedAt: time.Now().UTC().Format(time.RFC3339Nano), DelegationDepth: req.DelegationDepth,
 		AgentID: l.trustedAgentIDForSession(sessionID), Framework: req.Framework, ToolName: toolName, ResourcesTouched: []string{},
+		ConnectorID: connectorID, ConnectorCapability: connectorCapability,
 		Decision: "deny", BundleState: d.BundleState, DenySource: d.DenySource, ReasonCode: string(d.ReasonCode),
 		SyntaxCode: authorizeSyntaxCode(d), CredentialKind: credentialKind,
 	}

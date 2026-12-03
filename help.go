@@ -27,7 +27,8 @@ Environment:
   KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required)
   KEI_RUNTIME_TOKEN              runtime installation credential (required)
   KEI_RUNTIME_SOCKET_PATH        Unix socket path (default platform-dependent)
-  KEI_PROXY_LISTEN_ADDR          TCP listener address (default :8085)
+  KEI_PROXY_LISTEN_ADDR          TCP listener address (default 127.0.0.1:8085;
+                                 a wider address logs a warning)
   KEI_RUNTIME_STATE_DIR          policy bundle and audit state directory
 `,
 	"runtime": `Usage: kei-proxy runtime <bootstrap|heartbeat> [flags]
