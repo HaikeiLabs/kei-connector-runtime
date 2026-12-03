@@ -18,12 +18,12 @@ concurrency:
 jobs:
   verify:
     name: Build and test
-    # Build and test need no AWS, so they run on the private-only no-AWS
-    # docker-ci runner, not on a release runner (HaikeiLabs/kei infra/README.md,
-    # "Runner groups and secrets"). Its runner image has no C toolchain and
-    # the pod cannot escalate privileges, so -race (cgo) runs in a Go image,
-    # as kei-oidc-bridge's CI does.
-    runs-on: kei-docker-ci
+    # Build and test need no AWS or cluster access. Keep the Go job container
+    # so this also validates normal container-job and cgo/race support on the
+    # Cloudflare pilot runner.
+    runs-on:
+      group: cloudflare-docker-ci
+      labels: kei-docker-ci-cf-pilot
     container: golang:1.27-bookworm
     timeout-minutes: 30
     env:
