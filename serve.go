@@ -285,6 +285,9 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 // routes still require the runtime token. The TCP handler exposes no PDP route.
 func newServeHandlers(cfg Config, local *keiruntime.LocalPDP) (tcp, unix http.Handler) {
 	base := newRuntimeHTTPHandler(cfg, local.Sessions).(*runtimeHTTPHandler)
+	base.auditModelCredentialListing = func(r *http.Request, p *ModelProfile) {
+		local.AuditModelCredentialListing(r, p.ProfileID, p.AgentID)
+	}
 	local.SetModelConfigHandler(http.HandlerFunc(base.handleModelConfig))
 	socketHandler := local.NewSocketHandler(base, base.runtimeConfigError, base.authorized)
 	versionedSocketHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -328,7 +331,14 @@ type runtimeHTTPHandler struct {
 	profiles ControlPlaneModelProfileClient
 	client   *http.Client
 	sessions *pdp.Sessions
+	// auditModelCredentialListing records a deprecated model-key read
+	// (ADR-051); nil records nothing.
+	auditModelCredentialListing func(*http.Request, *ModelProfile)
 }
+
+// modelProfileAPIKey reads a model profile's API key from the secret store
+// inside the daemon. A variable so tests can stand in for the store.
+var modelProfileAPIKey = getModelProfileAPIKey
 
 func newRuntimeHTTPHandler(cfg Config, sessions *pdp.Sessions) http.Handler {
 	return &runtimeHTTPHandler{
@@ -512,26 +522,62 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	var credential string
+	resp := modelConfigResponse{
+		AgentID: profile.AgentID, ProfileID: profile.ProfileID,
+		Model: profile.DefaultModel, Endpoint: profile.Endpoint, AuthType: profile.AuthType, IsDefault: profile.IsDefault,
+	}
 	if profile.AuthType == "api_key" {
-		apiKey, err := getModelProfileAPIKey(profile)
-		if err != nil {
-			slog.Warn("model_config_credential_unavailable", "profile_id", profile.ProfileID, "error", err)
-			writeRuntimeError(w, http.StatusInternalServerError, "credential_unavailable", "provider credential could not be resolved")
-			return
+		// ADR-051: the reference is what the harness reads the key with.
+		resp.CredentialSource, resp.SecretRef = profile.CredentialSource, profile.SecretRef
+		if !h.cfg.OmitModelCredentialInListings {
+			h.addDeprecatedModelCredential(r, profile, &resp)
 		}
-		credential = apiKey
+	} else {
+		// auth_type none (or unset) is unchanged: an empty credential.
+		empty := ""
+		resp.Credential = &empty
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]any{
-		"agent_id":   profile.AgentID,
-		"profile_id": profile.ProfileID,
-		"model":      profile.DefaultModel,
-		"endpoint":   profile.Endpoint,
-		"credential": credential,
-		"is_default": profile.IsDefault,
-	})
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// modelConfigResponse is the GET /v1/model-config body for an active profile
+// (testdata/model-config holds its contract fixtures). For an api_key profile
+// it names the key's location (secret_ref) and, until the ADR-051
+// compatibility window ends, still carries the key as credential.
+type modelConfigResponse struct {
+	AgentID          string   `json:"agent_id"`
+	ProfileID        string   `json:"profile_id"`
+	Model            string   `json:"model"`
+	Endpoint         string   `json:"endpoint"`
+	AuthType         string   `json:"auth_type,omitempty"`
+	CredentialSource string   `json:"credential_source,omitempty"`
+	SecretRef        string   `json:"secret_ref,omitempty"`
+	Credential       *string  `json:"credential,omitempty"`
+	CredentialError  string   `json:"credential_error,omitempty"`
+	Deprecations     []string `json:"deprecations,omitempty"`
+	IsDefault        bool     `json:"is_default"`
+}
+
+// addDeprecatedModelCredential adds the profile's API key to resp for the
+// compatibility window: marked deprecated, logged and audited. A failed read
+// leaves the key out with credential_error; the reference still answers.
+func (h *runtimeHTTPHandler) addDeprecatedModelCredential(r *http.Request, profile *ModelProfile, resp *modelConfigResponse) {
+	apiKey, err := modelProfileAPIKey(profile)
+	if err != nil {
+		slog.Warn("model_config_credential_unavailable", "profile_id", profile.ProfileID)
+		resp.CredentialError = "credential_unavailable"
+		return
+	}
+	resp.Credential = &apiKey
+	resp.Deprecations = []string{keiruntime.ModelCredentialListingDeprecation}
+	slog.Warn("model_credential_listing_deprecated", "profile_id", profile.ProfileID, "surface", "GET /v1/model-config",
+		"remedy", "read the key from secret_ref with the harness's own identity, then set KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false")
+	if h.auditModelCredentialListing != nil {
+		h.auditModelCredentialListing(r, profile)
+	}
 }
 
 // refreshModelProfileMetadata updates the /v1/agent-config model snapshot
