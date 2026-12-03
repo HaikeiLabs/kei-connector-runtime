@@ -6,8 +6,10 @@
 > the runtime: `go build ./...`, `go vet ./...` and `go test ./...` need no
 > control plane. See [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-`kei-proxy serve` listens on TCP port `8085` by default (next to its Unix
-socket) and requires the runtime installation token
+`kei-proxy serve` listens on TCP `127.0.0.1:8085` by default (loopback only,
+next to its Unix socket). `compose.dev.yaml` sets `KEI_PROXY_LISTEN_ADDR` to
+`0.0.0.0:8085` so the Open WebUI container can reach it, and `serve` logs a
+warning for that wider address. It requires the runtime installation token
 and control-plane URL before it will report ready or accept model requests.
 
 Run the local container with:
