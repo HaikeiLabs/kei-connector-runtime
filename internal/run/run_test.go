@@ -14,7 +14,6 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 )
 
 type testRunResolver struct {
@@ -50,10 +49,6 @@ func (*fakeRunSecretStore) Validate(context.Context, string, string) error    { 
 func TestDeliveredRunResolverAuthorizesThenReadsFakeBackend(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000000123"
 	secretRef := "aws-secrets-manager://region/connectors/" + id + "/api_token"
-	index := filepath.Join(t.TempDir(), "connector-credentials.json")
-	if err := credentials.WriteConnectorReference(index, credentials.ConnectorReference{ConnectorID: id, Field: "api_token", SecretBackend: "aws-secrets-manager", SecretRef: secretRef, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
 	value := "fake-secret-value"
 	store := &fakeRunSecretStore{value: &value}
 	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "api_token"}, CredentialBackend: "aws-secrets-manager", CredentialSecretRef: secretRef}}}
@@ -69,19 +64,13 @@ func TestDeliveredRunResolverFailsClosedForDenyAndMissing(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000000123"
 	for _, tc := range []struct {
 		name, decision, source, reason string
-		indexed                        bool
 	}{
-		{name: "deny", decision: "deny", reason: "policy_denied", indexed: true},
+		{name: "deny", decision: "deny", reason: "policy_denied"},
 		{name: "unresolved", decision: "allow", source: "opaque_ref", reason: "unresolved_reference"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			ref := "aws-secrets-manager://region/connectors/" + id + "/api_token"
-			if tc.indexed {
-				if err := credentials.WriteConnectorReference(filepath.Join(dir, "connector-credentials.json"), credentials.ConnectorReference{ConnectorID: id, Field: "api_token", SecretBackend: "aws-secrets-manager", SecretRef: ref, Generation: 1}); err != nil {
-					t.Fatal(err)
-				}
-			}
 			store := &fakeRunSecretStore{value: ptr("secret")}
 			auth := &fakeRunAuthorization{response: &invoke.Response{Decision: tc.decision, Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "api_token", CredentialSource: contract.CredentialSource(tc.source)}, CredentialBackend: "aws-secrets-manager", CredentialSecretRef: ref}}}
 			_, _, err := (deliveredRunResolver{cfg: Config{RuntimeStateDir: dir}, store: store, authorization: auth}).Resolve(context.Background(), id, "api_token")
@@ -410,10 +399,6 @@ func TestAppendRunAuditLogsMarshalError(t *testing.T) {
 func TestDeliveredRunResolverReadsAnExternalRef(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000001000"
 	externalRef := "aws-secrets-manager://us-east-1/customer/crm/api-key"
-	index := filepath.Join(t.TempDir(), "connector-credentials.json")
-	if err := credentials.WriteConnectorReference(index, credentials.ConnectorReference{ConnectorID: id, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: externalRef, External: true}); err != nil {
-		t.Fatal(err)
-	}
 	value := "fake-external-value"
 	store := &recordingRunSecretStore{value: value}
 	auth := &fakeRunAuthorization{response: &invoke.Response{Decision: "allow", Connector: &invoke.Descriptor{Metadata: contract.Metadata{ID: id, CredentialRef: "kei://connectors/" + id + "/api_key", CredentialSource: contract.CredentialSourceOpaqueRef}, CredentialBackend: "aws-secrets-manager"}}}

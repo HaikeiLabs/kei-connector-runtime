@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +16,6 @@ import (
 
 	connectorruntime "github.com/HaikeiLabs/kei-connector-runtime"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -25,7 +23,7 @@ import (
 
 // HAI-1066: POST /v1/credentials:release for a tool-bound call on a shared
 // opaque_ref connector (a postgres DSN, ADR-039) reads the credential from the
-// runtime's tenant secret store through the connector reference index, after
+// runtime's tenant secret store through the catalog location, after
 // the full authorize decision, and releases it in the same response shape as
 // an OAuth release. It never calls the identity service, and neither the
 // value nor its secret reference reaches a log line or an audit record.
@@ -161,7 +159,6 @@ type pgRig struct {
 	h        http.Handler
 	store    *pgSecretStore
 	identity *pgIdentity
-	index    string
 	mu       sync.Mutex
 	audit    []string
 	logs     *bytes.Buffer
@@ -175,13 +172,19 @@ func (r *pgRig) auditText() string {
 	return strings.Join(r.audit, "\n")
 }
 
+type testConnectorReference struct {
+	ConnectorID, Field, SecretBackend, SecretRef string
+	Generation                                   int
+	External                                     bool
+}
+
 type pgRigOptions struct {
 	stateDir    string
 	sharedStore *pgSecretStore
 	locations   invoke.LocationSource
 	mutate      func(map[string]any) map[string]any
 	bundle      []byte // replaces pgBundle when set
-	entries     []credentials.ConnectorReference
+	entries     []testConnectorReference
 	noResolver  bool
 }
 
@@ -201,19 +204,12 @@ func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
 		bundle = pgBundle(t, opts.mutate)
 	}
 	activateBundle(t, dir, bundle)
-	index := filepath.Join(t.TempDir(), "connector-credentials.json")
-	for _, entry := range opts.entries {
-		if err := credentials.WriteConnectorReference(index, entry); err != nil {
-			t.Fatal(err)
-		}
-	}
 	rig := &pgRig{
 		store: &pgSecretStore{values: map[string]string{
 			pgBackend + "|" + pgDeliveredRef: pgDSN,
 			pgBackend + "|" + pgExternalRef:  pgDSN,
 		}},
 		identity: &pgIdentity{},
-		index:    index,
 		logs:     logs,
 	}
 	if opts.sharedStore != nil {
@@ -251,12 +247,12 @@ func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
 	return rig
 }
 
-func deliveredEntry() credentials.ConnectorReference {
-	return credentials.ConnectorReference{ConnectorID: pgConnectorID, Field: pgField, SecretBackend: pgBackend, SecretRef: pgDeliveredRef, Generation: 1}
+func deliveredEntry() testConnectorReference {
+	return testConnectorReference{ConnectorID: pgConnectorID, Field: pgField, SecretBackend: pgBackend, SecretRef: pgDeliveredRef, Generation: 1}
 }
 
-func externalEntry() credentials.ConnectorReference {
-	return credentials.ConnectorReference{ConnectorID: pgConnectorID, Field: pgField, SecretBackend: pgBackend, SecretRef: pgExternalRef, External: true}
+func externalEntry() testConnectorReference {
+	return testConnectorReference{ConnectorID: pgConnectorID, Field: pgField, SecretBackend: pgBackend, SecretRef: pgExternalRef, External: true}
 }
 
 type pgReleaseResponse struct {
@@ -301,7 +297,7 @@ func (r *pgRig) assertNoLeak(t *testing.T) {
 
 func TestCredentialsReleaseSharedOpaqueRef(t *testing.T) {
 	t.Run("delivered kei ref releases the DSN from the tenant secret store", func(t *testing.T) {
-		rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{deliveredEntry()}})
+		rig := newPGRig(t, pgRigOptions{entries: []testConnectorReference{deliveredEntry()}})
 		out, _ := rig.release(t)
 		if out.Schema != "kei.credential-release-response/v1" || out.Decision != "allow" || out.Credential == nil {
 			t.Fatalf("response = %+v, want an allow with a credential", out)
@@ -320,7 +316,7 @@ func TestCredentialsReleaseSharedOpaqueRef(t *testing.T) {
 	})
 
 	t.Run("external location with kei descriptor is released from the catalog", func(t *testing.T) {
-		rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{externalEntry()}})
+		rig := newPGRig(t, pgRigOptions{entries: []testConnectorReference{externalEntry()}})
 		out, _ := rig.release(t)
 		if out.Decision != "allow" || out.Credential == nil || out.Credential.AccessToken != pgDSN {
 			t.Fatalf("decision/reason = %q/%q, credential present %v, want allow", out.Decision, out.ReasonCode, out.Credential != nil)
@@ -334,28 +330,28 @@ func TestCredentialsReleaseSharedOpaqueRef(t *testing.T) {
 		readsZero bool
 	}{
 		"unresolved ref (never delivered)": {opts: pgRigOptions{}, reason: "credential_unavailable"},
-		"wrong backend in the index": {opts: pgRigOptions{entries: []credentials.ConnectorReference{{
+		"wrong backend in the catalog": {opts: pgRigOptions{entries: []testConnectorReference{{
 			ConnectorID: pgConnectorID, Field: pgField, SecretBackend: "azure-key-vault",
 			SecretRef: "https://vault.vault.azure.net/secrets/kei-connectors-" + pgConnectorID + "-dsn", Generation: 1,
 		}}}, reason: "credential_backend_mismatch", readsZero: true},
 		"no descriptor": {opts: pgRigOptions{
-			entries: []credentials.ConnectorReference{deliveredEntry()},
+			entries: []testConnectorReference{deliveredEntry()},
 			mutate:  func(map[string]any) map[string]any { return nil },
 		}, reason: "connector_not_registered", readsZero: true},
 		"descriptor without an account model": {opts: pgRigOptions{
-			entries: []credentials.ConnectorReference{deliveredEntry()},
+			entries: []testConnectorReference{deliveredEntry()},
 			mutate:  func(d map[string]any) map[string]any { delete(d, "account_model"); return d },
 		}, reason: "account_model_not_supported", readsZero: true},
 		"domain delegation": {opts: pgRigOptions{
-			entries: []credentials.ConnectorReference{deliveredEntry()},
+			entries: []testConnectorReference{deliveredEntry()},
 			mutate:  func(d map[string]any) map[string]any { d["account_model"] = "domain_delegation"; return d },
 		}, reason: "account_model_not_supported", readsZero: true},
 		"per_user tenant-stored credential (shared only)": {opts: pgRigOptions{
-			entries: []credentials.ConnectorReference{deliveredEntry()},
+			entries: []testConnectorReference{deliveredEntry()},
 			mutate:  func(d map[string]any) map[string]any { d["account_model"] = "per_user"; return d },
 		}, reason: "account_model_not_supported", readsZero: true},
 		"no secret store configured": {opts: pgRigOptions{
-			entries: []credentials.ConnectorReference{deliveredEntry()}, noResolver: true,
+			entries: []testConnectorReference{deliveredEntry()}, noResolver: true,
 		}, reason: "credential_unavailable", readsZero: true},
 	}
 	for name, tc := range denies {

@@ -16,14 +16,13 @@ import (
 	"testing"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
 // HAI-378 (ADR-034 amendment 2026-10-11): POST /v1/commands:run resolves a
 // kei://connectors reference to an opaque_ref connector from the bundle's
-// descriptor, the connector reference index and the tenant secret store,
+// descriptor, the catalog location and the tenant secret store,
 // inside the daemon. The value reaches only the child's environment.
 
 const (
@@ -59,7 +58,6 @@ type runDescriptorRig struct {
 	t      *testing.T
 	daemon *Daemon
 	grant  invoke.Grant
-	index  string
 	store  *runSecretStore
 	audit  []string
 	marker string
@@ -68,10 +66,6 @@ type runDescriptorRig struct {
 func newRunDescriptorRig(t *testing.T) *runDescriptorRig {
 	t.Helper()
 	rig := &runDescriptorRig{t: t, store: &runSecretStore{values: map[string]string{runDescriptorBackend + "|" + runDescriptorSecretRef: runDescriptorSentinel}}}
-	rig.index = credentials.ConnectorIndexPath(filepath.Join(t.TempDir(), "state"))
-	if err := credentials.WriteConnectorReference(rig.index, credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: runDescriptorSecretRef, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
 	rig.rows = []invoke.CredentialLocation{{ConnectorID: runDescriptorConnector, Field: "api_key", CredentialSource: "delivered", SecretBackend: runDescriptorBackend, SecretRef: runDescriptorSecretRef, Generation: 1}}
 	rig.marker = filepath.Join(t.TempDir(), "child-ran")
 	rig.grant = invoke.Grant{
@@ -198,12 +192,12 @@ func TestDaemonRunDescriptorDenyMatrix(t *testing.T) {
 		"reference names another field": {func(r *runDescriptorRig) {
 			r.grant.Connector.CredentialRef = "kei://connectors/" + runDescriptorConnector + "/api_token"
 		}, "unresolved_reference"},
-		"domain_delegation":       {func(r *runDescriptorRig) { r.grant.Connector.AccountModel = "domain_delegation" }, "account_model_not_supported"},
-		"shared oauth":            {func(r *runDescriptorRig) { r.grant.Connector.CredentialSource = "oauth" }, "credential_source_not_supported"},
-		"secret never delivered":  {func(r *runDescriptorRig) { r.rows = nil }, "credential_unavailable"},
-		"index backend differs":   {func(r *runDescriptorRig) { r.grant.Connector.CredentialBackend = "azure-key-vault" }, "credential_backend_mismatch"},
-		"secret store read fails": {func(r *runDescriptorRig) { r.store.values = map[string]string{} }, "credential_unavailable"},
-		"policy deny":             {func(r *runDescriptorRig) { r.grant.Allow, r.grant.ReasonCode = false, "policy_deny" }, "policy_deny"},
+		"domain_delegation":        {func(r *runDescriptorRig) { r.grant.Connector.AccountModel = "domain_delegation" }, "account_model_not_supported"},
+		"shared oauth":             {func(r *runDescriptorRig) { r.grant.Connector.CredentialSource = "oauth" }, "credential_source_not_supported"},
+		"secret never delivered":   {func(r *runDescriptorRig) { r.rows = nil }, "credential_unavailable"},
+		"location backend differs": {func(r *runDescriptorRig) { r.grant.Connector.CredentialBackend = "azure-key-vault" }, "credential_backend_mismatch"},
+		"secret store read fails":  {func(r *runDescriptorRig) { r.store.values = map[string]string{} }, "credential_unavailable"},
+		"policy deny":              {func(r *runDescriptorRig) { r.grant.Allow, r.grant.ReasonCode = false, "policy_deny" }, "policy_deny"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig := newRunDescriptorRig(t)

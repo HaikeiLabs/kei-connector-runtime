@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Removed: the local connector reference index
+
+Credential sync best-effort removes any leftover `connector-credentials.json`
+file from the runtime state directory. Heartbeats no longer report connector
+activations.
+
 ### Changed: connector secret locations come from the catalog
 
 The serve daemon loads connector secret locations at session start and refreshes
@@ -9,7 +15,7 @@ its in-memory snapshot during the session. Multiple processes sharing an
 installation can use a delivered connector once one has synced it. If the
 catalog is unreachable before the first snapshot, the connector is unavailable;
 a later failed refresh retains the previous snapshot and cached credentials.
-Credential sync continues writing the local reference index for rollback.
+Credential sync validates external references using the catalog connector-credential-locations route.
 
 ### Changed: model credentials by reference; the key in listings is deprecated (ADR-051)
 

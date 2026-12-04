@@ -10,7 +10,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -31,29 +33,14 @@ type Config struct {
 	KeyID      string
 	PrivateKey string
 	// Timeout bounds each control-plane request.
-	Timeout time.Duration
-	// ConnectorIndexPath is the private runtime-local map from connector fields
-	// to their already delivered secret-store references.
-	ConnectorIndexPath string
+	Timeout  time.Duration
+	StateDir string
 	// SecretsBackend is the runtime's one configured secret backend
 	// (KEI_SECRETS_BACKEND). External credential refs resolve only in it.
 	SecretsBackend string
 	// Warnings receives operator warnings that name configuration, never a
 	// ref or a value; nil means os.Stderr.
 	Warnings io.Writer
-}
-
-// connectorIndexPath is cfg's connector reference index, defaulting to the
-// runtime state directory.
-func connectorIndexPath(cfg Config) string {
-	if cfg.ConnectorIndexPath != "" {
-		return cfg.ConnectorIndexPath
-	}
-	stateDir := os.Getenv("KEI_RUNTIME_STATE_DIR")
-	if stateDir == "" {
-		stateDir = statedir.DefaultPathOS()
-	}
-	return ConnectorIndexPath(stateDir)
 }
 
 // InstallationResolver returns the runtime installation the runtime token
@@ -195,6 +182,16 @@ type SyncOutput struct {
 // acknowledged to the control plane. Plaintext never leaves this function
 // except into store.
 func Sync(ctx context.Context, cfg Config, store secrets.Store, installation InstallationResolver) (out *SyncOutput, err error) {
+	stateDir := cfg.StateDir
+	if stateDir == "" {
+		stateDir = os.Getenv("KEI_RUNTIME_STATE_DIR")
+	}
+	if stateDir == "" {
+		stateDir = statedir.DefaultPathOS()
+	}
+	if err := os.Remove(filepath.Join(stateDir, "connector-credentials.json")); err != nil && !os.IsNotExist(err) {
+		slog.Debug("remove obsolete connector reference index", "error", err)
+	}
 	client := newDeliveryClient(cfg.ControlPlaneURL, cfg.Timeout)
 
 	// Step 1: Get runtime identity to know our installation ID
@@ -338,15 +335,6 @@ func Sync(ctx context.Context, cfg Config, store secrets.Store, installation Ins
 			Error:       "validation_error", // redacted
 			ProcessedAt: time.Now().UTC().Format(time.RFC3339),
 		}, nil
-	}
-	if delivery.OperationKind == operationKindConnectorSecret {
-		if err := WriteConnectorReference(connectorIndexPath(cfg), ConnectorReference{
-			ConnectorID: delivery.ConnectorID, Field: delivery.Field,
-			SecretBackend: delivery.SecretBackend, SecretRef: delivery.SecretRef,
-			Generation: delivery.Generation,
-		}); err != nil {
-			return nil, fmt.Errorf("persist connector credential reference failed")
-		}
 	}
 
 	// Step 7: Acknowledge success

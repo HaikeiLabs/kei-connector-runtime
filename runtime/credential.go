@@ -94,10 +94,7 @@ func runCredentialSync(args []string, stdout, stderr io.Writer, cfg CredentialCo
 		return 1
 	}
 
-	// Resolve external credential refs (HAI-1000): check each ref the catalog
-	// lists exists in the configured store and record it for activation and
-	// release. A failure here leaves the index as it was and does not fail
-	// the delivery sync.
+	// Validate catalog external credential locations without failing delivery sync.
 	external, err := credentials.ResolveExternalRefs(context.Background(), syncConfig, store)
 	if err != nil {
 		fmt.Fprintf(stderr, "warning: resolve external credential refs: %v\n", err)

@@ -8,15 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-// HAI-1000: connectors whose credential_ref is external (a secret the customer
-// keeps in their own secret manager) are resolved from the catalog's
-// external-credential-refs list, not from a Kei delivery.
+// External credential locations are validated in the customer secret store.
 
 const (
 	extConnectorA = "00000000-0000-4000-8000-00000000a001"
@@ -49,6 +46,9 @@ func (c *externalRefsCatalog) server(t *testing.T) *httptest.Server {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		for i := range page.Refs {
+			page.Refs[i].CredentialSource = "reference"
+		}
 		_ = json.NewEncoder(w).Encode(page)
 	}))
 	t.Cleanup(srv.Close)
@@ -80,11 +80,10 @@ func (s *refStore) Validate(_ context.Context, _ string, ref string) error {
 func externalConfig(t *testing.T, url string) Config {
 	t.Helper()
 	return Config{
-		ControlPlaneURL:    url,
-		RuntimeToken:       "runtime-token",
-		Timeout:            5 * time.Second,
-		ConnectorIndexPath: filepath.Join(t.TempDir(), "runtime", "connector-credentials.json"),
-		SecretsBackend:     "aws-secrets-manager",
+		ControlPlaneURL: url,
+		RuntimeToken:    "runtime-token",
+		Timeout:         5 * time.Second,
+		SecretsBackend:  "aws-secrets-manager",
 	}
 }
 
@@ -102,7 +101,7 @@ func TestExternalCredentialRefsClientPaginates(t *testing.T) {
 		t.Fatalf("refs = %+v", refs)
 	}
 	for i, p := range catalog.paths {
-		if p != "GET /api/v1/runtime/external-credential-refs" || catalog.auths[i] != "Bearer runtime-token" {
+		if p != "GET /api/v1/runtime/connector-credential-locations" || catalog.auths[i] != "Bearer runtime-token" {
 			t.Fatalf("request %d = %q auth %q", i, p, catalog.auths[i])
 		}
 	}
@@ -126,7 +125,7 @@ func TestExternalCredentialRefsClientFailsOnServerError(t *testing.T) {
 	}
 }
 
-func TestResolveExternalRefsWritesExternalEntry(t *testing.T) {
+func TestResolveExternalRefsValidatesReference(t *testing.T) {
 	catalog := &externalRefsCatalog{pages: map[string]externalCredentialRefsPage{
 		"": {Refs: []ExternalCredentialRef{{ConnectorID: extConnectorA, Field: "api_key", CredentialRef: extRefA, Status: "pending"}}},
 	}}
@@ -142,14 +141,6 @@ func TestResolveExternalRefsWritesExternalEntry(t *testing.T) {
 	if store.gets != 0 {
 		t.Fatalf("resolve read the secret value %d times; it must only validate", store.gets)
 	}
-	entry, err := ReadConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "api_key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}
-	if entry != want {
-		t.Fatalf("entry = %+v, want %+v", entry, want)
-	}
 }
 
 func TestResolveExternalRefsAcceptsABareAWSSecretName(t *testing.T) {
@@ -161,83 +152,6 @@ func TestResolveExternalRefsAcceptsABareAWSSecretName(t *testing.T) {
 	out, err := ResolveExternalRefs(context.Background(), cfg, store)
 	if err != nil || len(out.Resolved) != 1 {
 		t.Fatalf("out=%+v err=%v validated=%v", out, err, store.validated)
-	}
-	entry, err := ReadExternalConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "aws-secrets-manager", "customer/crm/api-key")
-	if err != nil || entry.SecretRef != "aws-secrets-manager:///customer/crm/api-key" {
-		t.Fatalf("entry=%+v err=%v", entry, err)
-	}
-}
-
-func TestResolveExternalRefsUnresolvedWritesNoneAndRemovesStale(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	// A stale external entry from an earlier run, and a Kei-delivered entry
-	// that must never be touched by external resolution.
-	if err := WriteConnectorReference(cfgPath, ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}); err != nil {
-		t.Fatal(err)
-	}
-	delivered := ConnectorReference{ConnectorID: extConnectorB, Field: "api_token", SecretBackend: "aws-secrets-manager", SecretRef: "aws-secrets-manager://region/connectors/" + extConnectorB + "/api_token", Generation: 1}
-	if err := WriteConnectorReference(cfgPath, delivered); err != nil {
-		t.Fatal(err)
-	}
-	catalog := &externalRefsCatalog{pages: map[string]externalCredentialRefsPage{
-		"": {Refs: []ExternalCredentialRef{
-			{ConnectorID: extConnectorA, Field: "api_key", CredentialRef: extRefA, Status: "active"},
-			{ConnectorID: extConnectorB, Field: "api_key", CredentialRef: extRefB, Status: "pending"},
-		}},
-	}}
-	cfg := externalConfig(t, catalog.server(t).URL)
-	cfg.ConnectorIndexPath = cfgPath
-	store := &refStore{known: map[string]bool{}} // nothing resolves any more
-	out, err := ResolveExternalRefs(context.Background(), cfg, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Resolved) != 0 || len(out.Unresolved) != 2 || out.Removed != 1 {
-		t.Fatalf("output = %+v", out)
-	}
-	if _, err := ReadConnectorReference(cfgPath, extConnectorA, "api_key"); !errors.Is(err, ErrConnectorReferenceNotFound) {
-		t.Fatalf("stale external entry still present: %v", err)
-	}
-	if _, err := ReadConnectorReference(cfgPath, extConnectorB, "api_key"); !errors.Is(err, ErrConnectorReferenceNotFound) {
-		t.Fatalf("unresolved ref wrote an entry: %v", err)
-	}
-	if got, err := ReadConnectorReference(cfgPath, extConnectorB, "api_token"); err != nil || got != delivered {
-		t.Fatalf("delivered entry changed: %+v %v", got, err)
-	}
-	ids, err := ResolvedExternalConnectorIDs(cfgPath)
-	if err != nil || len(ids) != 1 || ids[0] != extConnectorB {
-		t.Fatalf("activations = %v err=%v (only the delivered connector should remain)", ids, err)
-	}
-}
-
-func TestResolveExternalRefsPrunesExternalEntriesNoLongerListed(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	if err := WriteConnectorReference(cfgPath, ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}); err != nil {
-		t.Fatal(err)
-	}
-	catalog := &externalRefsCatalog{pages: map[string]externalCredentialRefsPage{"": {}}}
-	cfg := externalConfig(t, catalog.server(t).URL)
-	cfg.ConnectorIndexPath = cfgPath
-	out, err := ResolveExternalRefs(context.Background(), cfg, &refStore{})
-	if err != nil || out.Removed != 1 {
-		t.Fatalf("out=%+v err=%v", out, err)
-	}
-}
-
-func TestResolveExternalRefs404LeavesIndexAlone(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	if err := WriteConnectorReference(cfgPath, ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}); err != nil {
-		t.Fatal(err)
-	}
-	catalog := &externalRefsCatalog{status: http.StatusNotFound}
-	cfg := externalConfig(t, catalog.server(t).URL)
-	cfg.ConnectorIndexPath = cfgPath
-	out, err := ResolveExternalRefs(context.Background(), cfg, &refStore{})
-	if err != nil || out.Listed || out.Removed != 0 {
-		t.Fatalf("out=%+v err=%v", out, err)
-	}
-	if _, err := ReadConnectorReference(cfgPath, extConnectorA, "api_key"); err != nil {
-		t.Fatalf("404 removed an entry: %v", err)
 	}
 }
 
@@ -262,63 +176,6 @@ func TestResolveExternalRefsNeverEmitsTheSecretValue(t *testing.T) {
 	})
 	if strings.Contains(stderr, extSecret) {
 		t.Fatal("stderr contains the secret value")
-	}
-	index, err := os.ReadFile(cfg.ConnectorIndexPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(index), extSecret) {
-		t.Fatal("index contains the secret value")
-	}
-}
-
-func TestResolvedExternalConnectorIDsReportsExternalEntries(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	if err := WriteConnectorReference(path, ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}); err != nil {
-		t.Fatal(err)
-	}
-	ids, err := ResolvedExternalConnectorIDs(path)
-	if err != nil || len(ids) != 1 || ids[0] != extConnectorA {
-		t.Fatalf("ids=%v err=%v", ids, err)
-	}
-}
-
-func TestExternalEntryValidation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	for name, entry := range map[string]ConnectorReference{
-		"bad uuid":      {ConnectorID: "nope", Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true},
-		"bad field":     {ConnectorID: extConnectorA, Field: "API KEY", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true},
-		"no backend":    {ConnectorID: extConnectorA, Field: "api_key", SecretRef: extRefA, External: true},
-		"bad ref":       {ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: "not a ref", External: true},
-		"kei:// ref":    {ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "custom", SecretRef: "kei://connectors/" + extConnectorA + "/api_key", External: true},
-		"not external":  {ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA},
-		"secret as ref": {ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "custom", SecretRef: "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", External: true},
-	} {
-		if err := WriteConnectorReference(path, entry); err == nil {
-			t.Errorf("%s: write accepted an invalid entry", name)
-		}
-	}
-}
-
-func TestReadConnectorReferenceReturnsExternalEntry(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	entry := ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "aws-secrets-manager", SecretRef: extRefA, External: true}
-	if err := WriteConnectorReference(path, entry); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadConnectorReference(path, extConnectorA, "api_key")
-	if err != nil || got != entry {
-		t.Fatalf("got=%+v err=%v", got, err)
-	}
-	got, err = ReadExternalConnectorReference(path, extConnectorA, "aws-secrets-manager", extRefA)
-	if err != nil || got != entry {
-		t.Fatalf("external lookup got=%+v err=%v", got, err)
-	}
-	if _, err := ReadExternalConnectorReference(path, extConnectorA, "aws-secrets-manager", extRefB); !errors.Is(err, ErrConnectorReferenceNotFound) {
-		t.Fatalf("another ref: err=%v", err)
-	}
-	if _, err := ReadExternalConnectorReference(path, extConnectorA, "azure-key-vault", extRefA); !errors.Is(err, ErrConnectorReferenceMismatch) {
-		t.Fatalf("another backend: err=%v", err)
 	}
 }
 
@@ -362,10 +219,6 @@ func TestResolveExternalRefsQualifiesABareAzureNameWithTheVaultURL(t *testing.T)
 	out, err := ResolveExternalRefs(context.Background(), cfg, store)
 	if err != nil || len(out.Resolved) != 1 {
 		t.Fatalf("out=%+v err=%v validated=%v", out, err, store.validated)
-	}
-	entry, err := ReadExternalConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "azure-key-vault", azureBareName)
-	if err != nil || entry.SecretRef != azureQualified || !entry.External {
-		t.Fatalf("entry=%+v err=%v", entry, err)
 	}
 }
 
@@ -424,14 +277,6 @@ func TestResolveExternalRef_UsesCatalogSecretRef(t *testing.T) {
 	if warnings.Len() != 0 {
 		t.Fatalf("no vault warning expected when the catalog qualifies the ref: %q", warnings.String())
 	}
-	entry, err := ReadConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "api_key")
-	want := ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: azureQualified, External: true}
-	if err != nil || entry != want {
-		t.Fatalf("entry=%+v err=%v, want %+v", entry, err, want)
-	}
-	if got, err := ReadExternalConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "azure-key-vault", azureBareName); err != nil || got != want {
-		t.Fatalf("bare lookup got=%+v err=%v", got, err)
-	}
 }
 
 func TestResolveExternalRef_RejectsSecretRefForOtherBackend(t *testing.T) {
@@ -469,138 +314,20 @@ func TestResolveExternalRef_FallsBackWhenSecretRefAbsent(t *testing.T) {
 	if err != nil || len(out.Resolved) != 1 {
 		t.Fatalf("out=%+v err=%v validated=%v", out, err, store.validated)
 	}
-	entry, err := ReadExternalConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "aws-secrets-manager", "customer/crm/api-key")
-	if err != nil || entry.SecretRef != "aws-secrets-manager:///customer/crm/api-key" {
-		t.Fatalf("entry=%+v err=%v", entry, err)
-	}
 }
 
-func TestReadExternalConnectorReference_MatchesByBareCredentialRef(t *testing.T) {
-	t.Setenv("KEI_SECRETS_AZURE_VAULT_URL", "")
-	path := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	entry := ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: azureQualified, External: true}
-	if err := WriteExternalConnectorReference(path, entry, azureBareName); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadExternalConnectorReference(path, extConnectorA, "azure-key-vault", azureBareName)
-	if err != nil || got != entry {
-		t.Fatalf("bare lookup got=%+v err=%v", got, err)
-	}
-	if _, err := ReadExternalConnectorReference(path, extConnectorA, "azure-key-vault", "billing-api-key"); !errors.Is(err, ErrConnectorReferenceNotFound) {
-		t.Fatalf("another bare ref: err=%v", err)
-	}
-	if _, err := ReadExternalConnectorReference(path, extConnectorA, "aws-secrets-manager", azureBareName); !errors.Is(err, ErrConnectorReferenceMismatch) {
-		t.Fatalf("another backend: err=%v", err)
-	}
-	if !ExternalReferenceNames(path, entry, azureBareName) || ExternalReferenceNames(path, entry, "billing-api-key") {
-		t.Fatal("ExternalReferenceNames must match exactly the bare credential_ref")
-	}
-}
-
-func TestConnectorIndex_ReadsPreChangeEntry(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "runtime")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "connector-credentials.json")
-	// An index written before entries carried credential_ref.
-	const preChange = `{"version":1,"entries":{"` + extConnectorA + `/api_key":{"connector_id":"` + extConnectorA + `","field":"api_key","secret_backend":"aws-secrets-manager","secret_ref":"aws-secrets-manager:///customer/crm/api-key","generation":0,"external":true}}}`
-	if err := os.WriteFile(path, []byte(preChange), 0600); err != nil {
-		t.Fatal(err)
-	}
-	entry, err := ReadConnectorReference(path, extConnectorA, "api_key")
-	if err != nil || !entry.External {
-		t.Fatalf("entry=%+v err=%v", entry, err)
-	}
-	if _, err := ReadExternalConnectorReference(path, extConnectorA, "aws-secrets-manager", "customer/crm/api-key"); err != nil {
-		t.Fatalf("pre-change entry no longer matches its bare ref: %v", err)
-	}
-	// A sync with the new catalog leaves the entry in the old schema and
-	// records the bare ref in the sidecar only.
-	if err := WriteExternalConnectorReference(path, entry, "customer/crm/api-key"); err != nil {
-		t.Fatal(err)
-	}
-	if data, err := os.ReadFile(path); err != nil || string(data) != preChange {
-		t.Fatalf("index rewritten: %s err=%v", data, err)
-	}
-	if !ExternalReferenceNames(path, entry, "customer/crm/api-key") {
-		t.Fatal("sidecar record does not match")
-	}
-}
-
-// preHAI1023ConnectorReference and preHAI1023Index are the index schema of
-// kei-proxy releases before HAI-1023, copied verbatim: an older binary decodes
-// the index with DisallowUnknownFields, so a rollback must find nothing else.
-type preHAI1023ConnectorReference struct {
-	ConnectorID   string `json:"connector_id"`
-	Field         string `json:"field"`
-	SecretBackend string `json:"secret_backend"`
-	SecretRef     string `json:"secret_ref"`
-	Generation    int    `json:"generation"`
-	External      bool   `json:"external,omitempty"`
-}
-
-type preHAI1023Index struct {
-	Version int                                     `json:"version"`
-	Entries map[string]preHAI1023ConnectorReference `json:"entries"`
-}
-
-func TestConnectorIndex_RollbackSafeForOlderBinaries(t *testing.T) {
-	t.Setenv("KEI_SECRETS_AZURE_VAULT_URL", "")
-	catalog := &externalRefsCatalog{pages: map[string]externalCredentialRefsPage{
-		"": {Refs: []ExternalCredentialRef{{ConnectorID: extConnectorA, Field: "api_key", CredentialRef: azureBareName, SecretRef: azureQualified, SecretBackend: "azure-key-vault", Status: "pending"}}},
-	}}
-	cfg := externalConfig(t, catalog.server(t).URL)
-	cfg.SecretsBackend = "azure-key-vault"
-	store := &refStore{known: map[string]bool{azureQualified: true}}
-	if out, err := ResolveExternalRefs(context.Background(), cfg, store); err != nil || len(out.Resolved) != 1 {
-		t.Fatalf("out=%+v err=%v", out, err)
-	}
-	data, err := os.ReadFile(cfg.ConnectorIndexPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var old preHAI1023Index
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&old); err != nil {
-		t.Fatalf("an older kei-proxy cannot decode the index: %v\n%s", err, data)
-	}
-	reencoded, err := json.Marshal(old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(reencoded, data) {
-		t.Fatalf("index is not byte-identical in the old schema:\n got %s\nwant %s", data, reencoded)
-	}
-	// The new binary still verifies the bare ref without the vault env.
-	if _, err := ReadExternalConnectorReference(cfg.ConnectorIndexPath, extConnectorA, "azure-key-vault", azureBareName); err != nil {
-		t.Fatalf("bare ref no longer verifies: %v", err)
-	}
-}
-
-func TestExternalRefSidecar_PrunedWithEntryAndStaleRecordIgnored(t *testing.T) {
-	t.Setenv("KEI_SECRETS_AZURE_VAULT_URL", "")
-	path := filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
-	entry := ConnectorReference{ConnectorID: extConnectorA, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: azureQualified, External: true}
-	if err := WriteExternalConnectorReference(path, entry, azureBareName); err != nil {
-		t.Fatal(err)
-	}
-	// An older binary replaces the entry with another store ref: the record
-	// no longer binds to it and is ignored.
-	other := entry
-	other.SecretRef = "https://other.vault.azure.net/secrets/" + azureBareName
-	if err := WriteConnectorReference(path, other); err != nil {
-		t.Fatal(err)
-	}
-	if ExternalReferenceNames(path, other, azureBareName) {
-		t.Fatal("a stale sidecar record must not match")
-	}
-	removed, err := RemoveExternalConnectorReferences(path, func(ConnectorReference) bool { return true })
-	if err != nil || removed != 1 {
-		t.Fatalf("removed=%d err=%v", removed, err)
-	}
-	if _, err := os.Stat(ExternalRefSidecarPath(path)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("sidecar kept after its entries were removed: %v", err)
+func TestResolveExternalRefsUsesConnectorLocations(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runtime/connector-credential-locations" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"connector_credential_locations": []map[string]string{{"connector_id": extConnectorA, "field": "api_key", "credential_source": "reference", "secret_backend": "aws-secrets-manager", "secret_ref": extRefA}, {"connector_id": extConnectorB, "field": "api_key", "credential_source": "delivered", "secret_backend": "aws-secrets-manager", "secret_ref": extRefB}}})
+	}))
+	defer srv.Close()
+	store := &refStore{known: map[string]bool{extRefA: true, extRefB: true}}
+	out, err := ResolveExternalRefs(context.Background(), externalConfig(t, srv.URL), store)
+	if err != nil || !out.Listed || len(out.Resolved) != 1 || out.Resolved[0] != extConnectorA || len(store.validated) != 1 {
+		t.Fatalf("output=%+v validated=%v err=%v", out, store.validated, err)
 	}
 }

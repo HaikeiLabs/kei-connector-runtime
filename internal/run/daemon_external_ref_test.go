@@ -8,32 +8,25 @@ import (
 	"testing"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 )
 
-// HAI-1066 (B4): POST /v1/commands:run resolves a kei://connectors/<id>/<field>
-// reference to an opaque_ref connector whose credential is the customer's own
-// secret (an external credential_ref, HAI-1000), once credential sync has
-// resolved it into the connector reference index as an External entry for
-// that connector and field. The same fail-closed checks as a Kei-delivered
-// secret apply, and the value and its location never leave the child.
+// External connector locations are resolved from the catalog and checked before use.
+
+type runTestReference struct {
+	ConnectorID, Field, SecretBackend, SecretRef string
+	Generation                                   int
+	External                                     bool
+}
 
 const (
 	runExternalBareRef = "customer/crm/api-key"
 	runExternalRef     = "aws-secrets-manager:///" + runExternalBareRef
 )
 
-// newRunExternalRig is the descriptor rig with the index holding an External
-// entry for the connector's api_key field instead of a Kei-delivered one.
-func newRunExternalRig(t *testing.T, descriptorRef string, entry credentials.ConnectorReference) *runDescriptorRig {
+// newRunExternalRig supplies a reference location for the connector field.
+func newRunExternalRig(t *testing.T, descriptorRef string, entry runTestReference) *runDescriptorRig {
 	t.Helper()
 	rig := newRunDescriptorRig(t)
-	if err := os.Remove(rig.index); err != nil {
-		t.Fatal(err)
-	}
-	if err := credentials.WriteConnectorReference(rig.index, entry); err != nil {
-		t.Fatal(err)
-	}
 	source := "delivered"
 	if entry.External {
 		source = "reference"
@@ -44,8 +37,8 @@ func newRunExternalRig(t *testing.T, descriptorRef string, entry credentials.Con
 	return rig
 }
 
-func runExternalEntry() credentials.ConnectorReference {
-	return credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true}
+func runExternalEntry() runTestReference {
+	return runTestReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true}
 }
 
 func (rig *runDescriptorRig) assertNoExternalLeak(out runOutcome) {
@@ -81,11 +74,11 @@ func TestDaemonRunResolvesExternalRef(t *testing.T) {
 
 func TestDaemonRunExternalRefDenyMatrix(t *testing.T) {
 	for name, tc := range map[string]struct {
-		entry credentials.ConnectorReference
+		entry runTestReference
 		want  string
 	}{
-		"missing field":    {credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "other_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true}, "credential_unavailable"},
-		"backend mismatch": {credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: "https://acme.vault.azure.net/secrets/crm-dsn", External: true}, "credential_backend_mismatch"},
+		"missing field":    {runTestReference{ConnectorID: runDescriptorConnector, Field: "other_key", SecretBackend: runDescriptorBackend, SecretRef: runExternalRef, External: true}, "credential_unavailable"},
+		"backend mismatch": {runTestReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: "azure-key-vault", SecretRef: "https://acme.vault.azure.net/secrets/crm-dsn", External: true}, "credential_backend_mismatch"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig := newRunExternalRig(t, runDescriptorRef, tc.entry)

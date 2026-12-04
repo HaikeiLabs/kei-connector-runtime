@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
@@ -99,7 +98,7 @@ func boundRelease(t *testing.T, rig *pgRig, externalID, body string) (int, pgRel
 }
 
 func TestCredentialsReleaseDerivesConnectorFromBoundTool(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []testConnectorReference{deliveredEntry()}})
 	code, out, raw := boundRelease(t, rig, "ext-alice",
 		fmt.Sprintf(`{"schema":"kei.credential-release-request/v1",%s,"resource":"%s"}`, boundToolFields, boundResource))
 	if code != http.StatusOK || out.Decision != "allow" || out.Credential == nil || out.Credential.ConnectorID != pgConnectorID || out.Credential.AccessToken != pgDSN {
@@ -113,7 +112,7 @@ func TestCredentialsReleaseDerivesConnectorFromBoundTool(t *testing.T) {
 }
 
 func TestCredentialsReleaseCallerConnectorStillAcceptedWhenItMatches(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []testConnectorReference{deliveredEntry()}})
 	code, out, raw := boundRelease(t, rig, "ext-alice",
 		fmt.Sprintf(`{"schema":"kei.credential-release-request/v1",%s,"connector":{"connector_id":"%s","capability":"repository.read"},"resource":"%s"}`, boundToolFields, pgConnectorID, boundResource))
 	if code != http.StatusOK || out.Decision != "allow" || out.Credential == nil || out.Credential.ConnectorID != pgConnectorID {
@@ -122,7 +121,7 @@ func TestCredentialsReleaseCallerConnectorStillAcceptedWhenItMatches(t *testing.
 }
 
 func TestCredentialsReleaseCallerConnectorMismatchDenied(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []testConnectorReference{deliveredEntry()}})
 	code, out, raw := boundRelease(t, rig, "ext-alice",
 		fmt.Sprintf(`{"schema":"kei.credential-release-request/v1",%s,"connector":{"connector_id":"%s","capability":"repository.read"},"resource":"%s"}`, boundToolFields, boundOtherConn, boundResource))
 	if code != http.StatusOK || out.Decision != "deny" || out.ReasonCode != "tool_not_registered" || out.Credential != nil {
@@ -131,7 +130,7 @@ func TestCredentialsReleaseCallerConnectorMismatchDenied(t *testing.T) {
 }
 
 func TestCredentialsReleaseWithoutConnectorNeedsABoundTool(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []testConnectorReference{deliveredEntry()}})
 	for name, body := range map[string]string{
 		"unregistered tool with args": fmt.Sprintf(`{"schema":"kei.credential-release-request/v1","tool":"web_search","tool_args":{},"tool_context":{"repository":"acme/kei"},"resource":"%s"}`, boundResource),
 		"bound tool without args":     fmt.Sprintf(`{"schema":"kei.credential-release-request/v1","tool":"%s","resource":"%s"}`, boundTool, boundResource),
@@ -147,7 +146,7 @@ func TestCredentialsReleaseWithoutConnectorNeedsABoundTool(t *testing.T) {
 }
 
 func TestCredentialsReleaseDerivedResourceOutsidePlanDenied(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "shared"), entries: []testConnectorReference{deliveredEntry()}})
 	code, out, raw := boundRelease(t, rig, "ext-alice",
 		fmt.Sprintf(`{"schema":"kei.credential-release-request/v1",%s,"resource":"repos/other/repo"}`, boundToolFields))
 	if code != http.StatusOK || out.Decision != "deny" || out.ReasonCode != "operation_plan_invalid" || out.Credential != nil {
@@ -156,7 +155,7 @@ func TestCredentialsReleaseDerivedResourceOutsidePlanDenied(t *testing.T) {
 }
 
 func TestCredentialsReleaseDerivedPerUserConnectorNeedsUserSession(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "per_user"), entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{bundle: boundToolBundle(t, "per_user"), entries: []testConnectorReference{deliveredEntry()}})
 	code, out, raw := boundRelease(t, rig, "ext-unlinked",
 		fmt.Sprintf(`{"schema":"kei.credential-release-request/v1",%s,"resource":"%s"}`, boundToolFields, boundResource))
 	if code != http.StatusOK || out.Decision != "deny" || out.ReasonCode != "account_model_not_supported" || out.Credential != nil {
