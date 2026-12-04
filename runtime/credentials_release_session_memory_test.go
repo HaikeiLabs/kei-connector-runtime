@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 )
 
 // HAI-1071: once a session started, POST /v1/credentials:release for a shared
@@ -17,7 +15,7 @@ import (
 // audit row is unchanged (credential_kind secret_store).
 
 func TestCredentialsReleaseSharedOpaqueRefFromSessionMemory(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{entries: []testConnectorReference{deliveredEntry()}})
 	session := createSession(t, rig.h, "ext-alice")
 	if got := rig.store.readCount(); got != 1 {
 		t.Fatalf("session start read the store %d times, want one prefetch", got)
@@ -48,7 +46,7 @@ func TestCredentialsReleaseSharedOpaqueRefFromSessionMemory(t *testing.T) {
 }
 
 func TestCredentialsReleaseSharedOpaqueRefLoadFailureDeniesAtOnce(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{entries: []testConnectorReference{deliveredEntry()}})
 	rig.store.mu.Lock()
 	rig.store.fail = true
 	rig.store.mu.Unlock()
@@ -74,7 +72,7 @@ func TestCredentialsReleaseSharedOpaqueRefLoadFailureDeniesAtOnce(t *testing.T) 
 }
 
 func TestCredentialsReleaseSharedOpaqueRefDroppedWhenConnectorLeavesBundle(t *testing.T) {
-	rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{deliveredEntry()}})
+	rig := newPGRig(t, pgRigOptions{entries: []testConnectorReference{deliveredEntry()}})
 	session := createSession(t, rig.h, "ext-alice")
 	body := fmt.Sprintf(`{"schema":"kei.credential-release-request/v1","tool":"pg_query","connector":{"connector_id":"%s","capability":"query.run"},"resource":"%s"}`, pgConnectorID, pgResource)
 	if rec := sessionRequest(rig.h, http.MethodPost, "/v1/credentials:release", session, body); !containsAll(rec.Body.String(), `"decision":"allow"`) {

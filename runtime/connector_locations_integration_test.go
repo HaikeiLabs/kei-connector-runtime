@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -58,12 +57,9 @@ func TestTwoDaemonsResolveAfterOneCredentialSync(t *testing.T) {
 	defer server.Close()
 	store := &pgSecretStore{values: map[string]string{}}
 	dirA, dirB := t.TempDir(), t.TempDir()
-	out, err := credentials.Sync(context.Background(), credentials.Config{ControlPlaneURL: server.URL, RuntimeToken: "installation-token", KeyID: "key-1", PrivateKey: base64.RawStdEncoding.EncodeToString(keyBytes), Timeout: time.Second, ConnectorIndexPath: filepath.Join(dirA, "connector-credentials.json")}, store, func(context.Context) (string, error) { return "runtime-1", nil })
+	out, err := credentials.Sync(context.Background(), credentials.Config{ControlPlaneURL: server.URL, RuntimeToken: "installation-token", KeyID: "key-1", PrivateKey: base64.RawStdEncoding.EncodeToString(keyBytes), Timeout: time.Second, StateDir: dirA}, store, func(context.Context) (string, error) { return "runtime-1", nil })
 	if err != nil || !out.Success {
 		t.Fatalf("credential sync failed: %v", err)
-	}
-	if _, err := credentials.ReadConnectorReference(filepath.Join(dirB, "connector-credentials.json"), pgConnectorID, pgField); err == nil {
-		t.Fatal("second daemon unexpectedly has a local index")
 	}
 	for _, dir := range []string{dirA, dirB} {
 		rig := newPGRig(t, pgRigOptions{stateDir: dir, sharedStore: store, locations: keiruntime.NewConnectorCredentialLocationsClient(server.URL, "installation-token", time.Second)})

@@ -28,7 +28,7 @@ const (
 	syncTestDeliveryRef  = "aws-secrets-manager:///sync-exit-code-profile"
 )
 
-const defaultRefsBody = `{"external_credential_refs":[{"connector_id":"` + syncTestConnector + `","field":"api_key","credential_ref":"` + syncTestRef + `","status":"pending"}],"next_page_token":""}`
+const defaultRefsBody = `{"connector_credential_locations":[{"connector_id":"` + syncTestConnector + `","field":"api_key","credential_source":"reference","credential_ref":"` + syncTestRef + `","status":"pending"}],"next_page_token":""}`
 
 type fakeCredentialConfig struct {
 	url string
@@ -84,7 +84,7 @@ func (c *syncCatalog) server(t *testing.T) *httptest.Server {
 			c.acks = append(c.acks, b)
 			c.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "acknowledged"})
-		case "/api/v1/runtime/external-credential-refs":
+		case "/api/v1/runtime/connector-credential-locations":
 			c.mu.Lock()
 			c.refsCalls++
 			c.refsAuth = r.Header.Get("Authorization")

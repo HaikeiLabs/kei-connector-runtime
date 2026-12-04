@@ -5,10 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 )
 
 // TestAuthorizeDecisionOnlyWhenNonDecisionComponentsAreBroken pins the
@@ -49,7 +48,7 @@ func TestAuthorizeDecisionOnlyWhenNonDecisionComponentsAreBroken(t *testing.T) {
 	if i11, _ := broken.counts(); len(i11) != 0 {
 		t.Fatalf("the broken rig reached the control plane %d times, want 0", len(i11))
 	}
-	if _, err := os.Stat(credentials.ConnectorIndexPath(broken.cfg.RuntimeStateDir)); err == nil {
+	if _, err := os.Stat(filepath.Join(broken.cfg.RuntimeStateDir, "connector-credentials.json")); err == nil {
 		t.Errorf("the broken state dir has a connector reference index, want none")
 	}
 

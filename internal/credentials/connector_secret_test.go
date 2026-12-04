@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,7 +58,11 @@ func TestCredentialSyncWritesAConnectorSecret(t *testing.T) {
 	store := &fakeStore{value: plaintext}
 
 	cfg := syncConfig(server.URL, privKey, "key-1")
-	cfg.ConnectorIndexPath = filepath.Join(t.TempDir(), "runtime", "connector-credentials.json")
+	cfg.StateDir = t.TempDir()
+	indexPath := filepath.Join(cfg.StateDir, "connector-credentials.json")
+	if err := os.WriteFile(indexPath, []byte("old index"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	out, err := Sync(context.Background(), cfg, store, fixedInstallation("runtime-1"))
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -68,9 +73,8 @@ func TestCredentialSyncWritesAConnectorSecret(t *testing.T) {
 	if out.OperationKind != operationKindConnectorSecret || out.ConnectorID != syncConnectorID || out.Field != "api_token" {
 		t.Fatalf("output does not name the connector field: %+v", out)
 	}
-	indexed, err := ReadConnectorReference(cfg.ConnectorIndexPath, syncConnectorID, "api_token")
-	if err != nil || indexed.SecretBackend != "aws-secrets-manager" || indexed.SecretRef != ref || indexed.Generation != 2 {
-		t.Fatalf("connector reference index = %+v err=%v", indexed, err)
+	if _, err := os.Stat(filepath.Join(cfg.StateDir, "connector-credentials.json")); !os.IsNotExist(err) {
+		t.Fatalf("connector index exists or cannot be checked: %v", err)
 	}
 	if !ack.Success || ack.OperationID != "op-1" || ack.RecipientID != "rec-1" {
 		t.Fatalf("ack = %+v", ack)

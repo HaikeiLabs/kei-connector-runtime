@@ -19,9 +19,8 @@ import (
 const ownerSecretHolder = "\x00owner"
 
 // SetConnectorSecrets sets the tenant secret store reader for shared
-// opaque_ref connectors (HAI-1066): the connector reference index that
-// `kei-proxy credential sync` wrote, and the KEI_SECRETS_BACKEND store. The
-// daemon serves their values from memory (HAI-1071) and refreshes them in the
+// opaque_ref connectors: catalog credential locations and the configured
+// secret store. The daemon serves their values from memory and refreshes them in the
 // background until Close. Without one, those releases deny
 // credential_unavailable.
 func (l *LocalPDP) SetConnectorSecrets(r invoke.SecretResolver) {

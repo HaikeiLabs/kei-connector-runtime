@@ -1,13 +1,6 @@
 package credentials
 
-// External credential refs (HAI-1000). A connector whose credential_ref is a
-// secret the customer keeps in their own secret manager is never delivered by
-// Kei. Instead the catalog lists those refs, and each sync checks that each
-// ref exists in the runtime's configured secret store. A ref that exists is
-// recorded in the connector reference index as an external entry, which the
-// heartbeat reports as a connector activation and the daemon releases on a
-// governed call. Resolution only validates: it never reads, logs, or returns
-// a secret value.
+// External references are validated in the configured secret store.
 
 import (
 	"context"
@@ -19,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -31,7 +25,7 @@ import (
 
 // externalCredentialRefsPath is the catalog list of external credential refs
 // for the runtime token's installation.
-const externalCredentialRefsPath = "/api/v1/runtime/external-credential-refs"
+const externalCredentialRefsPath = "/api/v1/runtime/connector-credential-locations"
 
 // maxExternalRefPages bounds pagination so a misbehaving catalog cannot loop
 // the sync forever.
@@ -39,16 +33,17 @@ const maxExternalRefPages = 1000
 
 // ExternalCredentialRef is one external credential_ref the catalog lists.
 type ExternalCredentialRef struct {
-	ConnectorID   string `json:"connector_id"`
-	Field         string `json:"field"`
-	CredentialRef string `json:"credential_ref"`
-	Status        string `json:"status"`
-	SecretRef     string `json:"secret_ref,omitempty"`
-	SecretBackend string `json:"secret_backend,omitempty"`
+	ConnectorID      string `json:"connector_id"`
+	Field            string `json:"field"`
+	CredentialRef    string `json:"credential_ref"`
+	Status           string `json:"status"`
+	CredentialSource string `json:"credential_source"`
+	SecretRef        string `json:"secret_ref,omitempty"`
+	SecretBackend    string `json:"secret_backend,omitempty"`
 }
 
 type externalCredentialRefsPage struct {
-	Refs          []ExternalCredentialRef `json:"external_credential_refs"`
+	Refs          []ExternalCredentialRef `json:"connector_credential_locations"`
 	NextPageToken string                  `json:"next_page_token"`
 }
 
@@ -69,6 +64,8 @@ var external404Once sync.Once
 // serve the route (404 from an older catalog), which means no refs.
 func (c *externalRefsClient) ListExternalCredentialRefs(ctx context.Context, token string) (refs []ExternalCredentialRef, listed bool, err error) {
 	pageToken := ""
+	seen := map[string]bool{}
+	etag := ""
 	for page := 0; page < maxExternalRefPages; page++ {
 		endpoint := c.baseURL + externalCredentialRefsPath
 		if pageToken != "" {
@@ -95,19 +92,31 @@ func (c *externalRefsClient) ListExternalCredentialRefs(ctx context.Context, tok
 			resp.Body.Close()
 			return nil, false, fmt.Errorf("list external credential refs returned status %d", resp.StatusCode)
 		}
+		tag := resp.Header.Get("ETag")
+		if page == 0 {
+			etag = tag
+		} else if tag != etag {
+			resp.Body.Close()
+			return nil, false, fmt.Errorf("connector location snapshot changed during pagination")
+		}
 		var body externalCredentialRefsPage
 		err = json.NewDecoder(resp.Body).Decode(&body)
 		resp.Body.Close()
 		if err != nil {
 			return nil, false, fmt.Errorf("decode external credential refs: %w", err)
 		}
-		refs = append(refs, body.Refs...)
+		for _, ref := range body.Refs {
+			if ref.CredentialSource == "reference" {
+				refs = append(refs, ref)
+			}
+		}
 		if body.NextPageToken == "" {
 			return refs, true, nil
 		}
-		if body.NextPageToken == pageToken {
+		if seen[body.NextPageToken] {
 			return nil, false, fmt.Errorf("list external credential refs repeated a page token")
 		}
+		seen[body.NextPageToken] = true
 		pageToken = body.NextPageToken
 	}
 	return nil, false, fmt.Errorf("list external credential refs exceeded %d pages", maxExternalRefPages)
@@ -133,23 +142,17 @@ type UnresolvedExternalRef struct {
 // ExternalRefsOutput is the redacted result of one external-ref resolution.
 // It names connectors only, never a ref or a value.
 type ExternalRefsOutput struct {
-	// Listed is false when the catalog does not serve the route; the index is
-	// then left as it was.
+	// Listed is false when the catalog does not serve the route.
 	Listed     bool     `json:"listed"`
 	Resolved   []string `json:"resolved_connector_ids,omitempty"`
 	Unresolved []string `json:"unresolved_connector_ids,omitempty"`
 	// UnresolvedRefs gives each unresolved connector a coarse reason.
 	UnresolvedRefs []UnresolvedExternalRef `json:"unresolved,omitempty"`
-	// Removed counts external index entries removed as stale.
+	// Removed remains for compatibility with existing output consumers.
 	Removed int `json:"removed,omitempty"`
 }
 
-// ResolveExternalRefs lists the catalog's external credential refs and
-// reconciles the external entries of the connector reference index with what
-// the configured secret store (cfg.SecretsBackend) can find: a ref that exists
-// is written as an external entry; a ref that does not, and any external
-// entry the catalog no longer lists, is removed. Entries Kei delivered are
-// never touched.
+// ResolveExternalRefs checks catalog reference locations in the secret store.
 func ResolveExternalRefs(ctx context.Context, cfg Config, store secrets.Store) (*ExternalRefsOutput, error) {
 	refs, listed, err := newExternalRefsClient(cfg.ControlPlaneURL, cfg.Timeout).ListExternalCredentialRefs(ctx, cfg.RuntimeToken)
 	if err != nil {
@@ -159,8 +162,6 @@ func ResolveExternalRefs(ctx context.Context, cfg Config, store secrets.Store) (
 	if !listed {
 		return out, nil
 	}
-	indexPath := connectorIndexPath(cfg)
-	resolved := map[string]resolvedExternalRef{} // by index key
 	resolvedIDs := map[string]bool{}
 	// unresolvedReasons keeps the first reason seen per connector, in the
 	// catalog's order.
@@ -172,7 +173,7 @@ func ResolveExternalRefs(ctx context.Context, cfg Config, store secrets.Store) (
 			warnedVaultURL = true
 			fmt.Fprintf(warningWriter(cfg), "warning: external credential refs are bare Azure Key Vault names; set %s to resolve them\n", secrets.AzureVaultURLEnvVar)
 		}
-		entry, reason := resolveExternalRef(ctx, cfg, store, ref)
+		reason := resolveExternalRef(ctx, cfg, store, ref)
 		if reason != "" {
 			if _, err := uuid.Parse(ref.ConnectorID); err == nil {
 				if _, seen := unresolvedReasons[ref.ConnectorID]; !seen {
@@ -181,22 +182,8 @@ func ResolveExternalRefs(ctx context.Context, cfg Config, store secrets.Store) (
 			}
 			continue
 		}
-		resolved[connectorReferenceKey(entry.ConnectorID, entry.Field)] = resolvedExternalRef{entry: entry, credentialRef: ref.CredentialRef}
-		resolvedIDs[entry.ConnectorID] = true
+		resolvedIDs[ref.ConnectorID] = true
 	}
-	for _, r := range resolved {
-		if err := WriteExternalConnectorReference(indexPath, r.entry, r.credentialRef); err != nil {
-			return nil, err
-		}
-	}
-	removed, err := RemoveExternalConnectorReferences(indexPath, func(entry ConnectorReference) bool {
-		_, keep := resolved[connectorReferenceKey(entry.ConnectorID, entry.Field)]
-		return !keep
-	})
-	if err != nil {
-		return nil, fmt.Errorf("remove stale external credential references failed")
-	}
-	out.Removed = removed
 	out.Resolved = sortedIDs(resolvedIDs)
 	for id := range resolvedIDs {
 		delete(unresolvedReasons, id)
@@ -214,24 +201,20 @@ func ResolveExternalRefs(ctx context.Context, cfg Config, store secrets.Store) (
 
 // resolveExternalRef checks that one listed ref exists in the configured
 // store. It only validates the ref; the value is never read into this
-// process's output. It returns the index entry and an empty reason when the
-// ref resolves, otherwise a coarse reason that never carries the ref.
-func resolveExternalRef(ctx context.Context, cfg Config, store secrets.Store, ref ExternalCredentialRef) (ConnectorReference, UnresolvedReason) {
+// process's output. It returns an empty reason when the ref resolves,
+// otherwise a coarse reason that never carries the ref.
+func resolveExternalRef(ctx context.Context, cfg Config, store secrets.Store, ref ExternalCredentialRef) UnresolvedReason {
 	backend := strings.TrimSpace(cfg.SecretsBackend)
 	if backend == "" || store == nil {
-		return ConnectorReference{}, ReasonNoBackend
+		return ReasonNoBackend
 	}
 	if _, err := uuid.Parse(ref.ConnectorID); err != nil || !connectorSecretField.MatchString(ref.Field) {
 		// Malformed catalog data: no closer reason fits.
-		return ConnectorReference{}, ReasonBackendError
+		return ReasonBackendError
 	}
 	secretRef, reason := externalStoreRef(backend, ref)
 	if reason != "" {
-		return ConnectorReference{}, reason
-	}
-	entry := ConnectorReference{ConnectorID: ref.ConnectorID, Field: ref.Field, SecretBackend: backend, SecretRef: secretRef, External: true}
-	if validateConnectorReference(entry) != nil {
-		return ConnectorReference{}, ReasonUnqualifiedName
+		return reason
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -240,14 +223,14 @@ func resolveExternalRef(ctx context.Context, cfg Config, store secrets.Store, re
 	checkCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := store.Validate(checkCtx, backend, secretRef); err != nil {
-		return ConnectorReference{}, unresolvedReasonFor(err)
+		return unresolvedReasonFor(err)
 	}
-	return entry, ""
+	return ""
 }
 
 // externalStoreRef returns the store reference for a listed ref in the
 // configured backend. A catalog that knows the org/workspace credential store
-// sends secret_ref already qualified (HAI-1023); it is used as is, and one
+// sends secret_ref already qualified; it is used as is, and one
 // for another backend is no_backend before any store call. An older catalog
 // omits it, and the bare credential_ref is qualified locally
 // (ExternalSecretRef).
@@ -302,13 +285,6 @@ func refNamesAnotherBackend(backend, ref string) bool {
 	return false
 }
 
-// resolvedExternalRef is an index entry and the catalog's bare
-// credential_ref it was resolved from.
-type resolvedExternalRef struct {
-	entry         ConnectorReference
-	credentialRef string
-}
-
 func warningWriter(cfg Config) io.Writer {
 	if cfg.Warnings != nil {
 		return cfg.Warnings
@@ -327,3 +303,54 @@ func sortedIDs(set map[string]bool) []string {
 	sort.Strings(ids)
 	return ids
 }
+
+// ExternalSecretRef returns the store reference for an external credential_ref
+// in backend. The catalog sends a bare name (contract.ValidateCredentialRef
+// rejects a URL scheme), which the runtime qualifies from its one configured
+// backend:
+//   - aws-secrets-manager: <name> becomes aws-secrets-manager:///<name> in the
+//     runtime's default region;
+//   - azure-key-vault: <name> becomes <KEI_SECRETS_AZURE_VAULT_URL>/secrets/<name>,
+//     and is unresolvable while that variable is unset;
+//   - gcp-secret-manager: projects/<p>/secrets/<s> is already a store ref.
+//
+// A ref the backend already accepts is used as is. Anything else reports false.
+func ExternalSecretRef(backend, ref string) (string, bool) {
+	if ref == "" || strings.HasPrefix(ref, keiManagedRefPrefix) {
+		return "", false
+	}
+	if secrets.ValidateRef(backend, ref) == nil {
+		return ref, true
+	}
+	if strings.Contains(ref, "://") {
+		return "", false
+	}
+	var canonical string
+	switch backend {
+	case "aws-secrets-manager":
+		canonical = "aws-secrets-manager:///" + strings.TrimPrefix(ref, "/")
+	case "azure-key-vault":
+		vault := secrets.ConfiguredAzureVaultURL()
+		if vault == "" || !azureSecretName.MatchString(ref) {
+			return "", false
+		}
+		canonical = vault + "/secrets/" + ref
+	default:
+		return "", false
+	}
+	if secrets.ValidateRef(backend, canonical) != nil {
+		return "", false
+	}
+	return canonical, true
+}
+
+// azureSecretName is a Key Vault secret name: 1-127 letters, digits and dashes.
+var azureSecretName = regexp.MustCompile(`^[0-9A-Za-z-]{1,127}$`)
+
+// needsAzureVaultURL reports whether ref is a bare Azure secret name that only
+// KEI_SECRETS_AZURE_VAULT_URL can qualify, and that variable is unusable.
+func needsAzureVaultURL(backend, ref string) bool {
+	return backend == "azure-key-vault" && secrets.ConfiguredAzureVaultURL() == "" && azureSecretName.MatchString(ref)
+}
+
+const keiManagedRefPrefix = "kei://connectors/"

@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	runtimecredentials "github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
@@ -98,10 +96,6 @@ func newCacheRig(t *testing.T) *cacheRig {
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	index := runtimecredentials.ConnectorIndexPath(filepath.Join(t.TempDir(), "state"))
-	if err := runtimecredentials.WriteConnectorReference(index, runtimecredentials.ConnectorReference{ConnectorID: cacheConnectorID, Field: cacheField, SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
 	rig := &cacheRig{store: &cacheStore{value: cacheValue}, logs: logs, now: time.Unix(1_800_000_000, 0)}
 	rig.cache = NewSecretCache(SecretResolver{Locations: &testLocationSource{rows: []CredentialLocation{{ConnectorID: cacheConnectorID, Field: cacheField, CredentialSource: "delivered", SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}}}, Store: rig.store, Timeout: 50 * time.Millisecond}, SecretCacheOptions{
 		RefreshInterval: time.Minute, MinBackoff: time.Second, MaxBackoff: 8 * time.Second,
@@ -400,10 +394,6 @@ func TestSecretCacheCatalogFailureAndBackendMismatch(t *testing.T) {
 }
 
 func TestSecretResolverDoesNotReadLocalIndexWithoutSnapshot(t *testing.T) {
-	index := runtimecredentials.ConnectorIndexPath(filepath.Join(t.TempDir(), "state"))
-	if err := runtimecredentials.WriteConnectorReference(index, runtimecredentials.ConnectorReference{ConnectorID: cacheConnectorID, Field: cacheField, SecretBackend: cacheBackend, SecretRef: cacheRef, Generation: 1}); err != nil {
-		t.Fatal(err)
-	}
 	resolver := SecretResolver{Store: &cacheStore{value: cacheValue}}
 	if _, err := resolver.Resolve(context.Background(), cacheDescriptor()); codeOf(err) != "credential_unavailable" {
 		t.Fatalf("local index bypassed catalog: %v", err)
