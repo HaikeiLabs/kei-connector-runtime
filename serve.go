@@ -22,7 +22,6 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credentials"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/listenaddr"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
@@ -262,7 +261,7 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 	local.SetExportableServicePrincipals(cfg.ExportableServicePrincipals)
 	if creds != nil {
 		store := connectorSecretStore()
-		secretResolver := invoke.SecretResolver{IndexPath: credentials.ConnectorIndexPath(cfg.RuntimeStateDir), Store: store}
+		secretResolver := invoke.SecretResolver{Locations: keiruntime.NewConnectorCredentialLocationsClient(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken, 10*time.Second), Store: store}
 		local.SetCredentialStore(creds)
 		local.SetConnectorSecrets(secretResolver)
 		local.SetCommandRunner(&runcommand.Daemon{

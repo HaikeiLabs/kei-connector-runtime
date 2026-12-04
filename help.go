@@ -23,6 +23,10 @@ decisions (POST /v1/authorize), model profiles and tool registration on an
 owner-only Unix socket, and runs the policy refresher, audit collector and
 heartbeat until SIGINT or SIGTERM. It takes no arguments.
 
+Connector secret locations load from the catalog at session start and refresh
+in memory. If the catalog is unavailable before the first load, connectors
+that use tenant-stored credentials are unavailable until a refresh succeeds.
+
 Environment:
   KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required)
   KEI_RUNTIME_TOKEN              runtime installation credential (required)

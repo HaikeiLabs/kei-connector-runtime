@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed: connector secret locations come from the catalog
+
+The serve daemon loads connector secret locations at session start and refreshes
+its in-memory snapshot during the session. Multiple processes sharing an
+installation can use a delivered connector once one has synced it. If the
+catalog is unreachable before the first snapshot, the connector is unavailable;
+a later failed refresh retains the previous snapshot and cached credentials.
+Credential sync continues writing the local reference index for rollback.
+
 ### Changed: model credentials by reference; the key in listings is deprecated (ADR-051)
 
 `GET /v1/model-config` and `kei-proxy model profile` now return an

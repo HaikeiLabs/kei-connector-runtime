@@ -151,6 +151,12 @@ func pgBundle(t *testing.T, mutate func(map[string]any) map[string]any) []byte {
 	return raw
 }
 
+type pgLocationSource struct{ rows []invoke.CredentialLocation }
+
+func (s pgLocationSource) List(context.Context, string) ([]invoke.CredentialLocation, string, bool, error) {
+	return s.rows, "", false, nil
+}
+
 type pgRig struct {
 	h        http.Handler
 	store    *pgSecretStore
@@ -170,10 +176,13 @@ func (r *pgRig) auditText() string {
 }
 
 type pgRigOptions struct {
-	mutate     func(map[string]any) map[string]any
-	bundle     []byte // replaces pgBundle when set
-	entries    []credentials.ConnectorReference
-	noResolver bool
+	stateDir    string
+	sharedStore *pgSecretStore
+	locations   invoke.LocationSource
+	mutate      func(map[string]any) map[string]any
+	bundle      []byte // replaces pgBundle when set
+	entries     []credentials.ConnectorReference
+	noResolver  bool
 }
 
 func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
@@ -183,7 +192,10 @@ func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	dir := t.TempDir()
+	dir := opts.stateDir
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	bundle := opts.bundle
 	if bundle == nil {
 		bundle = pgBundle(t, opts.mutate)
@@ -204,6 +216,9 @@ func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
 		index:    index,
 		logs:     logs,
 	}
+	if opts.sharedStore != nil {
+		rig.store = opts.sharedStore
+	}
 	srv := httptest.NewServer(rig.identity)
 	t.Cleanup(srv.Close)
 	l := keiruntime.NewLocalPDP(connectorruntime.Config{
@@ -217,7 +232,19 @@ func newPGRig(t *testing.T, opts pgRigOptions) *pgRig {
 	l.SetIdentity(&keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"), AgentID: "agent-fixture-0001"})
 	l.SetCredentialStore(credrelease.NewStore(credrelease.NewClient(srv.URL, policyTestToken, 5*time.Second)))
 	if !opts.noResolver {
-		l.SetConnectorSecrets(invoke.SecretResolver{IndexPath: index, Store: rig.store})
+		var rows []invoke.CredentialLocation
+		for _, entry := range opts.entries {
+			source := "delivered"
+			if entry.External {
+				source = "reference"
+			}
+			rows = append(rows, invoke.CredentialLocation{ConnectorID: entry.ConnectorID, Field: entry.Field, CredentialSource: source, SecretBackend: entry.SecretBackend, SecretRef: entry.SecretRef, Generation: int64(entry.Generation)})
+		}
+		locations := opts.locations
+		if locations == nil {
+			locations = pgLocationSource{rows: rows}
+		}
+		l.SetConnectorSecrets(invoke.SecretResolver{Locations: locations, Store: rig.store})
 	}
 	rig.h = sessionHandler(t, l)
 	rig.pdp, rig.dir = l, dir
@@ -292,11 +319,11 @@ func TestCredentialsReleaseSharedOpaqueRef(t *testing.T) {
 		rig.assertNoLeak(t)
 	})
 
-	t.Run("external bare ref resolved by credential sync is released through the index", func(t *testing.T) {
+	t.Run("external location with kei descriptor is released from the catalog", func(t *testing.T) {
 		rig := newPGRig(t, pgRigOptions{entries: []credentials.ConnectorReference{externalEntry()}})
 		out, _ := rig.release(t)
 		if out.Decision != "allow" || out.Credential == nil || out.Credential.AccessToken != pgDSN {
-			t.Fatalf("decision/reason = %q/%q, credential present %v, want allow with the DSN", out.Decision, out.ReasonCode, out.Credential != nil)
+			t.Fatalf("decision/reason = %q/%q, credential present %v, want allow", out.Decision, out.ReasonCode, out.Credential != nil)
 		}
 		rig.assertNoLeak(t)
 	})

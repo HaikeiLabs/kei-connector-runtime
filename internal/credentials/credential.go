@@ -94,6 +94,11 @@ var connectorSecretField = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // with - for _>" (Azure), or ".../<prefix>-connectors-<id>-<field>" (GCP). A
 // connector delivery for any other location, such as a model profile's
 // secret, is refused before anything is written.
+// ConnectorSecretRefNamesField reports whether a delivered location names its connector and field.
+func ConnectorSecretRefNamesField(ref, connectorID, field string) bool {
+	return connectorSecretRefNamesField(ref, connectorID, field)
+}
+
 func connectorSecretRefNamesField(ref, connectorID, field string) bool {
 	if _, err := uuid.Parse(connectorID); err != nil || !connectorSecretField.MatchString(field) {
 		return false

@@ -3,16 +3,15 @@ package invoke
 // Secret resolution for opaque_ref connector descriptors inside the serve
 // daemon (ADR-034, HAI-378 amendment). The descriptor names only a
 // kei://connectors/<id>/<field> reference and a backend kind; the
-// backend-qualified location comes from the connector reference index that
-// `kei-proxy credential sync` wrote, and the value from the tenant secret
+// backend-qualified location comes from an in-memory catalog snapshot, and the value from the tenant secret
 // store, read with the runtime's own cloud identity. The value is returned to
 // the caller that applies it to the provider request and is never logged,
 // encoded, or part of an error.
 
 import (
 	"context"
-	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
@@ -41,9 +40,33 @@ type Secrets interface {
 
 // SecretResolver resolves an opaque_ref bundle descriptor's credential inside
 // the serve daemon.
+type CredentialLocation struct {
+	ConnectorID      string `json:"connector_id"`
+	Field            string `json:"field"`
+	CredentialSource string `json:"credential_source"`
+	SecretBackend    string `json:"secret_backend"`
+	SecretRef        string `json:"secret_ref"`
+	Generation       int64  `json:"generation,omitempty"`
+}
+
+func (CredentialLocation) String() string   { return "[REDACTED]" }
+func (CredentialLocation) GoString() string { return "[REDACTED]" }
+
+type LocationSource interface {
+	List(context.Context, string) ([]CredentialLocation, string, bool, error)
+}
+type locationSnapshot struct {
+	mu   sync.RWMutex
+	rows []CredentialLocation
+	etag string
+}
+
+func (*locationSnapshot) String() string   { return "[REDACTED]" }
+func (*locationSnapshot) GoString() string { return "[REDACTED]" }
+
 type SecretResolver struct {
-	// IndexPath is the connector reference index (credentials.ConnectorIndexPath).
-	IndexPath string
+	Locations LocationSource
+	snapshot  *locationSnapshot
 	Store     credentials.Store
 	// Timeout bounds one secret-store read; zero means credentials.DefaultTimeout.
 	Timeout time.Duration
@@ -80,70 +103,32 @@ func IsExternalRef(ref string) bool {
 	return ref != "" && !strings.HasPrefix(ref, connectorRefPrefix)
 }
 
-// CheckExternalField reports whether field of descriptor c, whose
-// credential_ref is external, was resolved by credential sync: the connector
-// reference index must hold an External entry for exactly that connector and
-// field, in the descriptor's backend, naming the descriptor's ref. Otherwise
-// it returns a *SecretError (unresolved_reference, credential_backend_mismatch
-// or credential_unavailable). It reads no secret value.
+// CheckExternalField validates the descriptor against the in-memory location snapshot.
 func (r SecretResolver) CheckExternalField(c policybundle.Connector, field string) error {
-	if !IsExternalRef(c.CredentialRef) || c.CredentialBackend == "" {
-		return &SecretError{"unresolved_reference", "the reference does not name the connector's credential field"}
+	id, descriptorField, ok := ParseConnectorRef(c.CredentialRef)
+	if !ok || id != c.ID || descriptorField != field || c.CredentialBackend == "" {
+		return &SecretError{"unresolved_reference", "invalid connector credential reference"}
 	}
-	if r.IndexPath == "" {
-		return &SecretError{"credential_unavailable", "the connector credential is not available"}
-	}
-	entry, err := runtimecredentials.ReadConnectorReference(r.IndexPath, c.ID, field)
-	if err != nil || !entry.External {
-		return &SecretError{"unresolved_reference", "the reference does not name a credential resolved for this connector"}
-	}
-	if entry.SecretBackend != c.CredentialBackend {
-		return &SecretError{"credential_backend_mismatch", "the delivered credential does not match the descriptor"}
-	}
-	if !runtimecredentials.ExternalReferenceNames(r.IndexPath, entry, c.CredentialRef) {
-		return &SecretError{"unresolved_reference", "the reference does not name a credential resolved for this connector"}
-	}
-	return nil
+	_, err := r.location(c, field)
+	return err
 }
 
 // Resolve returns the credential value for descriptor c, or a *SecretError.
 // Nothing is retried, and no other backend is tried.
 func (r SecretResolver) Resolve(ctx context.Context, c policybundle.Connector) (string, error) {
-	if contract.CredentialSource(c.CredentialSource) != contract.CredentialSourceOpaqueRef {
-		return "", &SecretError{"descriptor_invalid", "the connector does not use a tenant-stored credential"}
+	if contract.CredentialSource(c.CredentialSource) != contract.CredentialSourceOpaqueRef || c.CredentialBackend == "" {
+		return "", &SecretError{"descriptor_invalid", "invalid connector descriptor"}
 	}
-	if c.CredentialBackend == "" {
-		return "", &SecretError{"descriptor_invalid", "the descriptor's credential reference does not name this connector"}
+	id, field, ok := ParseConnectorRef(c.CredentialRef)
+	if !ok || id != c.ID {
+		return "", &SecretError{"descriptor_invalid", "invalid connector descriptor"}
 	}
-	var lookup func() (runtimecredentials.ConnectorReference, error)
-	if connectorID, field, ok := ParseConnectorRef(c.CredentialRef); ok {
-		if connectorID != c.ID {
-			return "", &SecretError{"descriptor_invalid", "the descriptor's credential reference does not name this connector"}
-		}
-		lookup = func() (runtimecredentials.ConnectorReference, error) {
-			return runtimecredentials.ReadConnectorReference(r.IndexPath, connectorID, field)
-		}
-	} else if c.CredentialRef != "" && !strings.HasPrefix(c.CredentialRef, connectorRefPrefix) {
-		// An external credential_ref (HAI-1000): the customer's own secret,
-		// found only once credential sync resolved it for this connector.
-		lookup = func() (runtimecredentials.ConnectorReference, error) {
-			return runtimecredentials.ReadExternalConnectorReference(r.IndexPath, c.ID, c.CredentialBackend, c.CredentialRef)
-		}
-	} else {
-		return "", &SecretError{"descriptor_invalid", "the descriptor's credential reference does not name this connector"}
-	}
-	if r.IndexPath == "" || r.Store == nil {
-		return "", &SecretError{"credential_unavailable", "the connector credential is not available"}
-	}
-	entry, err := lookup()
-	if errors.Is(err, runtimecredentials.ErrConnectorReferenceMismatch) {
-		return "", &SecretError{"credential_backend_mismatch", "the delivered credential does not match the descriptor"}
-	}
+	entry, err := r.location(c, field)
 	if err != nil {
-		return "", &SecretError{"credential_unavailable", "the connector credential has not been delivered to this runtime"}
+		return "", err
 	}
-	if entry.SecretBackend != c.CredentialBackend {
-		return "", &SecretError{"credential_backend_mismatch", "the delivered credential does not match the descriptor"}
+	if r.Store == nil {
+		return "", &SecretError{"credential_unavailable", "the connector credential is not available"}
 	}
 	timeout := r.Timeout
 	if timeout <= 0 {
@@ -156,4 +141,40 @@ func (r SecretResolver) Resolve(ctx context.Context, c policybundle.Connector) (
 		return "", &SecretError{"credential_unavailable", "the connector credential is not available"}
 	}
 	return *value, nil
+}
+
+func (r SecretResolver) location(c policybundle.Connector, field string) (CredentialLocation, error) {
+	unavailable := &SecretError{"credential_unavailable", "the connector credential is not available"}
+	mismatch := &SecretError{"credential_backend_mismatch", "the connector credential does not match the descriptor"}
+
+	if r.snapshot == nil {
+		return CredentialLocation{}, unavailable
+	}
+	r.snapshot.mu.RLock()
+	defer r.snapshot.mu.RUnlock()
+	for _, row := range r.snapshot.rows {
+		if row.ConnectorID != c.ID || row.Field != field {
+			continue
+		}
+		if row.SecretBackend != c.CredentialBackend {
+			return CredentialLocation{}, mismatch
+		}
+		switch row.CredentialSource {
+		case "delivered":
+			if !ConnectorSecretRefNamesField(row.SecretRef, c.ID, field) {
+				return CredentialLocation{}, mismatch
+			}
+		case "reference":
+		default:
+			return CredentialLocation{}, unavailable
+		}
+		return row, nil
+	}
+
+	return CredentialLocation{}, unavailable
+}
+
+// ConnectorSecretRefNamesField checks that a delivered location belongs to the field.
+func ConnectorSecretRefNamesField(ref, id, field string) bool {
+	return runtimecredentials.ConnectorSecretRefNamesField(ref, id, field)
 }

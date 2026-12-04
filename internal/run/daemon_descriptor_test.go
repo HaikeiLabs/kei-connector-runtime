@@ -48,7 +48,14 @@ func (s *runSecretStore) Get(_ context.Context, backend, ref string) (*string, e
 	return &v, nil
 }
 
+type runLocationSource struct{ rows []invoke.CredentialLocation }
+
+func (s runLocationSource) List(context.Context, string) ([]invoke.CredentialLocation, string, bool, error) {
+	return s.rows, "", false, nil
+}
+
 type runDescriptorRig struct {
+	rows   []invoke.CredentialLocation
 	t      *testing.T
 	daemon *Daemon
 	grant  invoke.Grant
@@ -65,6 +72,7 @@ func newRunDescriptorRig(t *testing.T) *runDescriptorRig {
 	if err := credentials.WriteConnectorReference(rig.index, credentials.ConnectorReference{ConnectorID: runDescriptorConnector, Field: "api_key", SecretBackend: runDescriptorBackend, SecretRef: runDescriptorSecretRef, Generation: 1}); err != nil {
 		t.Fatal(err)
 	}
+	rig.rows = []invoke.CredentialLocation{{ConnectorID: runDescriptorConnector, Field: "api_key", CredentialSource: "delivered", SecretBackend: runDescriptorBackend, SecretRef: runDescriptorSecretRef, Generation: 1}}
 	rig.marker = filepath.Join(t.TempDir(), "child-ran")
 	rig.grant = invoke.Grant{
 		Allow: true, HasSession: true, Subject: "user-378", Provider: "http_api", ConnectorID: runDescriptorConnector, Descriptors: true,
@@ -87,7 +95,7 @@ func newRunDescriptorRig(t *testing.T) *runDescriptorRig {
 			rig.audit = append(rig.audit, string(record))
 			return nil
 		},
-		Secrets: invoke.SecretResolver{IndexPath: rig.index, Store: rig.store},
+		Secrets: invoke.NewSecretCache(invoke.SecretResolver{Locations: runLocationSource{rows: rig.rows}, Store: rig.store}, invoke.SecretCacheOptions{}),
 	}
 	return rig
 }
@@ -110,6 +118,12 @@ func (rig *runDescriptorRig) run() runOutcome {
 // runWith runs argv with env through the daemon route and collects the frames.
 func (rig *runDescriptorRig) runWith(argv, env []string) runOutcome {
 	rig.t.Helper()
+	cache := invoke.NewSecretCache(invoke.SecretResolver{Locations: runLocationSource{rows: rig.rows}, Store: rig.store}, invoke.SecretCacheOptions{})
+	if rig.grant.Connector != nil {
+		cache.SetConnectors([]policybundle.Connector{*rig.grant.Connector})
+		cache.SessionStarted(context.Background(), "test")
+	}
+	rig.daemon.Secrets = cache
 	body, _ := json.Marshal(daemonRunRequest{Schema: daemonRunSchema, Argv: argv, Env: env})
 	req := httptest.NewRequest(http.MethodPost, DaemonRunPath, bytes.NewReader(body))
 	session.SetHeader(req, "ks_run_378")
@@ -186,7 +200,7 @@ func TestDaemonRunDescriptorDenyMatrix(t *testing.T) {
 		}, "unresolved_reference"},
 		"domain_delegation":       {func(r *runDescriptorRig) { r.grant.Connector.AccountModel = "domain_delegation" }, "account_model_not_supported"},
 		"shared oauth":            {func(r *runDescriptorRig) { r.grant.Connector.CredentialSource = "oauth" }, "credential_source_not_supported"},
-		"secret never delivered":  {func(r *runDescriptorRig) { _ = os.Remove(r.index) }, "credential_unavailable"},
+		"secret never delivered":  {func(r *runDescriptorRig) { r.rows = nil }, "credential_unavailable"},
 		"index backend differs":   {func(r *runDescriptorRig) { r.grant.Connector.CredentialBackend = "azure-key-vault" }, "credential_backend_mismatch"},
 		"secret store read fails": {func(r *runDescriptorRig) { r.store.values = map[string]string{} }, "credential_unavailable"},
 		"policy deny":             {func(r *runDescriptorRig) { r.grant.Allow, r.grant.ReasonCode = false, "policy_deny" }, "policy_deny"},
