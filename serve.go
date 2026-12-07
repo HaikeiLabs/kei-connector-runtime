@@ -25,6 +25,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/listenaddr"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
@@ -50,11 +51,23 @@ func runServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := configFromEnv()
+	hidePlaceholderFromChildren(cfg)
 	return runServeContext(ctx, cfg, runtimeSocketPathFromEnv(), envOr("KEI_PROXY_LISTEN_ADDR", defaultListenAddr))
 }
 
 func runtimeSocketPathFromEnv() string {
 	return envOr("KEI_RUNTIME_SOCKET_PATH", socket.DefaultPathOS())
+}
+
+// listenServeSocket listens on the owner-only (0600) runtime socket. With an
+// OpenShell placeholder no caller can prove itself with the token, so the
+// peer's uid is also checked: only ownerUID is served.
+func listenServeSocket(cfg Config, path string, ownerUID int) (net.Listener, error) {
+	l, err := socket.Listen(path)
+	if err != nil || !cfg.usesPlaceholder() {
+		return l, err
+	}
+	return socket.OwnerOnly(l, ownerUID), nil
 }
 
 func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) int {
@@ -86,7 +99,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		}
 		return identityFromRoot(root), nil
 	})
-	unixListener, err := socket.Listen(socketPath)
+	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
 	if err != nil {
 		slog.Error("runtime_unix_listener_failed", "path", socketPath, "error", err)
 		return 1
@@ -614,7 +627,7 @@ func connectorSecretStore() secrets.Store {
 }
 
 func (h *runtimeHTTPHandler) runtimeConfigError() error {
-	if err := ValidateRuntimeTokenFormat(h.cfg.RuntimeToken); err != nil {
+	if err := runtimetoken.Validate(h.cfg.RuntimeTokenSource, h.cfg.RuntimeToken); err != nil {
 		return err
 	}
 	if h.cfg.RuntimeControlPlaneURL == "" {
@@ -626,7 +639,12 @@ func (h *runtimeHTTPHandler) runtimeConfigError() error {
 	return nil
 }
 
+// authorized reports whether r carries the runtime token. An OpenShell
+// placeholder is not a secret, so it never authenticates a caller.
 func (h *runtimeHTTPHandler) authorized(r *http.Request) bool {
+	if h.cfg.usesPlaceholder() {
+		return false
+	}
 	const prefix = "Bearer "
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, prefix) {

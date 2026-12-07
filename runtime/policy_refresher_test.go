@@ -537,6 +537,7 @@ type fakePolicyConfig struct {
 
 func (f fakePolicyConfig) PolicyStateDir() string     { return f.policyState }
 func (f fakePolicyConfig) Token() string              { return f.token }
+func (f fakePolicyConfig) TokenSource() string        { return "" }
 func (f fakePolicyConfig) ControlPlaneURL() string    { return f.controlPlane }
 func (f fakePolicyConfig) IsProduction() bool         { return false }
 func (f fakePolicyConfig) Validate() error            { return nil }

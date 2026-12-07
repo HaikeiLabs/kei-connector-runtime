@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 )
 
@@ -53,7 +54,7 @@ type externalRefsClient struct {
 }
 
 func newExternalRefsClient(baseURL string, timeout time.Duration) *externalRefsClient {
-	return &externalRefsClient{baseURL: strings.TrimRight(baseURL, "/"), client: &http.Client{Timeout: timeout}}
+	return &externalRefsClient{baseURL: strings.TrimRight(baseURL, "/"), client: runtimetoken.NewHTTPClient(timeout)}
 }
 
 // external404Once logs the older-catalog 404 once per process.

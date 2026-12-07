@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // SubjectSource resolves the authenticated subject for the current runtime session.
@@ -51,7 +53,7 @@ func (s *socketSubjectSource) Subject(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.runtimeToken)
+	runtimetoken.SetSocketAuthorization(req, s.runtimeToken)
 	SetHeader(req, IDFrom(ctx))
 
 	resp, err := s.client.Do(req)

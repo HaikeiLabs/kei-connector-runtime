@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 type credentialBindingClient struct {
@@ -18,7 +20,7 @@ type credentialBindingClient struct {
 func NewCredentialBindingClient(baseURL string, timeout time.Duration) CredentialResolver {
 	return &credentialBindingClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 
