@@ -27,6 +27,7 @@ type testPolicyConfig struct {
 
 func (c testPolicyConfig) PolicyStateDir() string     { return c.policyStateDir }
 func (c testPolicyConfig) Token() string              { return c.token }
+func (c testPolicyConfig) TokenSource() string        { return "" }
 func (c testPolicyConfig) ControlPlaneURL() string    { return c.controlPlaneURL }
 func (c testPolicyConfig) IsProduction() bool         { return c.isProduction }
 func (c testPolicyConfig) Validate() error            { return nil }

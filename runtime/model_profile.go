@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 type ModelProfile struct {
@@ -104,7 +106,7 @@ func NewControlPlaneModelProfileClient(baseURL, token string, timeout time.Durat
 	return &controlPlaneModelProfileClient{
 		baseURL: baseURL,
 		token:   token,
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 

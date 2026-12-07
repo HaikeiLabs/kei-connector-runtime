@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // deliveryClient handles delivery operations with the control plane
@@ -24,7 +26,7 @@ type httpDeliveryClient struct {
 func newDeliveryClient(baseURL string, timeout time.Duration) deliveryClient {
 	return &httpDeliveryClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 

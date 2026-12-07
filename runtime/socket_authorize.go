@@ -21,6 +21,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/denyhint"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
@@ -243,7 +244,7 @@ type LocalPDP struct {
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
 	l := &LocalPDP{cfg: cfg, Sessions: pdp.NewSessions(), emit: emit, stopSweep: make(chan struct{})}
 	if cfg != nil && cfg.ControlPlaneURL() != "" {
-		client := &runtimeClient{baseURL: strings.TrimRight(cfg.ControlPlaneURL(), "/"), client: &http.Client{Timeout: 15 * time.Second}}
+		client := &runtimeClient{baseURL: strings.TrimRight(cfg.ControlPlaneURL(), "/"), client: runtimetoken.NewHTTPClient(15 * time.Second)}
 		l.toolRegistrar = runtimeToolRegistrar{client: client}
 		l.mcpManifestRegistrar = client
 	}

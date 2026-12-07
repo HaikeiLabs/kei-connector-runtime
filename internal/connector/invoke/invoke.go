@@ -17,6 +17,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-contracts/envelope"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/credentials"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // Request is the wire shape a harness sends to ABAC's governed
@@ -74,7 +75,7 @@ type Client struct {
 // NewClient returns a Client for the control-plane baseURL. The request
 // authenticates itself with the runtime token it carries.
 func NewClient(baseURL string, timeout time.Duration) *Client {
-	return &Client{baseURL: baseURL, client: &http.Client{Timeout: timeout}}
+	return &Client{baseURL: baseURL, client: runtimetoken.NewHTTPClient(timeout)}
 }
 
 // WithBearerToken sets the runtime bearer token sent as Authorization: Bearer.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -48,7 +49,7 @@ func authorizeViaDaemon(ctx context.Context, socketPath, runtimeToken, sessionID
 		return keiruntime.AuthorizeOutput{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+runtimeToken)
+	runtimetoken.SetSocketAuthorization(req, runtimeToken)
 	session.SetHeader(req, sessionID)
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {

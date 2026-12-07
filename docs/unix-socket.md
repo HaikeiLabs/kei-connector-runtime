@@ -31,7 +31,9 @@ or changes. If the current v2 bundle
 does not provide a usable subject, tokenless calls fail closed with
 `owner_subject_unavailable`. `PUT /v1/session` and `POST /v1/commands:run` stay
 token-only; token callers remain unchanged. The TCP listener never accepts
-tokenless calls. Unauthenticated authorize
+tokenless calls. With an OpenShell placeholder as the runtime token, the socket
+also checks the caller's uid and serves only tokenless calls; see
+[openshell.md](openshell.md). Unauthenticated authorize
 responses omit enrollment claim URLs. Runtimes built before this change still
 require the bearer token on `/v1/authorize` and will reject an unauthenticated
 adapter request.
