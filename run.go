@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/daemonstatus"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/hooks"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
@@ -65,6 +67,19 @@ func Main(buildVersion string, args []string) int {
 		return 0
 	}
 
+	// With a token source set, check it before any command can use the token:
+	// not every command validates its configuration. authorize (also reached
+	// by bare flags) does, with its own exit codes.
+	switch {
+	case os.Getenv(runtimetoken.SourceEnv) == "", strings.HasPrefix(args[0], "-"),
+		args[0] == "authorize", args[0] == "status", args[0] == "version", args[0] == "help":
+	default:
+		if err := configFromEnv().Validate(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: invalid configuration with %s set: %v\n", runtimetoken.SourceEnv, err)
+			return 1
+		}
+	}
+
 	var code int
 	if args[0] == "authorize" {
 		code = runAuthorize(args[1:])
@@ -106,6 +121,7 @@ func Main(buildVersion string, args []string) int {
 
 func runHook(args []string) int {
 	cfg := configFromEnv()
+	hidePlaceholderFromChildren(cfg)
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
 	return hooks.Run(args, os.Stdin, os.Stdout, os.Stderr, hooks.Config{
 		RuntimeStateDir:     cfg.RuntimeStateDir,
@@ -118,6 +134,12 @@ func runHook(args []string) int {
 
 func runProxyRun(args []string) int {
 	cfg := configFromEnv()
+	if cfg.usesPlaceholder() {
+		// Legacy run must send the token in a request body, and identity run
+		// needs the token-only POST /v1/commands:run.
+		fmt.Fprintf(os.Stderr, "Error: run is not available with %s=%s\n", runtimetoken.SourceEnv, runtimetoken.SourceOpenShell)
+		return 1
+	}
 	socketPath := runtimeSocketPathFromEnv()
 	daemonSocket := ""
 	switch cfg.CredentialRelease {
@@ -223,6 +245,9 @@ Run "kei-proxy <command> --help" for a command's usage.
 Environment:
   KEI_RUNTIME_CONTROL_PLANE_URL public Kei gateway URL for a customer-hosted runtime
   KEI_RUNTIME_TOKEN          installation credential from the customer secret manager
+  KEI_RUNTIME_TOKEN_SOURCE   unset (default): KEI_RUNTIME_TOKEN is the credential itself;
+                            openshell: it is an OpenShell provider placeholder, and a real
+                            token is refused (see docs/openshell.md)
   KEI_CREDENTIAL_STORE_INSTALLATION_ID credential store to register for sync
   KEI_CREDENTIAL_SYNC_KEY_ID sync recipient key identifier
   KEI_CREDENTIAL_SYNC_PRIVATE_KEY base64 X25519 private key for sync (deprecated;

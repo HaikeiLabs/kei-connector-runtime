@@ -35,6 +35,10 @@ func runCollector(args []string) int {
 		*jsonlPath = keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
 	}
 	if *controlPlaneURL != "" {
+		if cfg.usesPlaceholder() {
+			fmt.Fprintln(os.Stderr, "Error: --control-plane-url is not available with an OpenShell placeholder; set KEI_RUNTIME_CONTROL_PLANE_URL")
+			return 1
+		}
 		cfg.RuntimeControlPlaneURL = *controlPlaneURL
 	}
 	if *jsonlPath == "" {

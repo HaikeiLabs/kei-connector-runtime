@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
@@ -35,10 +36,12 @@ type policyControlClient struct {
 	baseURL, token    string
 	http              *http.Client
 	allowLoopbackHTTP bool
+	// tokenSource is KEI_RUNTIME_TOKEN_SOURCE; "" requires a kh_live_ token.
+	tokenSource string
 }
 
 func NewPolicyControlClient(baseURL, token string, timeout time.Duration, allowLoopbackHTTP bool) *policyControlClient {
-	return &policyControlClient{strings.TrimRight(baseURL, "/"), token, &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, allowLoopbackHTTP}
+	return &policyControlClient{baseURL: strings.TrimRight(baseURL, "/"), token: token, http: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, allowLoopbackHTTP: allowLoopbackHTTP}
 }
 
 func ValidatePolicyControlPlaneURL(raw string, allowLoopbackHTTP bool) error {
@@ -68,21 +71,13 @@ func ValidatePolicyControlPlaneURL(raw string, allowLoopbackHTTP bool) error {
 	return errors.New("runtime control-plane URL must use HTTPS")
 }
 
+// ValidateRuntimeTokenFormat checks the form of a real runtime token.
 func ValidateRuntimeTokenFormat(token string) error {
-	if token == "" {
-		return errors.New("KEI_RUNTIME_TOKEN must not be empty")
-	}
-	if !strings.HasPrefix(token, "kh_live_") {
-		return errors.New("KEI_RUNTIME_TOKEN must start with kh_live_")
-	}
-	if len(token) < 20 {
-		return errors.New("KEI_RUNTIME_TOKEN is too short")
-	}
-	return nil
+	return runtimetoken.Validate("", token)
 }
 
 func (c *policyControlClient) newRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
-	if err := ValidateRuntimeTokenFormat(c.token); err != nil {
+	if err := runtimetoken.Validate(c.tokenSource, c.token); err != nil {
 		return nil, err
 	}
 	if err := ValidatePolicyControlPlaneURL(c.baseURL, c.allowLoopbackHTTP); err != nil {
@@ -375,6 +370,7 @@ func syncPolicyBundle(ctx context.Context, cfg PolicyConfig, identity *Identity,
 		return err
 	}
 	client := NewPolicyControlClient(cfg.ControlPlaneURL(), cfg.Token(), timeout, !cfg.IsProduction())
+	client.tokenSource = cfg.TokenSource()
 	etag := ""
 	if active, _, checkErr := store.Check(identity.ID, identity.OrgID, *identity.WorkspaceID, time.Now().UTC()); checkErr == nil && active != nil {
 		etag = active.Digest
