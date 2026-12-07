@@ -9,8 +9,6 @@ installation owner: the person who created the runtime's current credential. Its
 calls to registered tools now use the Kei groups that person is a member of.
 
 - A group policy applies only if the owner is a member of that group.
-- The owner no longer needs a linked chat account, such as Discord or Slack, for
-  this. If they have one, its groups count too.
 - This covers `harness_executor` and `connector_binding` tools. Other sessions
   are unchanged.
 
