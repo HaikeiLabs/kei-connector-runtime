@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed: the installation owner's groups apply to registered tools
+
+An agent that uses the runtime without its own sign-in, such as Pi, acts as the
+installation owner: the person who created the runtime's current credential. Its
+calls to registered tools now use the Kei groups that person is a member of.
+
+- A group policy applies only if the owner is a member of that group.
+- This covers `harness_executor` and `connector_binding` tools. Other sessions
+  are unchanged.
+
+**Group policies, both permits and denies, now apply to these calls:** review
+the policies of the owner's groups when you upgrade.
+
 ### Added: OpenShell placeholder for the runtime token
 
 `KEI_RUNTIME_TOKEN_SOURCE=openshell` accepts an OpenShell provider placeholder

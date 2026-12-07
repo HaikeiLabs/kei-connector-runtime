@@ -523,6 +523,12 @@ nothing. `connector_binding` tools are unchanged: the bundle binds each one to
 exactly one connector, and its release re-evaluates the complete plan for that
 connector.
 
+A permit that names a connector matches only a call that names the same one, on
+`/v1/authorize` too. A harness that uses the connector's credential sends the
+same `connector{connector_id, capability}` and `resource` on both calls; without
+`connector`, `/v1/authorize` denies with `no_matching_policy`. `capability` must
+be one the connector declares in the bundle (`capability_not_registered`).
+
 **Known limitation.** Time-bound (JIT) access grants cannot name a connector
 from the CLI or console yet, so they allow the tool call but release no
 connector credential (`connector_not_named`). The catalog can already store a
