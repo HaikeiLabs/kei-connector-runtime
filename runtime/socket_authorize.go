@@ -430,6 +430,19 @@ func (l *LocalPDP) UseCredential(ctx context.Context, id, subject, provider stri
 	return store.Use(ctx, subject, provider, fn)
 }
 
+// useProviderCredential runs fn with the subject's own, unexpired credential
+// for a built-in provider, to hand out on credentials:release.
+func (l *LocalPDP) useProviderCredential(ctx context.Context, id, subject, provider string, fn func(credrelease.ProviderCredential) error) error {
+	if l.creds == nil {
+		return errCredentialReleaseOff
+	}
+	store := l.credentialStore(id)
+	if store == nil {
+		return &credrelease.DeniedError{Provider: provider, Reason: credrelease.ReasonNoSession}
+	}
+	return store.UseProvider(ctx, subject, provider, fn)
+}
+
 // UseConnectorCredential runs fn with the credential session id holds for
 // subject, one connector and one resource (HAI-577, ADR-036 §4.8). fn's error
 // is returned unchanged.
@@ -1223,6 +1236,16 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 			// A tenant-stored credential (HAI-1066): read from the runtime's
 			// secret store, never from the identity service.
 			cred, releaseErr = l.releaseTenantSecret(r.Context(), req.Tool != "", descriptor, credentialResource)
+		} else if req.Tool != "" && hasDescriptor && descriptor.MCP == nil && invoke.IsSessionConnector(&descriptor) {
+			// The identity service stores a user's own connection to a built-in
+			// provider under the provider's name, not the connector's ID.
+			releaseErr = l.useProviderCredential(r.Context(), sessionID, subject, descriptor.Provider, func(c credrelease.ProviderCredential) error {
+				cred = &socketCredentialReleaseCred{
+					ConnectorID: descriptor.ID, AccountModel: descriptor.AccountModel,
+					AccessToken: c.AccessToken, ExpiresAt: c.ExpiresAt,
+				}
+				return nil
+			})
 		} else {
 			releaseErr = l.UseConnectorCredential(r.Context(), sessionID, subject, req.Connector.ConnectorID, credentialResource, func(c credrelease.ConnectorCredential) error {
 				if req.Tool != "" && (c.ConnectorID != req.Connector.ConnectorID || c.Resource != credentialResource) {

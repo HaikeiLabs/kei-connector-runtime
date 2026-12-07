@@ -59,6 +59,7 @@ type Store struct {
 	subject      string // the session subject (user id) the credentials belong to
 	subjectToken string
 	tokens       map[string][]byte
+	expiries     map[string]string // of tokens, "" for none
 	failures     map[string]string
 	loadErr      error
 	// connectorTokens are per-connector credentials (UseConnector), by
@@ -101,7 +102,7 @@ func (s *Store) Load(ctx context.Context, subject, subjectToken string) error {
 		return err
 	}
 	s.subject, s.subjectToken = subject, subjectToken
-	s.tokens, s.failures = res.tokens, res.failures
+	s.tokens, s.expiries, s.failures = res.tokens, res.expiries, res.failures
 	return nil
 }
 
@@ -119,7 +120,7 @@ func (s *Store) flushLocked() {
 		zero(held.token)
 	}
 	s.connectorTokens = nil
-	s.tokens, s.failures, s.subject, s.subjectToken, s.loadErr = nil, nil, "", "", nil
+	s.tokens, s.expiries, s.failures, s.subject, s.subjectToken, s.loadErr = nil, nil, nil, "", "", nil
 }
 
 // Use runs fn with the store's credential for provider, if the held
@@ -211,16 +212,25 @@ func (s *Store) refetch(ctx context.Context, provider string, gen uint64) (strin
 	if s.gen != gen {
 		return "", &DeniedError{Provider: provider, Reason: ReasonNoSession}
 	}
+	if err != nil {
+		res.failures = map[string]string{provider: errorReason(err)}
+	}
+	if err := s.replaceLocked(provider, res); err != nil {
+		return "", err
+	}
+	return string(s.tokens[provider]), nil
+}
+
+// replaceLocked drops provider's held credential and holds the one in res, or
+// records why there is none.
+func (s *Store) replaceLocked(provider string, res resolved) error {
 	if old, ok := s.tokens[provider]; ok {
 		zero(old)
 		delete(s.tokens, provider)
+		delete(s.expiries, provider)
 	}
 	if s.failures == nil {
 		s.failures = map[string]string{}
-	}
-	if err != nil {
-		s.failures[provider] = errorReason(err)
-		return "", &DeniedError{Provider: provider, Reason: s.failures[provider]}
 	}
 	b, ok := res.tokens[provider]
 	if !ok {
@@ -229,11 +239,12 @@ func (s *Store) refetch(ctx context.Context, provider string, gen uint64) (strin
 			reason = ReasonNotConnected
 		}
 		s.failures[provider] = reason
-		return "", &DeniedError{Provider: provider, Reason: reason}
+		return &DeniedError{Provider: provider, Reason: reason}
 	}
 	s.tokens[provider] = append([]byte(nil), b...)
+	s.expiries[provider] = res.expiries[provider]
 	delete(s.failures, provider)
-	return string(b), nil
+	return nil
 }
 
 func errorReason(err error) string {

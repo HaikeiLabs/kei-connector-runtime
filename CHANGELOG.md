@@ -11,6 +11,15 @@ matches how other owner calls are decided. **Group policies, both permits and
 denies, now apply to these calls:** review your group policies when you upgrade.
 Other sessions are unchanged.
 
+### Fixed: credential release for a user's own Gmail, Drive, GitHub or Linear connection
+
+`POST /v1/credentials:release` with a `tool` now releases the session user's own
+connection for a `per_user` OAuth connector of a built-in provider. It used to
+deny with `credential_not_connected`. The permit must still name the connector.
+A token that is about to expire is fetched again first, and an expired token is
+never released. `issuer` and `resource` are empty in this response. MCP and
+`shared` connectors are unchanged.
+
 ### Removed: the local connector reference index
 
 Credential sync best-effort removes any leftover `connector-credentials.json`

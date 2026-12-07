@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -274,6 +275,7 @@ func TestSocketCredentialReleaseV2HarnessToolBindsTarget(t *testing.T) {
 		{"allowed shared credential", "github.read_repo", "conn-fixture-0001", "repository.read", target, "allow"},
 		{"credential audience distinct from policy target", "github.read_repo", "conn-fixture-0001", "repository.read", "drive/drive-123", "allow"},
 		{"allowed per-user credential", "github.read_repo", "conn-fixture-0001", "repository.read", target, "allow"},
+		{"allowed per-user MCP credential", "github.read_repo", "conn-fixture-0001", "repository.read", target, "allow"},
 		{"credential subject isolation", "github.read_repo", "conn-fixture-0001", "repository.read", target, "deny"},
 		{"mismatched tool", "github.write_repo", "conn-fixture-0001", "repository.read", target, "deny"},
 		{"mismatched connector", "github.read_repo", "conn-other", "repository.read", target, "deny"},
@@ -290,7 +292,7 @@ func TestSocketCredentialReleaseV2HarnessToolBindsTarget(t *testing.T) {
 				t.Fatal(err)
 			}
 			accountModel := "shared"
-			if tc.name == "allowed per-user credential" {
+			if strings.HasPrefix(tc.name, "allowed per-user") {
 				accountModel = "per_user"
 			}
 			bundleTarget := target
@@ -301,6 +303,10 @@ func TestSocketCredentialReleaseV2HarnessToolBindsTarget(t *testing.T) {
 			if tc.name == "credential audience distinct from policy target" {
 				bundle = v2CredentialReleaseBundleWithMCPAudience(t, now, bundleTarget, connectorAudience)
 			}
+			mcpPerUser := tc.name == "allowed per-user MCP credential"
+			if mcpPerUser {
+				bundle = bytes.Replace(v2CredentialReleaseBundleWithMCPAudience(t, now, bundleTarget, connectorAudience), []byte(`"account_model":"shared"`), []byte(`"account_model":"per_user"`), 1)
+			}
 			if _, err := storeBundle.Activate(bundle, "inst-fixture-0001", "org-fixture-0001", "ws-fixture-0001", now); err != nil {
 				t.Fatal(err)
 			}
@@ -308,7 +314,13 @@ func TestSocketCredentialReleaseV2HarnessToolBindsTarget(t *testing.T) {
 			credentialMismatch := tc.name == "credential audience mismatch"
 			bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == credrelease.ResolvePath {
-					_ = json.NewEncoder(w).Encode(map[string]any{"credentials": []any{}})
+					// Only the user's own connection to a built-in provider is
+					// stored under the provider's name.
+					credentials := []any{}
+					if tc.name == "allowed per-user credential" {
+						credentials = append(credentials, map[string]any{"provider": "github", "access_token": "shared-token", "token_type": "Bearer"})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"credentials": credentials})
 					return
 				}
 				var body struct {
@@ -316,7 +328,7 @@ func TestSocketCredentialReleaseV2HarnessToolBindsTarget(t *testing.T) {
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				expectedAudience := ""
-				if tc.name == "credential audience distinct from policy target" {
+				if mcpPerUser || tc.name == "credential audience distinct from policy target" {
 					expectedAudience = connectorAudience
 				}
 				// Lookup must use the connector audience, not the policy target.
