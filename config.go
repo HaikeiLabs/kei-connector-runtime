@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statedir"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
@@ -15,8 +16,12 @@ import (
 )
 
 type Config struct {
-	RuntimeControlPlaneURL   string
-	RuntimeToken             string
+	RuntimeControlPlaneURL string
+	RuntimeToken           string
+	// RuntimeTokenSource is KEI_RUNTIME_TOKEN_SOURCE: empty (default) when
+	// RuntimeToken is the real installation token, "openshell" when it is an
+	// OpenShell provider placeholder. Anything else is refused.
+	RuntimeTokenSource       string
 	RuntimeStateDir          string
 	CredentialSyncKeyID      string
 	CredentialSyncPrivateKey string
@@ -120,8 +125,11 @@ func tokenlessOwnerSessionFromEnv() bool {
 	case "0", "false", "off":
 		return false
 	default:
-		// Server/container deployments opt out by default; local desktop installs opt in.
-		return os.Getenv("ENV") != "production" && os.Getenv("KEI_RUNTIME_DEPLOYMENT") != "server"
+		// Server/container deployments opt out by default; local desktop installs
+		// opt in. An OpenShell placeholder authenticates nobody, so tokenless calls
+		// are the only ones its socket can serve.
+		return os.Getenv(runtimetoken.SourceEnv) == runtimetoken.SourceOpenShell ||
+			os.Getenv("ENV") != "production" && os.Getenv("KEI_RUNTIME_DEPLOYMENT") != "server"
 	}
 }
 
@@ -156,6 +164,7 @@ func configFromEnv() Config {
 	return Config{
 		RuntimeControlPlaneURL:        os.Getenv("KEI_RUNTIME_CONTROL_PLANE_URL"),
 		RuntimeToken:                  os.Getenv("KEI_RUNTIME_TOKEN"),
+		RuntimeTokenSource:            os.Getenv(runtimetoken.SourceEnv),
 		RuntimeStateDir:               envOr("KEI_RUNTIME_STATE_DIR", statedir.DefaultPathOS()),
 		CredentialSyncKeyID:           os.Getenv("KEI_CREDENTIAL_SYNC_KEY_ID"),
 		CredentialSyncPrivateKey:      os.Getenv("KEI_CREDENTIAL_SYNC_PRIVATE_KEY"),
@@ -179,6 +188,7 @@ func configFromEnv() Config {
 
 func (c Config) PolicyStateDir() string     { return c.RuntimeStateDir }
 func (c Config) Token() string              { return c.RuntimeToken }
+func (c Config) TokenSource() string        { return c.RuntimeTokenSource }
 func (c Config) ControlPlaneURL() string    { return c.RuntimeControlPlaneURL }
 func (c Config) PolicyAuditPath() string    { return c.AuditPath }
 func (c Config) PolicyAuditMaxBytes() int64 { return c.AuditMaxBytes }
@@ -189,6 +199,20 @@ func (c Config) SyncPrivateKeyFile() string { return c.CredentialSyncPrivateKeyF
 // IsRuntime identifies the customer-hosted installation path.
 func (c Config) IsRuntime() bool {
 	return c.RuntimeToken != ""
+}
+
+// usesPlaceholder reports whether RuntimeToken is an OpenShell placeholder,
+// which is not a secret and so never authenticates a local caller.
+func (c Config) usesPlaceholder() bool {
+	return c.RuntimeTokenSource == runtimetoken.SourceOpenShell
+}
+
+// hidePlaceholderFromChildren drops an OpenShell placeholder from this
+// process's environment, so a child process does not inherit it.
+func hidePlaceholderFromChildren(cfg Config) {
+	if cfg.usesPlaceholder() {
+		_ = os.Unsetenv("KEI_RUNTIME_TOKEN")
+	}
 }
 
 // IsProduction reports whether the proxy runs in an environment where the
@@ -215,13 +239,16 @@ func (c Config) Validate() error {
 	if err := secrets.ValidateBackendName(c.SecretsBackend); err != nil {
 		return err
 	}
+	if err := runtimetoken.ValidateSource(c.RuntimeTokenSource); err != nil {
+		return err
+	}
 	if !c.IsRuntime() {
 		return nil
 	}
 	if _, present := os.LookupEnv("KEI_HARNESS_TOKEN"); present {
 		return errors.New("KEI_HARNESS_TOKEN is unsupported; use KEI_RUNTIME_TOKEN")
 	}
-	if err := ValidateRuntimeTokenFormat(c.RuntimeToken); err != nil {
+	if err := runtimetoken.Validate(c.RuntimeTokenSource, c.RuntimeToken); err != nil {
 		return err
 	}
 	if c.RuntimeControlPlaneURL == "" {
@@ -229,6 +256,11 @@ func (c Config) Validate() error {
 	}
 	if err := keiruntime.ValidatePolicyControlPlaneURL(c.RuntimeControlPlaneURL, !c.IsProduction()); err != nil {
 		return fmt.Errorf("KEI_RUNTIME_CONTROL_PLANE_URL is invalid: %w", err)
+	}
+	if c.usesPlaceholder() && c.CredentialReleaseURL != "" &&
+		strings.TrimRight(c.CredentialReleaseURL, "/") != strings.TrimRight(c.RuntimeControlPlaneURL, "/") {
+		return errors.New("KEI_CREDENTIAL_RELEASE_URL must be unset or the control plane when " +
+			runtimetoken.SourceEnv + "=" + runtimetoken.SourceOpenShell + ": the placeholder goes to no other host")
 	}
 	return nil
 }

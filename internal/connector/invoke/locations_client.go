@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // ConnectorCredentialLocation is a location, never a credential value.
@@ -19,7 +21,7 @@ type ConnectorCredentialLocationsClient struct {
 }
 
 func NewConnectorCredentialLocationsClient(baseURL, token string, timeout time.Duration) *ConnectorCredentialLocationsClient {
-	return &ConnectorCredentialLocationsClient{strings.TrimRight(baseURL, "/"), token, &http.Client{Timeout: timeout}}
+	return &ConnectorCredentialLocationsClient{strings.TrimRight(baseURL, "/"), token, runtimetoken.NewHTTPClient(timeout)}
 }
 
 // List reads a complete snapshot. A 304 is returned as unchanged.

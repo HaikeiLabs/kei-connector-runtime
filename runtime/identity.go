@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // RuntimeIdentity is the authoritative installation scope returned for a
@@ -127,7 +129,7 @@ type runtimeClient struct {
 }
 
 func NewRuntimeClient(baseURL string, timeout time.Duration) RuntimeClient {
-	return &runtimeClient{baseURL: strings.TrimRight(baseURL, "/"), client: &http.Client{Timeout: timeout}}
+	return &runtimeClient{baseURL: strings.TrimRight(baseURL, "/"), client: runtimetoken.NewHTTPClient(timeout)}
 }
 
 func (c *runtimeClient) WhoAmI(ctx context.Context, token string) (*RuntimeIdentity, error) {

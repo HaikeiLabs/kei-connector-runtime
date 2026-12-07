@@ -30,6 +30,9 @@ that use tenant-stored credentials are unavailable until a refresh succeeds.
 Environment:
   KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required)
   KEI_RUNTIME_TOKEN              runtime installation credential (required)
+  KEI_RUNTIME_TOKEN_SOURCE       openshell: KEI_RUNTIME_TOKEN is an OpenShell
+                                 provider placeholder; the socket serves only
+                                 its owner's tokenless calls
   KEI_RUNTIME_SOCKET_PATH        Unix socket path (default platform-dependent)
   KEI_PROXY_LISTEN_ADDR          TCP listener address (default 127.0.0.1:8085;
                                  a wider address logs a warning)

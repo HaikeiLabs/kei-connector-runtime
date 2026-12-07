@@ -17,6 +17,7 @@ type mcpSyncTestConfig struct {
 
 func (c mcpSyncTestConfig) PolicyStateDir() string     { return c.state }
 func (c mcpSyncTestConfig) Token() string              { return c.token }
+func (c mcpSyncTestConfig) TokenSource() string        { return "" }
 func (c mcpSyncTestConfig) ControlPlaneURL() string    { return c.url }
 func (c mcpSyncTestConfig) IsProduction() bool         { return false }
 func (c mcpSyncTestConfig) Validate() error            { return nil }

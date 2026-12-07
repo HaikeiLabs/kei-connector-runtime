@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added: OpenShell placeholder for the runtime token
+
+`KEI_RUNTIME_TOKEN_SOURCE=openshell` accepts an OpenShell provider placeholder
+in `KEI_RUNTIME_TOKEN` and refuses a real token, so the token stays outside the
+sandbox. In this mode the Unix socket serves only its owner's uid, with the
+existing tokenless routes; token-only routes answer `401` and `kei-proxy run`
+is refused. Requests that carry the placeholder never follow a redirect. Unset
+is unchanged; any other value is refused. See
+[docs/openshell.md](docs/openshell.md), which also lists every Kei endpoint
+kei-proxy calls.
+
 ### Removed: the local connector reference index
 
 Credential sync best-effort removes any leftover `connector-credentials.json`

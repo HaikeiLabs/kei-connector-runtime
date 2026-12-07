@@ -25,6 +25,8 @@ type CollectorConfig interface {
 type PolicyConfig interface {
 	PolicyStateDir() string
 	Token() string
+	// TokenSource is KEI_RUNTIME_TOKEN_SOURCE.
+	TokenSource() string
 	ControlPlaneURL() string
 	IsProduction() bool
 	Validate() error

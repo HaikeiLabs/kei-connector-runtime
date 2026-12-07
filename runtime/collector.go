@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/collector"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 type ABACFlushClient interface {
@@ -58,7 +59,7 @@ func NewABACFlushClientFromConfig(cfg CollectorConfig, timeout time.Duration) AB
 		baseURL: cfg.ControlPlaneURL(),
 		path:    "/api/v1/runtime/audit:flush",
 		headers: map[string]string{"Authorization": "Bearer " + cfg.Token()},
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 
@@ -419,7 +420,7 @@ func NewLifecycleFlushClientFromConfig(cfg CollectorConfig, timeout time.Duratio
 		baseURL: cfg.ControlPlaneURL(),
 		path:    "/api/v1/runtime/audit/lifecycle:flush",
 		headers: map[string]string{"Authorization": "Bearer " + cfg.Token()},
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 
@@ -541,7 +542,7 @@ func NewHarnessToolFlushClientFromConfig(cfg CollectorConfig, timeout time.Durat
 		baseURL: cfg.ControlPlaneURL(),
 		path:    "/api/v1/runtime/harness-tool-events:batchCreate",
 		headers: map[string]string{"Authorization": "Bearer " + cfg.Token()},
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 

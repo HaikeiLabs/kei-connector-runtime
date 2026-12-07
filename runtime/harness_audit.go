@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // HarnessAuditPath is the harness-tool spool under the runtime state
@@ -162,7 +164,7 @@ func NewHarnessAuditFlushClientFromConfig(cfg CollectorConfig, timeout time.Dura
 		baseURL: cfg.ControlPlaneURL(),
 		path:    "/api/v1/runtime/audit:flush",
 		headers: map[string]string{"Authorization": "Bearer " + cfg.Token()},
-		client:  &http.Client{Timeout: timeout},
+		client:  runtimetoken.NewHTTPClient(timeout),
 	}
 }
 

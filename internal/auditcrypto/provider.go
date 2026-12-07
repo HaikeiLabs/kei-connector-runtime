@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"filippo.io/age"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 )
 
 // Recipient represents a single age public key from the control plane.
@@ -65,7 +67,7 @@ func NewProvider(baseURL, token string) *Provider {
 	return &Provider{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		token:      token,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: runtimetoken.NewHTTPClient(10 * time.Second),
 	}
 }
 
