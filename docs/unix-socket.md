@@ -536,6 +536,21 @@ grant's `connector_id` (catalog#530); setting it from the CLI and console is
 tracked as tech debt in HAI-1072. Until then, use group policy grants that name
 the connector.
 
+#### A user's own OAuth connection to a built-in provider
+
+For a tool-bound release of a `per_user` `oauth` connector that is not an MCP
+connector (Gmail, Google Drive, GitHub, Linear), the daemon releases the session
+user's own connection to the connector's provider. The decision is the same: the
+permit must name exactly this connector. `issuer` and `resource` are empty, and
+`expires_at` is empty for a token that does not expire.
+
+The token comes from session memory. If it is missing or expires within two
+minutes, the daemon first fetches it again from the identity service. It never
+releases an expired token: when no valid one is available, the release denies
+(for example `credential_provider_unavailable` or `credential_not_connected`).
+A connection belongs to the user and the provider, so two connectors for the same
+provider in one workspace use the same account.
+
 #### Tenant-stored (`opaque_ref`) credentials (HAI-1066)
 
 When the connector's bundle descriptor has `credential_source: opaque_ref`

@@ -98,6 +98,7 @@ type resolveResponse struct {
 		Provider    string `json:"provider"`
 		AccessToken string `json:"access_token"`
 		TokenType   string `json:"token_type"`
+		ExpireTime  string `json:"expire_time"`
 	} `json:"credentials"`
 	Failures []struct {
 		Provider string `json:"provider"`
@@ -105,10 +106,12 @@ type resolveResponse struct {
 	} `json:"failures"`
 }
 
-// resolved is one I11 result: provider → token bytes, and provider → failure
-// reason. The token bytes are owned by the caller, which must zero them.
+// resolved is one I11 result: provider → token bytes, provider → expiry ("" or
+// absent for none), and provider → failure reason. The token bytes are owned by
+// the caller, which must zero them.
 type resolved struct {
 	tokens   map[string][]byte
+	expiries map[string]string
 	failures map[string]string
 }
 
@@ -152,7 +155,7 @@ func (c *Client) resolve(ctx context.Context, subjectToken string, providers []s
 		// The decode error may quote the body, so it is dropped.
 		return resolved{}, requestError(fmt.Errorf("%w: malformed response", ErrUnavailable), req, requestID, resp)
 	}
-	out := resolved{tokens: map[string][]byte{}, failures: map[string]string{}}
+	out := resolved{tokens: map[string][]byte{}, expiries: map[string]string{}, failures: map[string]string{}}
 	for _, f := range decoded.Failures {
 		if f.Provider != "" {
 			out.failures[f.Provider] = f.Reason
@@ -166,6 +169,7 @@ func (c *Client) resolve(ctx context.Context, subjectToken string, providers []s
 			continue
 		}
 		out.tokens[cr.Provider] = []byte(cr.AccessToken)
+		out.expiries[cr.Provider] = cr.ExpireTime
 		delete(out.failures, cr.Provider)
 	}
 	return out, nil

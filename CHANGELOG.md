@@ -15,6 +15,15 @@ calls to registered tools now use the Kei groups that person is a member of.
 **Group policies, both permits and denies, now apply to these calls:** review
 the policies of the owner's groups when you upgrade.
 
+### Fixed: credential release for a user's own Gmail, Drive, GitHub or Linear connection
+
+`POST /v1/credentials:release` with a `tool` now releases the session user's own
+connection for a `per_user` OAuth connector of a built-in provider. It used to
+deny with `credential_not_connected`. The permit must still name the connector.
+A token that is about to expire is fetched again first, and an expired token is
+never released. `issuer` and `resource` are empty in this response. MCP and
+`shared` connectors are unchanged.
+
 ### Added: OpenShell placeholder for the runtime token
 
 `KEI_RUNTIME_TOKEN_SOURCE=openshell` accepts an OpenShell provider placeholder
@@ -139,7 +148,6 @@ Registration remains metadata-only and grants no policy access.
 Each decision now evaluates and audits the same live-session subject snapshot.
 A concurrent owner-session refresh can no longer turn a successful liveness
 check followed by a second lookup into a false `subject_unlinked` denial.
-
 
 ### Changed: agent-connector bindings no longer gate authorization (HAI-623)
 
