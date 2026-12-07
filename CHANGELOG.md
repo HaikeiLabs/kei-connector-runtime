@@ -4,12 +4,18 @@
 
 ### Fixed: the installation owner's groups apply to registered tools
 
-Calls from the installation owner's session to registered tools now use the
-groups in the verified bundle's `subject.groups`, together with those of a linked
-chat identity. This covers `harness_executor` and `connector_binding` tools, and
-matches how other owner calls are decided. **Group policies, both permits and
-denies, now apply to these calls:** review your group policies when you upgrade.
-Other sessions are unchanged.
+An agent that uses the runtime without its own sign-in, such as Pi, acts as the
+installation owner: the person who created the runtime's current credential. Its
+calls to registered tools now use the Kei groups that person is a member of.
+
+- A group policy applies only if the owner is a member of that group.
+- The owner no longer needs a linked chat account, such as Discord or Slack, for
+  this. If they have one, its groups count too.
+- This covers `harness_executor` and `connector_binding` tools. Other sessions
+  are unchanged.
+
+**Group policies, both permits and denies, now apply to these calls:** review
+the policies of the owner's groups when you upgrade.
 
 ### Removed: the local connector reference index
 
