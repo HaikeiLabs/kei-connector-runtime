@@ -189,6 +189,9 @@ credential input. Set it in the runtime environment alongside
 `KEI_RUNTIME_CONTROL_PLANE_URL`. Runtime CLI commands do not accept credential
 flags. The retired `--key` and `--harness-key` inputs are not supported.
 
+With `KEI_RUNTIME_TOKEN_SOURCE=openshell` it holds an OpenShell placeholder
+instead of the credential. See [openshell.md](openshell.md).
+
 ### Upgrading from the in-cluster relay modes
 
 The former in-cluster relay settings are no longer read; set
