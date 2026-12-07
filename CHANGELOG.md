@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed: the installation owner's groups apply to registered tools
+
+Calls from the installation owner's session to registered tools now use the
+groups in the verified bundle's `subject.groups`, together with those of a linked
+chat identity. This covers `harness_executor` and `connector_binding` tools, and
+matches how other owner calls are decided. **Group policies, both permits and
+denies, now apply to these calls:** review your group policies when you upgrade.
+Other sessions are unchanged.
+
 ### Removed: the local connector reference index
 
 Credential sync best-effort removes any leftover `connector-credentials.json`

@@ -282,7 +282,7 @@ func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID
 	if resource != "" {
 		request["resource_id"] = resource
 	}
-	groups, roles := membershipValues(v.Payload.Identities, subject.UserID, now)
+	groups, roles := v.v2Memberships(subject, now)
 	decision, winner := evaluateV2CheckWinner(set.denyOverrides(), set.ToolPolicies, request, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
 	if winner != nil {
 		return decision, winner
@@ -369,7 +369,7 @@ func (v *Verified) EvaluateV2Plan(toolName, agentID string, subject *SessionSubj
 		return Decision{Outcome: "deny", ReasonCode: "operation_plan_invalid", Reason: "the operation plan is empty"}
 	}
 	covered := make(map[string]bool, len(tool.RequiredCapabilities))
-	groups, roles := membershipValues(v.Payload.Identities, subject.UserID, now)
+	groups, roles := v.v2Memberships(subject, now)
 	for _, op := range ops {
 		if op.ConnectorID != connectorID || op.Capability == "" || op.Action == "" {
 			return Decision{Outcome: "deny", ReasonCode: "operation_plan_invalid", Reason: "the operation plan contains a malformed operation"}
@@ -563,6 +563,18 @@ func v2SelectorMatches(selector map[string]string, request map[string]string) bo
 		}
 	}
 	return true
+}
+
+// v2Memberships returns the groups and org roles the verified bundle holds for
+// subject. The bundle may hold no identity for the installation owner, so the
+// owner's subject.groups are added to a linked identity's: a deny for either
+// still matches. No other session uses subject.groups.
+func (v *Verified) v2Memberships(subject *SessionSubject, now time.Time) (groups, roles []string) {
+	groups, roles = membershipValues(v.Payload.Identities, subject.UserID, now)
+	if subject.Source == "installation_owner" && v.Payload.Subject != nil && v.Payload.Subject.UserID == subject.UserID {
+		groups = append(groups, v.Payload.Subject.Groups...)
+	}
+	return groups, roles
 }
 
 func membershipValues(identities []Identity, userID string, now time.Time) (groups, roles []string) {
