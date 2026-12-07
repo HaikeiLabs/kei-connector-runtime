@@ -19,6 +19,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/google/uuid"
@@ -159,7 +160,7 @@ type httpCredentialBindingClient struct {
 func newHTTPCredentialBindingClient(baseURL string) *httpCredentialBindingClient {
 	return &httpCredentialBindingClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
-		client:  &http.Client{Timeout: 10 * time.Second},
+		client:  runtimetoken.NewHTTPClient(10 * time.Second),
 	}
 }
 
