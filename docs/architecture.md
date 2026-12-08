@@ -115,11 +115,12 @@ contract.
 ### Policy refresh failures
 
 When the control plane refuses a bundle refresh (`409` not ready, `401`/`403`,
-`5xx`), the runtime keeps its stored bundle, logs a warn line with
-`http_status`, `reason` and `detail`, and ages the bundle until it fails
-closed. [policy-refresh.md](policy-refresh.md) covers the log
-fields, the `active` → `stale_but_valid` → `expired` states, and how to read
-`policy/state.json`.
+`5xx`), or is unreachable, the runtime keeps its stored bundle. For v2,
+`active` changes to `stale_but_valid` after `refresh.stale_after_seconds`, but
+authorization decisions continue to use the bundle until `not_after`; then
+the bundle expires and decisions deny. A `409` logs on each poll, while other
+refresh failures are rate limited. [policy-refresh.md](policy-refresh.md)
+covers the log fields, these states, and how to read `policy/state.json`.
 
 ### Desktop harness resync
 

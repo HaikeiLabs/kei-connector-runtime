@@ -13,8 +13,8 @@ Every fetch sends `Accept: application/vnd.kei.policy-bundle.v2+json`. The
 runtime no longer asks for v1, and there is no opt-in variable. When the
 runtime holds an active bundle it also sends `If-None-Match` with the
 bundle's digest. `serve`, `runtime heartbeat`, `runtime bootstrap` and
-`policy sync` all fetch this way. A v1 bundle already on disk is still
-validated and enforced until it is replaced or expires. To bypass catalog
+`policy sync` all fetch this way. A v1 bundle on disk is unsupported and is
+not used as a fallback. To bypass catalog
 reuse and request issuance immediately, run `kei-proxy policy sync --force`.
 This uses `POST /api/v1/runtime/policy-bundles/current:refresh` with the same
 installation runtime token; identity and scope are derived from that token,
@@ -87,32 +87,45 @@ ages on its own clock:
 
 - **`active`:** the bundle validates and the last successful refresh is no
   older than `refresh.stale_after_seconds` (the catalog sends 300).
-- **`stale_but_valid`:** for a v1 bundle, the last successful refresh is
-  older than `stale_after_seconds`. The bundle is still enforced. For a v2
-  bundle, the subject snapshot is stale: more than
-  `subject_resolution.max_cache_seconds` (at most 60) has passed since
-  `issued_at`. The runtime then denies (see below).
+- **`stale_but_valid`:** the last successful refresh is older than
+  `refresh.stale_after_seconds`. The bundle is still valid and continues to
+  decide authorization calls. This state describes refresh age; it does not
+  mean that a v2 subject snapshot has exceeded `max_cache_seconds`.
 - **`expired`:** the time is at or past `not_after` (`expires_at` in
   `state.json`). The state stays `expired` until a new bundle is activated.
 
 Other states: `cold` (no bundle yet), `invalid` (the stored bundle failed
 revalidation), `unsupported` (unsupported schema) and `revoked`.
 
-### What a v2 runtime does during a 409
+### What a v2 runtime does when refreshes fail
 
-A v2 bundle carries a subject snapshot that is only trusted for
-`max_cache_seconds` after `issued_at`, which is at most 60 seconds. The
-catalog reissues on most polls to keep it fresh. When refreshes return `409`,
-nothing renews it, so about a minute after the last good bundle was issued:
+For a v2 bundle, `subject_resolution.max_cache_seconds` does not set a local
+snapshot-age limit. The runtime trusts the snapshot for the lifetime of the
+bundle. Under current catalog settings, `not_after` is 12 hours after
+`issued_at`.
 
-- the state becomes `stale_but_valid`;
-- `serve` denies authorize calls with `reason_code: subject_snapshot_stale`
-  and `deny_source: runtime_state`;
-- linked sessions are revoked.
+During a sustained `409`, each poll records `reason_code: refresh_failed` and
+leaves the held bundle and its `last_success` unchanged. The 409 warning is
+written on every poll. If refreshes remain unsuccessful past
+`refresh.stale_after_seconds`, the reported bundle state changes from
+`active` to `stale_but_valid`; authorization decisions still use that bundle.
+When the bundle reaches `not_after`, it becomes `expired` and decisions deny
+with `policy_bundle_expired`. A later successful refresh replaces or confirms
+the bundle and clears the refresh failure.
 
-So a v2 runtime fails closed within about a minute of a sustained `409`, not
-at `not_after`. It recovers on the first successful refresh. A v1 bundle on
-disk keeps being enforced as `stale_but_valid` until `not_after`.
+When the control plane is unreachable, a network or TLS error likewise records
+a failed check and keeps the bundle. Its failure log is rate limited. The
+bundle moves to `stale_but_valid` after `stale_after_seconds` and remains usable
+for authorization until `not_after`; after expiry, the runtime denies.
+
+`subject_snapshot_stale` remains possible when the snapshot is not usable for
+reasons other than its age, such as a missing v2 snapshot or an `issued_at`
+too far ahead of the runtime clock. The store and v2 evaluators deny such a
+snapshot, and PDP session reconciliation revokes linked sessions. Also, the
+subject-token endpoint requires an `active` bundle, so it can return
+`subject_snapshot_stale` once refresh age changes the state to
+`stale_but_valid`, even though authorization decisions can still use that
+bundle.
 
 One-shot `kei-proxy authorize` does not evaluate v2 bundles itself. With a v2
 bundle stored it asks the running `kei-proxy serve` to decide (pass
@@ -170,11 +183,9 @@ metadata only. The bundle itself is `bundle.json` next to it.
 `state` on disk is only rewritten when the runtime checks or refreshes, so
 it can lag. `kei-proxy policy show`, or `GET /v1/policy-bundle/status` on
 the authenticated `serve` socket, revalidates the bundle and recomputes
-`expired` and the `stale_after_seconds` window. It does not apply the v2
-subject-snapshot check, so for up to `stale_after_seconds` it can report a
-v2 bundle as `active` while decisions deny with `subject_snapshot_stale`.
-Compare `issued_at` with the current time to tell the two apart. Both also
-report `bundle_schema`, `not_after`, `poll_interval_seconds` and
+`expired` and the `stale_after_seconds` window. It reports refresh age; it
+does not apply the v2 subject-snapshot usability check. Both also report
+`bundle_schema`, `not_after`, `poll_interval_seconds` and
 `stale_after_seconds`. Neither includes policies, subjects or credentials.
 
 A `reason_code` of `refresh_failed` with an advancing `last_check` and a
