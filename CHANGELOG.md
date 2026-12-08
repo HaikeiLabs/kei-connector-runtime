@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed: audit records of credentials released to a tool
+
+`collector` and `serve` now send `connector_id` and `connector_capability` with
+decision records that name a connector. Since 0.13.0 the control plane did not
+store the record of a credential released to a named tool, because the record
+arrived without its connector. Records skipped before the upgrade are not sent
+again. A self-hosted control plane must accept both fields before you upgrade.
+
 ### Fixed: the installation owner's groups apply to registered tools
 
 An agent that uses the runtime without its own sign-in, such as Pi, acts as the

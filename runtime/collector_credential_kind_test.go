@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -78,6 +79,43 @@ func TestCollectorForwardsCredentialKind(t *testing.T) {
 	}
 }
 
+// A registered tool keeps its own name in tool_name, so connector_id is the
+// only field that tells the catalog which connector's credential was handed
+// out. The catalog does not store a credential_kind without a connector.
+func TestCollectorForwardsConnectorOfAToolsCredentialRelease(t *testing.T) {
+	l := &LocalPDP{Sessions: pdp.NewSessions()}
+	for _, kind := range []string{CredentialKindOAuth, CredentialKindSecretStore} {
+		line := l.decisionEventJSON(socketAuthorizeRequest{
+			Schema: credentialReleaseRequestSchema, Tool: "mail.read",
+			Connector: &socketAuthorizeConnector{ConnectorID: "c-1", Capability: "messages.list"}, Resource: "users/me",
+		}, "sess-1", pdp.Decision{Allow: true}, kind)
+		rec := flushBody(t, []DecisionEvent{parseSpoolLine(t, line)})[0]
+		for field, want := range map[string]string{
+			"tool_name": `"mail.read"`, "credential_kind": `"` + kind + `"`,
+			"connector_id": `"c-1"`, "connector_capability": `"messages.list"`,
+		} {
+			if got := string(rec[field]); got != want {
+				t.Errorf("%s release: flush body %s = %s, want %s", kind, field, got, want)
+			}
+		}
+	}
+}
+
+// A spool can hold records of an older kei-proxy after an upgrade. Those name
+// the connector in tool_name and have no connector fields: they are sent as
+// they were written.
+func TestCollectorSendsAnOlderRuntimesReleaseRecordUnchanged(t *testing.T) {
+	line := `{"span_id":"s-old","invoked_at":"2026-11-25T00:00:00Z","delegation_depth":0,"agent_id":"agent-1","framework":"","tool_name":"connector:c-1/messages.list","invoking_subject":"user:u-1","resources_touched":["users/me"],"decision":"allow","credential_kind":"oauth"}`
+	var want map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(line), &want); err != nil {
+		t.Fatal(err)
+	}
+	got := flushBody(t, []DecisionEvent{parseSpoolLine(t, []byte(line))})[0]
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("flush body = %s, want %s", got, want)
+	}
+}
+
 // catalogFieldsBeforeCredentialKind is the record field set the catalog's
 // audit:flush accepted before credential_kind (kei-policy-catalog
 // pkg/auditrecord AuditRecord, which decodes with DisallowUnknownFields).
@@ -91,9 +129,8 @@ var catalogFieldsBeforeCredentialKind = map[string]bool{
 	"caller_harness": true, "caller_origin": true, "caller_session_ref": true, "session_id": true,
 }
 
-// A decision that handed out no credential sends only fields an older
-// catalog accepts, so this runtime keeps working against it for every record
-// except a credential access.
+// A decision that names no connector sends only fields an older catalog
+// accepts. One that names a connector adds only the connector fields.
 func TestCollectorDecisionWithoutCredentialKeepsOlderCatalogFields(t *testing.T) {
 	l := &LocalPDP{Sessions: pdp.NewSessions()}
 	digest := "sha256:abc"
@@ -106,13 +143,17 @@ func TestCollectorDecisionWithoutCredentialKeepsOlderCatalogFields(t *testing.T)
 	}, "sess-1", pdp.Decision{ReasonCode: "credential_not_connected", DenySource: "runtime_state"}, "")
 	legacy := DecisionEvent{SpanID: "legacy-1", InvokedAt: time.Unix(0, 0).UTC(), InvokingSubject: "user:u", ToolName: "t", Decision: "deny", ResourcesTouched: []string{}}
 
-	for name, e := range map[string]DecisionEvent{
-		"socket authorize": parseSpoolLine(t, authorize),
-		"denied release":   parseSpoolLine(t, deniedRelease),
-		"one-shot":         legacy,
+	for name, tc := range map[string]struct {
+		event     DecisionEvent
+		connector bool
+	}{
+		"socket authorize": {event: parseSpoolLine(t, authorize)},
+		"denied release":   {event: parseSpoolLine(t, deniedRelease), connector: true},
+		"one-shot":         {event: legacy},
 	} {
-		for k := range flushBody(t, []DecisionEvent{e})[0] {
-			if !catalogFieldsBeforeCredentialKind[k] {
+		for k := range flushBody(t, []DecisionEvent{tc.event})[0] {
+			connectorField := k == "connector_id" || k == "connector_capability"
+			if !catalogFieldsBeforeCredentialKind[k] && !(tc.connector && connectorField) {
 				t.Errorf("%s: flush body carries %s, which an older catalog rejects", name, k)
 			}
 		}
