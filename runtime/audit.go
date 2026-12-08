@@ -72,6 +72,12 @@ type DecisionEvent struct {
 	// audit.CredentialKind). Catalogs older than the field reject it, so the
 	// catalog must accept it before a runtime that sends it is deployed.
 	CredentialKind string `json:"credential_kind,omitempty"`
+	// ConnectorID and ConnectorCapability are set when the request named a
+	// connector. The catalog needs the connector to store a credential_kind
+	// when tool_name is the harness tool's name. Catalogs older than the fields
+	// reject them.
+	ConnectorID         *string `json:"connector_id,omitempty"`
+	ConnectorCapability *string `json:"connector_capability,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
