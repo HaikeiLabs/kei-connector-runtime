@@ -401,12 +401,17 @@ func TestSocketAuthorizeDenyWithoutSessionStampsUnauthenticated(t *testing.T) {
 
 	var audit struct {
 		InvokingSubject string `json:"invoking_subject"`
+		Decision        string `json:"decision"`
+		ReasonCode      string `json:"reason_code"`
 	}
 	if err := json.Unmarshal(auditEvent, &audit); err != nil {
 		t.Fatalf("no audit event captured: %v", err)
 	}
 	if audit.InvokingSubject != "unauthenticated" {
 		t.Fatalf("invoking_subject=%q, want unauthenticated: %s", audit.InvokingSubject, auditEvent)
+	}
+	if audit.Decision != "deny" || audit.ReasonCode != "session_required" {
+		t.Fatalf("decision audit = %+v, want the independent session_required deny: %s", audit, auditEvent)
 	}
 }
 
@@ -1614,6 +1619,60 @@ func TestAuthorizeSubjectIsSessionUser(t *testing.T) {
 	}
 	if audit.OnBehalfOf != "user:trigger" {
 		t.Fatalf("OnBehalfOf=%q, want harness attribution %q", audit.OnBehalfOf, "user:trigger")
+	}
+}
+
+func TestSocketAuthorizePermitEmitsDecisionBeforeExecution(t *testing.T) {
+	var auditEvent json.RawMessage
+	_, h := multiSessionPDP(t, &perSubjectI11{}, func(raw json.RawMessage) {
+		auditEvent = append(json.RawMessage(nil), raw...)
+	})
+	sessionID := createSession(t, h, "ext-alice")
+	const invocationID = "00000000-0000-4000-8000-000000000001"
+	body := `{"schema":"kei.authorize-request/v1","tool":"web_search","span_id":"` + invocationID + `"}`
+	rec := sessionRequest(h, http.MethodPost, "/v1/authorize", sessionID, body)
+
+	var response struct {
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || response.Decision != "permit" {
+		t.Fatalf("authorize = %d decision=%q body=%s", rec.Code, response.Decision, rec.Body.String())
+	}
+
+	var audit struct {
+		SpanID   string `json:"span_id"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal(auditEvent, &audit); err != nil {
+		t.Fatalf("no independent allow audit captured: %v", err)
+	}
+	if audit.SpanID != invocationID || audit.Decision != "allow" {
+		t.Fatalf("audit span_id=%q decision=%q; want %q/allow: %s", audit.SpanID, audit.Decision, invocationID, auditEvent)
+	}
+}
+
+func TestSocketAuthorizeCanceledDecisionDoesNotEmitAuditOutcome(t *testing.T) {
+	var auditEvents []json.RawMessage
+	_, h := multiSessionPDP(t, &perSubjectI11{}, func(raw json.RawMessage) {
+		auditEvents = append(auditEvents, append(json.RawMessage(nil), raw...))
+	})
+	sessionID := createSession(t, h, "ext-alice")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/authorize", strings.NewReader(`{"schema":"kei.authorize-request/v1","tool":"web_search"}`)).WithContext(ctx)
+	session.SetHeader(req, sessionID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"request_canceled"`) {
+		t.Fatalf("canceled authorize = %d %s, want bounded request_canceled response", rec.Code, rec.Body.String())
+	}
+	if len(auditEvents) != 0 {
+		t.Fatalf("canceled authorization emitted a decision without a decision result: %s", auditEvents[0])
 	}
 }
 
