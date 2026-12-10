@@ -455,12 +455,55 @@ func TestSocketAuthorizeDenyUnlinkedSessionStampsUnauthenticated(t *testing.T) {
 
 	var audit struct {
 		InvokingSubject string `json:"invoking_subject"`
+		SubjectSource   string `json:"subject_source"`
 	}
 	if err := json.Unmarshal(auditEvent, &audit); err != nil {
 		t.Fatalf("no audit event captured: %v", err)
 	}
-	if audit.InvokingSubject != "unauthenticated" {
-		t.Fatalf("invoking_subject=%q, want unauthenticated: %s", audit.InvokingSubject, auditEvent)
+	if audit.InvokingSubject != "unauthenticated" || audit.SubjectSource != "unauthenticated" {
+		t.Fatalf("invoking_subject=%q subject_source=%q, want unauthenticated for both: %s", audit.InvokingSubject, audit.SubjectSource, auditEvent)
+	}
+}
+
+// TestSocketAuthorizeLinkedSessionRecordsSubjectSource checks that a decision
+// made for a linked (source, external_id) identity records how its subject was
+// bound, so analytics can count it as a verified invoker (catalog migration 217).
+func TestSocketAuthorizeLinkedSessionRecordsSubjectSource(t *testing.T) {
+	ids := []policybundle.Identity{
+		{Source: "discord", ExternalID: "ext-123", UserID: "u-alice", Status: "linked", Groups: []string{"members"}},
+	}
+	bundle := bundleWithIdentities(t, ids)
+	dir := t.TempDir()
+	activateBundle(t, dir, bundle)
+
+	var auditEvent json.RawMessage
+	l := keiruntime.NewLocalPDP(connectorruntime.Config{
+		RuntimeToken:           policyTestToken,
+		RuntimeControlPlaneURL: "https://kei.example",
+		RuntimeStateDir:        dir,
+	}, func(event json.RawMessage) { auditEvent = append(json.RawMessage(nil), event...) })
+	l.SetIdentity(&keiruntime.Identity{
+		ID:          "inst-fixture-0001",
+		OrgID:       "org-fixture-0001",
+		WorkspaceID: strPtr("ws-fixture-0001"),
+		AgentID:     "agent-fixture-0001",
+	})
+	h := l.NewHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+
+	sessionID := startNamedSession(t, h, `{"schema":"kei.session/v2","source":"discord","external_id":"ext-123"}`)
+	rec := sessionRequest(h, http.MethodPost, "/v1/authorize", sessionID, `{"schema":"kei.authorize-request/v1","tool":"web_search"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorize = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var audit struct {
+		InvokingSubject string `json:"invoking_subject"`
+		SubjectSource   string `json:"subject_source"`
+	}
+	if err := json.Unmarshal(auditEvent, &audit); err != nil {
+		t.Fatalf("no audit event captured: %v", err)
+	}
+	if audit.InvokingSubject != "user:u-alice" || audit.SubjectSource != "linked_identity" {
+		t.Fatalf("invoking_subject=%q subject_source=%q, want user:u-alice / linked_identity: %s", audit.InvokingSubject, audit.SubjectSource, auditEvent)
 	}
 }
 

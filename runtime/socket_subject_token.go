@@ -178,10 +178,11 @@ func (l *LocalPDP) emitSubjectTokenEvent(sessionID, principalID, decision, reaso
 		SpanID: uuid.NewString(), InvokedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		AgentID: l.trustedAgentID(), ToolName: subjectTokenAuditTool, ResourcesTouched: []string{},
 		Decision: decision, DenySource: denySource, ReasonCode: reasonCode, BundleState: bundleState,
-		InvokingSubject: UnauthenticatedSubject,
+		InvokingSubject: UnauthenticatedSubject, SubjectSource: pdp.SubjectSourceUnauthenticated,
 	}
 	if principalID != "" {
 		e.InvokingSubject = "service_principal:" + principalID
+		e.SubjectSource = pdp.SubjectSourceServicePrincipal
 		e.ResourcesTouched = []string{"service_principal:" + principalID}
 	}
 	if sessionID != pdp.DefaultSession {

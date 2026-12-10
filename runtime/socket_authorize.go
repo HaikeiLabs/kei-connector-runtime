@@ -186,6 +186,11 @@ type socketDecisionEvent struct {
 	// or oauth. The credential itself, and whether or how often a session's
 	// credentials were released, are never recorded.
 	CredentialKind string `json:"credential_kind,omitempty"`
+	// SubjectSource is how InvokingSubject was bound (pdp.SubjectSourceFor):
+	// cli, linked_identity, installation_owner, service_principal or
+	// unauthenticated. Empty when unknown. Catalogs before migration 217
+	// reject the field, so this runtime needs that catalog first.
+	SubjectSource string `json:"subject_source,omitempty"`
 }
 
 // SessionKeychain provides CLI login token storage and verification.
@@ -597,6 +602,7 @@ func (l *LocalPDP) AuthorizeConnector(ctx context.Context, req pdp.Request) (pdp
 		g := pdp.ConnectorGrant{Decision: pdp.Decision{ReasonCode: pdp.ReasonPolicyBundleMissing, DenySource: "runtime_state", Reason: "runtime identity is not resolved yet", BundleState: "cold"}}
 		if hasSession {
 			g.Decision.AuditSubject = typedSubject(sub)
+			g.Decision.AuditSubjectSource = pdp.SubjectSourceFor(sub)
 			sub.Token, sub.Enrollment = "", nil
 			g.Subject, g.HasSession = sub, true
 		}
@@ -1494,14 +1500,17 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 		e.Decision = "allow"
 	}
 	if d.AuditSubject != "" {
-		e.InvokingSubject = d.AuditSubject
+		e.InvokingSubject, e.SubjectSource = d.AuditSubject, d.AuditSubjectSource
 	} else if subject, ok := l.Sessions.Get(sessionID); ok {
-		e.InvokingSubject = typedSubject(subject)
+		e.InvokingSubject, e.SubjectSource = typedSubject(subject), pdp.SubjectSourceFor(subject)
 	}
 	// A deny without a resolved subject (no session, unlinked session) must
 	// still carry a non-empty invoking_subject: the catalog's audit:flush
 	// rejects empty values.
 	e.InvokingSubject = SubjectOrDefault(e.InvokingSubject)
+	if e.InvokingSubject == UnauthenticatedSubject {
+		e.SubjectSource = pdp.SubjectSourceUnauthenticated
+	}
 	if req.OnBehalfOf != "" {
 		e.OnBehalfOf = req.OnBehalfOf
 	}

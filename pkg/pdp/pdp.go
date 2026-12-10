@@ -63,6 +63,9 @@ type Decision struct {
 	BundleState    string
 	Enrollment     json.RawMessage // only with subject_unlinked
 	AuditSubject   string          `json:"-"` // subject snapshot used by the decision; audit only
+	// AuditSubjectSource is how AuditSubject was bound (SubjectSourceFor),
+	// snapshotted with it; audit only.
+	AuditSubjectSource string `json:"-"`
 }
 
 // Evaluator decides calls against the bundle persisted in a state directory.
@@ -126,7 +129,39 @@ func decisionWithSubject(d Decision, current Subject) Decision {
 		kind = "user"
 	}
 	d.AuditSubject = kind + ":" + current.UserID
+	d.AuditSubjectSource = SubjectSourceFor(current)
 	return d
+}
+
+// Audit subject sources (the catalog's audit_records.subject_source,
+// migration 217): how a decision's subject was bound to its session.
+const (
+	SubjectSourceCLI               = "cli"
+	SubjectSourceLinkedIdentity    = "linked_identity"
+	SubjectSourceInstallationOwner = "installation_owner"
+	SubjectSourceServicePrincipal  = "service_principal"
+	SubjectSourceUnauthenticated   = "unauthenticated"
+)
+
+// SubjectSourceFor names how sub was bound: a service principal token, the
+// pinned installation-owner session (owner attribution, not a verified
+// invoker), a verified `kei login` token, or a linked (source, external_id)
+// identity from the signed bundle. It returns "" when sub carries no user,
+// so the record's source stays unknown rather than guessed.
+func SubjectSourceFor(sub Subject) string {
+	switch {
+	case sub.UserID == "":
+		return ""
+	case sub.SubjectKind == "service_principal":
+		return SubjectSourceServicePrincipal
+	case sub.Source == "installation_owner":
+		return SubjectSourceInstallationOwner
+	case sub.Source == "cli":
+		return SubjectSourceCLI
+	case sub.Source != "" && sub.Status == StatusLinked:
+		return SubjectSourceLinkedIdentity
+	}
+	return ""
 }
 
 func v2Decision(d policybundle.Decision, v *policybundle.Verified, state policybundle.State, current Subject) Decision {

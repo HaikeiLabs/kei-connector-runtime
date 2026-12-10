@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added: decision records say how their user was identified
+
+`collector` and `serve` now send `subject_source` with decision records. It
+names how the record's `invoking_subject` was bound:
+
+- `cli`: a session opened with a verified `kei login`.
+- `linked_identity`: a linked identity, such as an Open WebUI user.
+- `installation_owner`: the installation owner, for calls made without their
+  own sign-in.
+- `service_principal`: a service principal.
+- `unauthenticated`: no user.
+
+Kei counts only `cli` and `linked_identity` users as people using an agent. A
+self-hosted control plane must accept the field (kei-policy-catalog migration
+217) before you upgrade, or it rejects these records.
+
 ### Fixed: audit records of credentials released to a tool
 
 `collector` and `serve` now send `connector_id` and `connector_capability` with
