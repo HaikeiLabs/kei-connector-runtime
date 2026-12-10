@@ -48,8 +48,8 @@ const (
 	ErrorTimeout         ErrorCode = "timeout"
 	ErrorCancelled       ErrorCode = "cancelled"
 	ErrorExecutionFailed ErrorCode = "execution_failed"
-	ErrorUnavailable      ErrorCode = "unavailable"
-	ErrorUnknown          ErrorCode = "unknown"
+	ErrorUnavailable     ErrorCode = "unavailable"
+	ErrorUnknown         ErrorCode = "unknown"
 )
 
 // ToolOutcome contains only approved, content-free lifecycle fields. It has no
