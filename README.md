@@ -91,6 +91,7 @@ Run `kei-proxy <command> --help` for flags. `kei-proxy model profile` prints the
 - [OpenShell sandboxes](docs/openshell.md) and the Kei endpoints kei-proxy calls
 - [Policy bundles](docs/policy-bundles.md) and [policy refresh](docs/policy-refresh.md)
 - [Tool manifest v3](docs/tool-manifest-v3.md) and [v4](docs/tool-manifest-v4.md)
+- [Opt-in diagnostic OTLP export](docs/diagnostics-otlp.md)
 - [Release runbook](docs/release.md)
 
 ## Building from source
