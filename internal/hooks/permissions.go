@@ -172,29 +172,25 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 	if in.ToolName == "" {
 		return diagnostics.ToolOutcome{}, false
 	}
+	if kind != "claude" {
+		return diagnostics.ToolOutcome{}, false
+	}
 	outcome := diagnostics.OutcomeUnknown
 	switch {
-	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUse"):
+	case strings.EqualFold(in.EventName, "PostToolUse"):
 		outcome = diagnostics.OutcomeSuccess
-	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUseFailure"):
+	case strings.EqualFold(in.EventName, "PostToolUseFailure"):
 		outcome = diagnostics.OutcomeError
-	case kind == "codex" && strings.EqualFold(in.EventName, "PostToolUse"):
-		// Codex documents PostToolUse as success-only; no missing post is inferred.
-		outcome = diagnostics.OutcomeSuccess
-	case kind == "opencode" && strings.EqualFold(in.Phase, "post"):
-		// OpenCode's observed after callback has no result status.
 	default:
 		return diagnostics.ToolOutcome{}, false
 	}
 	tool, _ := reportedTool(in.ToolName, nil)
-	if kind == "claude" || kind == "codex" || kind == "opencode" {
-		// Use the known generic classification for shell tools, not argv0.
-		if strings.EqualFold(in.ToolName, "bash") || strings.EqualFold(in.ToolName, "shell") || strings.EqualFold(in.ToolName, "exec_command") {
-			tool = "shell"
-		}
+	// Use the known generic classification for shell tools, not argv0.
+	if strings.EqualFold(in.ToolName, "bash") || strings.EqualFold(in.ToolName, "shell") || strings.EqualFold(in.ToolName, "exec_command") {
+		tool = "shell"
 	}
 	event := diagnostics.ToolOutcome{
-		Harness:  diagnostics.Harness(kind),
+		Harness:  diagnostics.HarnessClaudeCode,
 		ToolName: tool,
 		Outcome:  outcome,
 	}

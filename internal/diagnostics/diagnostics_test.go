@@ -208,7 +208,7 @@ func TestExportContentFreeSpanAndLogWithRetry(t *testing.T) {
 	}
 }
 
-func TestRecordToolOutcomeLogEmitsNoSpanContextOrUnknownDuration(t *testing.T) {
+func TestRecordToolOutcomeLogEmitsNoSpanContextOrDuration(t *testing.T) {
 	receiver := &otlpReceiver{}
 	exporter, err := NewLogsOnly(context.Background(), testConfig(startOTLPReceiver(t, receiver)))
 	if err != nil {
@@ -217,10 +217,10 @@ func TestRecordToolOutcomeLogEmitsNoSpanContextOrUnknownDuration(t *testing.T) {
 	if !exporter.Enabled() {
 		t.Fatal("log-only exporter is disabled")
 	}
-	if exporter.RecordToolOutcome(context.Background(), ToolOutcome{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeUnknown}) {
+	if exporter.RecordToolOutcome(context.Background(), ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}) {
 		t.Fatal("log-only exporter accepted a span outcome")
 	}
-	if !exporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeUnknown}) {
+	if !exporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}) {
 		t.Fatal("valid log-only outcome was not accepted")
 	}
 	if err := exporter.Shutdown(context.Background()); err != nil {
@@ -237,7 +237,7 @@ func TestRecordToolOutcomeLogEmitsNoSpanContextOrUnknownDuration(t *testing.T) {
 			t.Errorf("log-only payload contains %q: %s", forbidden, payload)
 		}
 	}
-	for _, required := range []string{"opencode", "shell", "unknown", "tool.execution"} {
+	for _, required := range []string{"claude", "shell", "success", "tool.execution"} {
 		if !strings.Contains(payload, required) {
 			t.Errorf("log-only payload missing %q: %s", required, payload)
 		}

@@ -17,19 +17,17 @@ where explicitly noted.
 
 ## Opt-in content-free lifecycle log coverage (TSK-273)
 
-When `KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set, `kei-proxy hook`
-projects only these observed terminal callbacks to the separate, bounded,
-best-effort OTLP log queue. This implementation does not emit spans or trace
-IDs from harness hooks, does not change audit spool/flush behavior, and does
-not export arguments, results, commands, paths, permissions, or callback
-payloads.
+For this PR, only Claude Code callbacks are projected when
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set. They enter the separate,
+bounded, best-effort OTLP log queue. Codex and OpenCode are deferred to
+separate per-harness changes; Pi, Cursor, and other harnesses remain unwired.
+This implementation does not emit spans or trace IDs from harness hooks, does
+not change audit spool/flush behavior, and does not export arguments, results,
+commands, paths, permissions, or callback payloads.
 
 | Harness | Diagnostic log projection | Fields intentionally omitted / unsupported |
 | --- | --- | --- |
-| Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not projected; callback text, args/results, IDs, paths, and trace context are not exported. |
-| Codex | `PostToolUse` → `success`, consistent with the success-only hook schema. | No failure/rejection is inferred from missing post or lifecycle events. Duration, IDs, permission decisions, and trace context are not exported. |
-| OpenCode | `phase=post` → `unknown` because the observed after callback has no result status. | No success/failure is inferred. Duration, IDs, permission decisions, and trace context are not exported. |
-| Pi, Cursor, other registered harnesses | No lifecycle outcome log. | The existing evidence does not verify paired terminal callbacks; no outcome is inferred. |
+| Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
 
 The log-only exporter method applies the existing sample ratio, emits no span or
 trace/span context, omits unsupported duration, and uses the separate bounded
