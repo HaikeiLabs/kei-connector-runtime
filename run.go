@@ -10,6 +10,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/daemonstatus"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/hooks"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
@@ -123,12 +124,26 @@ func runHook(args []string) int {
 	cfg := configFromEnv()
 	hidePlaceholderFromChildren(cfg)
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
+	var diagnosticExporter *diagnostics.Exporter
+	if diagnosticConfig, enabled, err := diagnostics.ConfigFromEnv(os.Getenv); err == nil && enabled {
+		// Diagnostics are optional. Configuration/exporter failures must not
+		// affect the existing required audit spool or hook result.
+		diagnosticExporter, _ = diagnostics.NewLogsOnly(context.Background(), diagnosticConfig)
+	}
+	if diagnosticExporter != nil {
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			_ = diagnosticExporter.Shutdown(ctx)
+		}()
+	}
 	return hooks.Run(args, os.Stdin, os.Stdout, os.Stderr, hooks.Config{
 		RuntimeStateDir:     cfg.RuntimeStateDir,
 		AuditCrypto:         auditProv,
 		AppendAudit:         hooks.SpoolAppender(cfg.AuditPath, cfg.RuntimeStateDir, cfg.AuditMaxBytes),
 		SubjectSource:       session.NewSocketSubjectSource(runtimeSocketPathFromEnv(), cfg.RuntimeToken),
 		CodexDecisionSource: hooks.CodexNativeDecision,
+		Diagnostics:         diagnosticExporter,
 	})
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
@@ -31,6 +32,7 @@ type Config struct {
 	RuntimeStateDir string
 	AppendAudit     func([]byte) error
 	AuditCrypto     *auditcrypto.Provider
+	Diagnostics     *diagnostics.Exporter
 	SubjectSource   session.SubjectSource
 	// CodexDecisionSource queries the native Codex rule evaluator for a
 	// pre-tool event. It is optional so report-hook unit tests and other

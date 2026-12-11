@@ -4,9 +4,13 @@
 lifecycle signals. It is deliberately separate from the decision-audit spool,
 audit collector, and policy authorization result. It emits only completed
 tool-call lifecycle records through OTLP/gRPC; it does not create or modify
-audit rows. This change does not wire the exporter into `serve` or a harness:
-setting environment variables alone has no effect until a caller explicitly
-loads the config and constructs it.
+audit rows. The current hook integration is scoped to Claude Code. It loads
+configuration and constructs a log-only exporter only when
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set; no endpoint means no diagnostics setup
+or network connection. Other harnesses and runtime commands remain unwired.
+This hook path never creates spans or trace IDs. It shuts down with a 100 ms
+caller deadline; export may be dropped when that deadline or the bounded queue
+is exhausted.
 
 ## Enablement and destination
 
@@ -44,7 +48,9 @@ values or use an invalid configuration to alter authorization or audit.
 
 The current typed event is `ToolOutcome`. Its accepted fields are the supported
 harness identifier, a bounded tool identifier, observed `success`, `error`, or
-`unknown` completion, a bounded error code, and duration. It has no fields for
+`unknown` completion, a bounded error code, and (when measured) duration. The
+Claude Code hook projection in this PR omits `duration_ms`; duration is not
+measured by this change. It has no fields for
 arguments, results, prompts, responses, commands, URLs, credentials, exception
 text, or arbitrary attributes. An authorization decision or missing completion
 hook must not be converted into a tool outcome. A W3C `traceparent` can be
@@ -61,9 +67,13 @@ change the tool result, policy decision, or required audit delivery. Shutdown
 is best-effort and deadline-bound. Diagnostics may be sampled; audit remains
 complete and unsampled.
 
-The exporter currently emits `tool.execution` spans and structured OTLP logs
-with only `harness.name`, `tool.name`, `tool.operation`, `operation.outcome`,
-`duration_ms`, bounded `error.code`, and trace/span context. Resource identity
+`RecordToolOutcome` emits `tool.execution` spans and structured OTLP logs for
+callers that explicitly use the span API. The Claude Code hook uses the
+separate `RecordToolOutcomeLog` method, which emits sampled structured OTLP
+logs only, with `harness.name`, `tool.name`, `tool.operation`,
+`operation.outcome`, and bounded `error.code` where observed. It omits duration
+and trace/span context.
+Resource identity
 contains only `service.name`; tenant scope must not be asserted by event
 attributes. This package does not configure retention: the collector/backend
 owner must apply the approved short retention and access policy.

@@ -15,6 +15,30 @@ where explicitly noted.
 | Pi | **Unpinned / unavailable**: no Pi tool-hook payload/version fixture in this checkout. | Repo test accepts a synthetic session-level `pi.session` record; this is not a paired tool-call lifecycle or result. No Pi pre/post correlation is demonstrated. | No Pi permission/rejection payload or flow is demonstrated. | `internal/hooks/permissions_test.go` (`TestHookPiSessionEventReportsHarnessTool`, synthetic input); `internal/hooks/permissions.go` accepts kind `pi`. These show the generic reporter accepts a session event only, **not a Pi adapter/product integration**. No paired fixture, version pin, or live validation. |
 | Cursor | **Unpinned**: fixture has no product version metadata. | A pre-phase fixture has session and tool-use IDs, but there is no paired result/post fixture or result/error field. | Fixture has `native_decision: deny`, showing the reporter records a pre-call deny value; no live rejection or terminal outcome is validated. | `internal/hooks/testdata/hooks/cursor.json`; `internal/hooks/permissions_test.go` fixtures/reporter tests. Fixture-level input/output evidence only; **no version-pinned live validation**. |
 
+## Opt-in content-free lifecycle log coverage (TSK-273)
+
+For this PR, only Claude Code callbacks are projected when
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set. They enter the separate,
+bounded, best-effort OTLP log queue. Codex and OpenCode are deferred to
+separate per-harness changes; Pi, Cursor, and other harnesses remain unwired.
+This implementation does not emit spans or trace IDs from harness hooks, does
+not change audit spool/flush behavior, and does not export arguments, results,
+commands, paths, permissions, or callback payloads.
+
+| Harness | Diagnostic log projection | Fields intentionally omitted / unsupported |
+| --- | --- | --- |
+| Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
+
+The log-only exporter method applies the existing sample ratio, emits no span or
+trace/span context, omits unsupported duration, and uses the separate bounded
+queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
+configuration, enqueue, and shutdown failures are ignored by hook execution.
+The existing complete audit spool/flush path remains unchanged. These logs use
+an explicitly configured OTLP endpoint; this work does not establish an
+ADR-045 tenant-scoped Kei ingestion/query surface (TSK-272 planning is active,
+but its API and auth contract remain unapproved), wire a new API, or alter
+TSK-271's fixture-backed status.
+
 ## Interpretation and boundaries
 
 - **Correlation is not universal.** A lifecycle/result label is only as reliable
