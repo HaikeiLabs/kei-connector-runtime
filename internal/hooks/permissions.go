@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
@@ -87,6 +88,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	if in.SessionID == "" {
 		in.SessionID = strconv.Itoa(os.Getppid())
 	}
+	recordDiagnosticOutcome(kind, in, cfg.Diagnostics)
 	canonical := CanonicalJSON(in.ToolInput)
 	var argsDigest, digestKeyID string
 	var argsCiphertext string
@@ -151,6 +153,57 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		}
 	}
 	return 0
+}
+
+// recordDiagnosticOutcome projects only verified terminal hook callbacks. It
+// never uses tool input, results, commands, paths, permission decisions, or
+// missing callbacks; diagnostics are a separate best-effort signal from audit.
+func recordDiagnosticOutcome(kind string, in ToolInput, exporter *diagnostics.Exporter) {
+	if exporter == nil {
+		return
+	}
+	event, ok := diagnosticOutcome(kind, in)
+	if ok {
+		exporter.RecordToolOutcomeLog(event)
+	}
+}
+
+func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool) {
+	if in.ToolName == "" {
+		return diagnostics.ToolOutcome{}, false
+	}
+	outcome := diagnostics.OutcomeUnknown
+	switch {
+	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUse"):
+		outcome = diagnostics.OutcomeSuccess
+	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUseFailure"):
+		outcome = diagnostics.OutcomeError
+	case kind == "codex" && strings.EqualFold(in.EventName, "PostToolUse"):
+		// Codex documents PostToolUse as success-only; no missing post is inferred.
+		outcome = diagnostics.OutcomeSuccess
+	case kind == "opencode" && strings.EqualFold(in.Phase, "post"):
+		// OpenCode's observed after callback has no result status.
+	default:
+		return diagnostics.ToolOutcome{}, false
+	}
+	tool, _ := reportedTool(in.ToolName, nil)
+	if kind == "claude" || kind == "codex" || kind == "opencode" {
+		// Use the known generic classification for shell tools, not argv0.
+		if strings.EqualFold(in.ToolName, "bash") || strings.EqualFold(in.ToolName, "shell") || strings.EqualFold(in.ToolName, "exec_command") {
+			tool = "shell"
+		}
+	}
+	event := diagnostics.ToolOutcome{
+		Harness:  diagnostics.Harness(kind),
+		ToolName: tool,
+		Outcome:  outcome,
+	}
+	if outcome == diagnostics.OutcomeError {
+		event.ErrorCode = diagnostics.ErrorExecutionFailed
+	}
+	// Hook payloads do not provide a verified duration in these schemas.
+	// RecordToolOutcomeLog therefore omits duration_ms rather than inventing 0.
+	return event, true
 }
 
 // handleSessionEvent accepts a Codex or OpenCode session lifecycle event

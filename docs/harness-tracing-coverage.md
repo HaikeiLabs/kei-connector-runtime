@@ -15,6 +15,31 @@ where explicitly noted.
 | Pi | **Unpinned / unavailable**: no Pi tool-hook payload/version fixture in this checkout. | Repo test accepts a synthetic session-level `pi.session` record; this is not a paired tool-call lifecycle or result. No Pi pre/post correlation is demonstrated. | No Pi permission/rejection payload or flow is demonstrated. | `internal/hooks/permissions_test.go` (`TestHookPiSessionEventReportsHarnessTool`, synthetic input); `internal/hooks/permissions.go` accepts kind `pi`. These show the generic reporter accepts a session event only, **not a Pi adapter/product integration**. No paired fixture, version pin, or live validation. |
 | Cursor | **Unpinned**: fixture has no product version metadata. | A pre-phase fixture has session and tool-use IDs, but there is no paired result/post fixture or result/error field. | Fixture has `native_decision: deny`, showing the reporter records a pre-call deny value; no live rejection or terminal outcome is validated. | `internal/hooks/testdata/hooks/cursor.json`; `internal/hooks/permissions_test.go` fixtures/reporter tests. Fixture-level input/output evidence only; **no version-pinned live validation**. |
 
+## Opt-in content-free lifecycle log coverage (TSK-273)
+
+When `KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set, `kei-proxy hook`
+projects only these observed terminal callbacks to the separate, bounded,
+best-effort OTLP log queue. This implementation does not emit spans or trace
+IDs from harness hooks, does not change audit spool/flush behavior, and does
+not export arguments, results, commands, paths, permissions, or callback
+payloads.
+
+| Harness | Diagnostic log projection | Fields intentionally omitted / unsupported |
+| --- | --- | --- |
+| Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not projected; callback text, args/results, IDs, paths, and trace context are not exported. |
+| Codex | `PostToolUse` → `success`, consistent with the success-only hook schema. | No failure/rejection is inferred from missing post or lifecycle events. Duration, IDs, permission decisions, and trace context are not exported. |
+| OpenCode | `phase=post` → `unknown` because the observed after callback has no result status. | No success/failure is inferred. Duration, IDs, permission decisions, and trace context are not exported. |
+| Pi, Cursor, other registered harnesses | No lifecycle outcome log. | The existing evidence does not verify paired terminal callbacks; no outcome is inferred. |
+
+The log-only exporter method applies the existing sample ratio, emits no span or
+trace/span context, omits unsupported duration, and uses the separate bounded
+queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
+configuration, enqueue, and shutdown failures are ignored by hook execution.
+The existing complete audit spool/flush path remains unchanged. These logs use
+an explicitly configured OTLP endpoint; this work does not establish an
+ADR-045 tenant-scoped Kei ingestion/query surface (TSK-272 remains blocked),
+wire a new API, or alter TSK-271's fixture-backed status.
+
 ## Interpretation and boundaries
 
 - **Correlation is not universal.** A lifecycle/result label is only as reliable
