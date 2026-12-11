@@ -37,8 +37,9 @@ queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
 configuration, enqueue, and shutdown failures are ignored by hook execution.
 The existing complete audit spool/flush path remains unchanged. These logs use
 an explicitly configured OTLP endpoint; this work does not establish an
-ADR-045 tenant-scoped Kei ingestion/query surface (TSK-272 remains blocked),
-wire a new API, or alter TSK-271's fixture-backed status.
+ADR-045 tenant-scoped Kei ingestion/query surface (TSK-272 planning is active,
+but its API and auth contract remain unapproved), wire a new API, or alter
+TSK-271's fixture-backed status.
 
 ## Interpretation and boundaries
 
