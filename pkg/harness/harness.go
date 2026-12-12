@@ -140,7 +140,7 @@ type Renderer interface {
 	HookSpec(kind string, harnessID string) ([]byte, error)
 }
 
-// ManifestTool maps discovery to the typed v3 catalog route contract.
+// ManifestTool maps discovery to the typed v4 catalog route contract.
 type ManifestTool struct {
 	Name           string    `json:"name"`
 	Service        string    `json:"service"`
@@ -169,10 +169,10 @@ type ToolManifest struct {
 	Tools  []ManifestTool `json:"tools"`
 }
 
-// ManifestFromDiscovery creates the v3 body for the runtime tool sync path.
+// ManifestFromDiscovery creates the v4 body for the runtime tool sync path.
 // Registration is metadata only and grants no access.
 func ManifestFromDiscovery(discoveries ...Discovery) ToolManifest {
-	m := ToolManifest{Schema: "kei.tool-manifest/v3", Tools: []ManifestTool{}}
+	m := ToolManifest{Schema: "kei.tool-manifest/v4", Tools: []ManifestTool{}}
 	for _, d := range discoveries {
 		for _, group := range [][]Tool{d.BuiltIns, d.Skills, d.MCP} {
 			for _, t := range group {
