@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added: shell commands are audited, encrypted to your own key
+
+When your organization has an active audit encryption key (`kei audit keys
+create`), `kei-proxy serve` now records the command of a shell authorization
+request. The command is encrypted with age to your public keys before it is
+written, so only the holder of a matching private key can read it. Kei cannot.
+Permits, denies, and unmatched requests are all covered.
+
+**This changes what leaves the host.** Before, the command was never recorded in
+any form. Without an active key nothing changes: the record carries the digest
+only, and the command is never stored in plaintext.
+
 ### Fixed: `subject_source` now reaches Kei
 
 `collector` and `serve` dropped `subject_source` before sending decision
