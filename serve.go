@@ -86,7 +86,8 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		return 1
 	}
 	defer releaseStateDir()
-	local, err := newServeLocalPDP(cfg, serveSeams{})
+	auditCrypto := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
+	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto})
 	if err != nil {
 		slog.Error("runtime_credential_release_invalid", "error", err)
 		return 1
@@ -187,6 +188,9 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			keiruntime.WithHarnessResync(keiruntime.NewHarnessResync(cfg, os.Getenv)),
 		)
 	})
+	if cfg.IsRuntime() {
+		children.GoService(auditCrypto.KeepFresh)
+	}
 	children.GoService(func(ctx context.Context) func() {
 		return keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout)
 	})
@@ -244,8 +248,11 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 	}
 }
 
-// serveSeams are test seams for the daemon; the zero value is production.
+// serveSeams are dependencies a caller may supply; the zero value builds the
+// production ones. auditCrypto is supplied by the daemon too, which keeps its
+// recipients fresh.
 type serveSeams struct {
+	auditCrypto       *auditcrypto.Provider
 	providerTransport http.RoundTripper
 }
 
@@ -268,7 +275,12 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 			slog.Error("runtime decision audit append failed", "path", auditPath, "error", err)
 		}
 	}
+	auditCrypto := seams.auditCrypto
+	if auditCrypto == nil {
+		auditCrypto = auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
+	}
 	local := keiruntime.NewLocalPDP(cfg, emitFunc)
+	local.SetArgsEncrypter(auditCrypto.EncryptCached)
 	local.SetSessionIdleTTL(cfg.SessionIdleTTL)
 	local.SetTokenlessOwnerSession(cfg.TokenlessOwnerSession)
 	local.SetExportableServicePrincipals(cfg.ExportableServicePrincipals)
@@ -285,7 +297,7 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 				emitFunc(record)
 				return nil
 			},
-			AuditCrypto: auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken),
+			AuditCrypto: auditCrypto,
 		})
 	}
 	return local, nil

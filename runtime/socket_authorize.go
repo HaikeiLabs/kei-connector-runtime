@@ -60,8 +60,10 @@ type socketAuthorizeRequest struct {
 	ToolContext     json.RawMessage           `json:"tool_context,omitempty"`
 	MCPManifestHash string                    `json:"mcp_manifest_hash,omitempty"`
 	OnBehalfOf      string                    `json:"on_behalf_of,omitempty"`
-	// ShellCommand is accepted only over the tenant-local socket and is used
-	// solely to evaluate shell: policies. It is never copied to audit events.
+	// ShellCommand is accepted only over the tenant-local socket. It is used to
+	// evaluate shell: policies, and is recorded only as ciphertext that the
+	// organization's own audit keys open (encryptShellCommand). Its plaintext
+	// is never copied to audit events, logs, or responses.
 	ShellCommand string `json:"shell_command,omitempty"`
 	// Caller is optional caller metadata for the audit trail (HAI-527,
 	// kei-connector-contracts authorizerequest). It is never a policy input.
@@ -191,7 +193,15 @@ type socketDecisionEvent struct {
 	// unauthenticated. Empty when unknown. Catalogs before migration 217
 	// reject the field, so this runtime needs that catalog first.
 	SubjectSource string `json:"subject_source,omitempty"`
+	// ArgsCiphertext and RecipientKeyIDs: see DecisionEvent.
+	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
 }
+
+// ArgsEncrypter encrypts canonical args JSON to the organization's audit keys.
+// Both results are empty when there is no usable key. It runs before the caller
+// gets its decision, so it must not block on the network.
+type ArgsEncrypter func(canonicalJSON []byte) (ciphertext string, recipientKeyIDs []string)
 
 // SessionKeychain provides CLI login token storage and verification.
 type SessionKeychain interface {
@@ -211,6 +221,7 @@ type LocalPDP struct {
 	identityRefreshMu sync.Mutex
 	identityResolver  func(context.Context) (*Identity, error)
 	emit              EmitAuditFunc
+	encryptArgs       ArgsEncrypter
 	keychain          SessionKeychain
 
 	// creds is the credential-release client template. Linked user sessions
@@ -404,6 +415,27 @@ func (l *LocalPDP) SweepSessions(ctx context.Context) {
 // never reported as zero.
 func (l *LocalPDP) idleTTLSeconds() int64 {
 	return int64((l.Sessions.IdleTTL() + time.Second - 1) / time.Second)
+}
+
+// SetArgsEncrypter sets how shell commands are encrypted for decision records.
+// Without one, records carry only the caller's args digest. Call it before
+// serving.
+func (l *LocalPDP) SetArgsEncrypter(encrypt ArgsEncrypter) { l.encryptArgs = encrypt }
+
+// encryptShellCommand returns the record's ciphertext of a shell command, as
+// the args JSON {"command": ...}. There is no plaintext fallback: without a
+// usable key both results are empty and the command is not recorded.
+func (l *LocalPDP) encryptShellCommand(command string) (ciphertext string, recipientKeyIDs []string) {
+	if command == "" || l.encryptArgs == nil {
+		return "", nil
+	}
+	var args bytes.Buffer
+	enc := json.NewEncoder(&args)
+	enc.SetEscapeHTML(false) // keep && and > readable once decrypted
+	if err := enc.Encode(map[string]string{"command": command}); err != nil {
+		return "", nil
+	}
+	return l.encryptArgs(bytes.TrimSpace(args.Bytes()))
 }
 
 func (l *LocalPDP) SetKeychain(k SessionKeychain) { l.keychain = k }
@@ -1524,6 +1556,7 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 	if req.ToolArgsDigest != "" {
 		e.ToolArgsDigest = &req.ToolArgsDigest
 	}
+	e.ArgsCiphertext, e.RecipientKeyIDs = l.encryptShellCommand(req.ShellCommand)
 	if c := req.Caller; c != nil {
 		e.CallerHarness, e.CallerOrigin, e.CallerSessionRef = c.Harness, c.Origin, c.SessionRef
 	}

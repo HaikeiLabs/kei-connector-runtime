@@ -78,6 +78,11 @@ type DecisionEvent struct {
 	// reject them.
 	ConnectorID         *string `json:"connector_id,omitempty"`
 	ConnectorCapability *string `json:"connector_capability,omitempty"`
+	// ArgsCiphertext is a shell command's arguments, age-encrypted to the
+	// organization's audit keys and base64 encoded. RecipientKeyIDs are those
+	// keys. Kei cannot decrypt it (ADR-030); it is passed through untouched.
+	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
 	// SubjectSource is how InvokingSubject was bound (pdp.SubjectSourceFor).
 	// Empty means unknown. Catalogs before migration 217 reject the field, so
 	// the catalog must accept it before a runtime that sends it is deployed.
