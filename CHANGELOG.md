@@ -12,6 +12,16 @@ registration is refused with a client error, and the tool must be registered
 with `kei.tool-manifest/v4` and a plan. The `kei-proxy harness tools sync`
 discovery manifest is v4 as well.
 
+### Fixed: `subject_source` now reaches Kei
+
+`collector` and `serve` dropped `subject_source` before sending decision
+records, so Kei recorded how every user was identified as unknown. They now send
+it. Records sent before the upgrade are not corrected.
+
+A self-hosted control plane must accept the field (kei-policy-catalog migration
+217) before you upgrade. An older one rejects every decision record that carries
+it, and the collector drops rejected records.
+
 ### Added: decision records say how their user was identified
 
 `collector` and `serve` now send `subject_source` with decision records. It

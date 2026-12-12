@@ -78,6 +78,10 @@ type DecisionEvent struct {
 	// reject them.
 	ConnectorID         *string `json:"connector_id,omitempty"`
 	ConnectorCapability *string `json:"connector_capability,omitempty"`
+	// SubjectSource is how InvokingSubject was bound (pdp.SubjectSourceFor).
+	// Empty means unknown. Catalogs before migration 217 reject the field, so
+	// the catalog must accept it before a runtime that sends it is deployed.
+	SubjectSource string `json:"subject_source,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
