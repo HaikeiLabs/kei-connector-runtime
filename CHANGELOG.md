@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Changed: shell denies name the failing stage and construct
+
+A shell deny's reason, which the audit record keeps as `policy_reason`, now
+starts with the stage that decided it, and with the refused construct for
+unsupported syntax. Examples:
+
+- `shell stage 2: unsupported_glob; use one command, or commands joined with ...`
+- `shell stage 2: policy denied`
+
+Before, a refused line carried only the generic message, so the console could
+not say which part of a joined command failed or why. The stage is a number
+and the construct is a fixed code: no command text is added. `pdp.Decision`
+gains `ShellStage`, and `shellpolicy` gains `ParseWithStage` and
+`EvaluateWithStage`. The generic message now lists newlines as a separator.
+
+### Changed: newlines and trailing comments in shell commands
+
+The shell parser now accepts two shapes that agents write often. Before, both
+were denied as `unsupported_shell_syntax`.
+
+- An unquoted newline separates commands like `;`. Each line is checked as its
+  own stage. Blank lines are ignored, and a newline after `&&`, `||`, `;` or
+  `|` continues the line.
+- A `#` that starts an unquoted word begins a comment to the end of the line,
+  as in the shell. Nothing after it runs, so it is dropped before the check.
+
+Everything else stays denied: a newline inside quotes, tabs, carriage
+returns, a backslash before a newline, a `#` inside a word (`a#b`), a line
+holding only a redirect, and every construct denied before.
+
 ### Fixed: `subject_source` now reaches Kei
 
 `collector` and `serve` dropped `subject_source` before sending decision

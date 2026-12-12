@@ -69,3 +69,33 @@ func TestEvaluateStopsAtFirstDeny(t *testing.T) {
 		t.Fatalf("evaluated stages %q; want a,b", got)
 	}
 }
+
+// EvaluateWithStage reports the 1-based stage whose decision it returned for
+// a deny or an unmatched line, and 0 when every stage is allowed.
+func TestEvaluateWithStageNamesTheDecidingStage(t *testing.T) {
+	verdicts := map[string]Verdict{"allow": Allow, "unmatched": Unmatched, "deny": Deny}
+	tests := []struct {
+		name   string
+		stages []string
+		want   string
+		stage  int
+	}{
+		{"all allowed", []string{"allow", "allow"}, "allow", 0},
+		{"deny wins at its stage", []string{"allow", "unmatched", "deny"}, "deny", 3},
+		{"first unmatched", []string{"allow", "unmatched", "unmatched"}, "unmatched", 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stages [][]string
+			for _, v := range tc.stages {
+				stages = append(stages, []string{v})
+			}
+			got, stage := EvaluateWithStage(stages, func(argv []string) (string, Verdict) {
+				return argv[0], verdicts[argv[0]]
+			})
+			if got != tc.want || stage != tc.stage {
+				t.Fatalf("EvaluateWithStage = %q, stage %d; want %q, stage %d", got, stage, tc.want, tc.stage)
+			}
+		})
+	}
+}

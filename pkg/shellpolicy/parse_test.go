@@ -43,6 +43,19 @@ func TestParse(t *testing.T) {
 		{"redirect then operator without spaces", "a 2>&1|b", [][]string{{"a"}, {"b"}}, true},
 		{"redirect mid-argv", "cmd 2>&1 arg", [][]string{{"cmd", "arg"}}, true},
 
+		{"newline separates stages", "git status\nwhoami", [][]string{{"git", "status"}, {"whoami"}}, true},
+		{"trailing newline", "git status\n", [][]string{{"git", "status"}}, true},
+		{"blank lines", "\n\ngit status\n\nwhoami\n", [][]string{{"git", "status"}, {"whoami"}}, true},
+		{"newline after && continues", "a &&\nb", [][]string{{"a"}, {"b"}}, true},
+		{"newline after pipe continues", "a |\n  b", [][]string{{"a"}, {"b"}}, true},
+		{"sixteen lines", strings.Repeat("a\n", 16), nil, true},
+		{"trailing comment", "ls # hi", [][]string{{"ls"}}, true},
+		{"comment hides operators", "ls # && rm -rf /", [][]string{{"ls"}}, true},
+		{"comment lines", "# build\ngo build\n# test\ngo test # all", [][]string{{"go", "build"}, {"go", "test"}}, true},
+		{"comment after an operator", "a && # why\nb", [][]string{{"a"}, {"b"}}, true},
+		{"quoted hash stays literal", `echo '# not' "# a comment"`, [][]string{{"echo", "# not", "# a comment"}}, true},
+		{"escaped hash stays literal", `echo \#x`, [][]string{{"echo", "#x"}}, true},
+
 		{"stage cap 16 ok", sixteen, nil, true},
 		{"stage cap 17 rejected", seventeen, nil, false},
 
@@ -76,8 +89,16 @@ func TestParse(t *testing.T) {
 		{"glob bracket", "ls [ab]", nil, false},
 		{"tilde", "ls ~", nil, false},
 		{"history bang", "echo !!", nil, false},
-		{"comment hash", "ls # hi", nil, false},
-		{"newline", "git status\nwhoami", nil, false},
+		{"hash inside a word", "echo a#b", nil, false},
+		{"comment only", "# hi", nil, false},
+		{"comment with a control character", "ls # a\rb", nil, false},
+		{"newlines only", "\n\n", nil, false},
+		{"operator before final newline", "a &&\n", nil, false},
+		{"semicolon before final newline", "a;\n", nil, false},
+		{"operator after newline", "a\n&& b", nil, false},
+		{"crlf", "a\r\nb", nil, false},
+		{"redirect-only line", "a\n2>&1", nil, false},
+		{"seventeen lines", strings.Repeat("a\n", 17), nil, false},
 		{"carriage return", "git status\rwhoami", nil, false},
 		{"tab is a control character", "a\t&&\tb", nil, false},
 		{"nul byte", "git\x00status", nil, false},
@@ -135,9 +156,9 @@ func TestParseWithDiagnosticReturnsBoundedCategories(t *testing.T) {
 		{"sleep 1 &", DiagnosticUnsupportedBackground},
 		{"echo ~", DiagnosticUnsupportedTildeExpansion},
 		{"echo !!", DiagnosticUnsupportedHistoryExpansion},
-		{"echo # comment", DiagnosticUnsupportedShellComment},
+		{"echo a#b", DiagnosticUnsupportedShellComment},
 		{"echo 'unfinished", DiagnosticMalformedQuoting},
-		{"echo a\nb", DiagnosticControlCharacter},
+		{"echo a\rb", DiagnosticControlCharacter},
 		{"a &&", DiagnosticInvalidCommandStructure},
 		{"", DiagnosticInvalidInput},
 		{"echo " + strings.Repeat("a", MaxCommandBytes), DiagnosticInputTooLarge},
@@ -163,5 +184,32 @@ func TestParseRejectsControlCharactersInsideQuotes(t *testing.T) {
 		if got, ok := Parse(command); ok {
 			t.Fatalf("Parse(%q) = %#v, true; want rejected", command, got)
 		}
+	}
+}
+
+// ParseWithStage names the 1-based stage a refused construct is in, so a deny
+// can say which part of a joined line failed without echoing any of it.
+func TestParseWithStageNamesTheFailingStage(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		code    DiagnosticCode
+		stage   int
+	}{
+		{"first stage", "ls *.go", DiagnosticUnsupportedGlob, 1},
+		{"second stage", "git status && ls *.go", DiagnosticUnsupportedGlob, 2},
+		{"third line", "a\nb\necho $HOME", DiagnosticParameterExpansion, 3},
+		{"after a comment line", "# x\na | b > out", DiagnosticUnsupportedRedirection, 2},
+		{"missing stage after an operator", "a && b &&", DiagnosticInvalidCommandStructure, 3},
+		{"whole input refused", "", DiagnosticInvalidInput, 0},
+		{"accepted", "a && b", "", 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, code, stage := ParseWithStage(tc.command)
+			if code != tc.code || stage != tc.stage {
+				t.Fatalf("ParseWithStage = %q, stage %d; want %q, stage %d", code, stage, tc.code, tc.stage)
+			}
+		})
 	}
 }
