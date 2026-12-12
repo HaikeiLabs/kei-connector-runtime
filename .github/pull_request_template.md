@@ -10,5 +10,5 @@
 
 - [ ] Tests cover the new behavior, including the failure path.
 - [ ] `gofmt -l .` prints nothing; `go build ./...`, `go vet ./...` and `go test -race ./...` pass.
-- [ ] Docs, `--help` text and CHANGELOG.md match the behavior.
+- [ ] Docs and `--help` text match the behavior, and a user-visible change has a fragment in `changes/`.
 - [ ] No secrets, tokens, internal hostnames or customer data in code, tests or commit messages.
