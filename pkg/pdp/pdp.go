@@ -55,6 +55,7 @@ type Decision struct {
 	Reason         string
 	ReasonCode     ReasonCode
 	SyntaxCode     string // bounded shellpolicy diagnostic; never contains command text
+	ShellStage     int    // 1-based stage of a shell line that decided a deny or unmatched; 0 otherwise
 	DenySource     string // runtime_state | registry | identity | policy
 	PolicyID       string
 	BundleVersion  int64
