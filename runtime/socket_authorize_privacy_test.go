@@ -92,3 +92,25 @@ func TestSocketAuthorizeResponseHidesEnrollmentFromUnauthenticatedCallers(t *tes
 		t.Fatalf("authenticated response omitted enrollment data: %s", authenticated)
 	}
 }
+
+// The stage and construct reach the record the collector ships: the spool line
+// decodes as a DecisionEvent whose policy_reason names them, without the
+// command.
+func TestShellDenyStageReachesTheShippedAuditRecord(t *testing.T) {
+	const command = "git status && ls private-marker*.go"
+	local := &LocalPDP{Sessions: pdp.NewSessions()}
+	line := local.decisionEventJSON(socketAuthorizeRequest{Tool: "shell", ShellCommand: command}, pdp.DefaultSession, pdp.Decision{
+		ReasonCode: pdp.ReasonUnsupportedShellSyntax, SyntaxCode: "unsupported_glob", ShellStage: 2,
+		Reason: "shell stage 2: unsupported_glob; use one command",
+	}, "")
+	var shipped DecisionEvent
+	if err := json.Unmarshal(line, &shipped); err != nil {
+		t.Fatal(err)
+	}
+	if shipped.PolicyReason == nil || !strings.HasPrefix(*shipped.PolicyReason, "shell stage 2: unsupported_glob") {
+		t.Fatalf("shipped policy_reason = %v; want the stage and construct", shipped.PolicyReason)
+	}
+	if strings.Contains(string(line), "private-marker") {
+		t.Fatalf("audit line echoed command text: %s", line)
+	}
+}
