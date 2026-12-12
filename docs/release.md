@@ -87,8 +87,15 @@ tar -xzf "$A" kei-proxy && ./kei-proxy version
 ### Update the changelog
 
 Each change since the last release left a fragment in
-[changes/](../changes/README.md). Collect the ones that shipped, starting from
-the released commit so a fragment merged since then waits for the next release:
+[changes/](../changes/README.md). The **Collect changelog** job moves the ones
+that shipped into `CHANGELOG.md`, pushes the result as
+`changelog/proxy-vX.Y.Z`, and links to the pull request form in the run
+summary. Open that pull request and merge it before you cut the next release.
+Until it merges, the fragments are still on `main` and the next release would
+collect them again.
+
+If the job failed, the release itself is still published. Make the same branch
+by hand:
 
 ```sh
 git fetch --tags origin
@@ -97,10 +104,6 @@ scripts/changelog.sh collect "$V"
 git add -A CHANGELOG.md changes
 git commit -m "docs(changelog): proxy-v$V"
 ```
-
-Push the branch, open a pull request, and merge it before you cut the next
-release. Until it merges, the fragments are still on `main` and the next
-release would collect them again.
 
 ### Ship it in kei-cli
 

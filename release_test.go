@@ -72,6 +72,11 @@ func TestRuntimeDaemonReleaseWorkflowStaticValidation(t *testing.T) {
 	if got := strings.Count(src, "runs-on: ubuntu-latest"); got != 2 {
 		t.Errorf("expected authorization and validate-tag to use GitHub-hosted runners, found %d", got)
 	}
+	for _, want := range []string{"collect-changelog:", `scripts/changelog.sh collect "$VERSION"`, `branch="changelog/proxy-v$VERSION"`} {
+		if !strings.Contains(src, want) {
+			t.Errorf("release workflow does not collect changelog fragments: missing %q", want)
+		}
+	}
 	if strings.Contains(src, "push:\n    tags:") {
 		t.Error("release workflow must be manual-dispatch only so its runner can be restricted to main")
 	}

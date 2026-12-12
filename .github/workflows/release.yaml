@@ -287,6 +287,46 @@ jobs:
             --content-type "text/plain" \
             --cache-control "no-cache"
 
+  # Moves the changelog fragments this release shipped into CHANGELOG.md. main
+  # takes changes only through pull requests, so this pushes a branch for a
+  # maintainer to open one from. Nothing depends on this job: the release is
+  # already published, and a failure here must not look like a failed release.
+  collect-changelog:
+    name: Collect changelog
+    needs: [release, validate-tag]
+    if: success()
+    runs-on: kei-docker-ci
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the released commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Push the changelog branch
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="changelog/proxy-v$VERSION"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/changelog.sh collect "$VERSION"
+          git add -A CHANGELOG.md changes
+          if git diff --cached --quiet; then
+            echo "No changelog fragments in this release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch already exists; leaving it as it is."
+          else
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "docs(changelog): proxy-v$VERSION"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          echo "Open the changelog pull request: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1" >> "$GITHUB_STEP_SUMMARY"
+
   prepare-release-notes:
     name: Prepare release notes
     needs: [release, validate-tag]
