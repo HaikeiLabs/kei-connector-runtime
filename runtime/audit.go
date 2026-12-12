@@ -78,6 +78,11 @@ type DecisionEvent struct {
 	// reject them.
 	ConnectorID         *string `json:"connector_id,omitempty"`
 	ConnectorCapability *string `json:"connector_capability,omitempty"`
+	// ArgsCiphertext is a shell command's arguments, age-encrypted to the
+	// organization's audit keys and base64 encoded. RecipientKeyIDs are those
+	// keys. Kei cannot decrypt it (ADR-030); it is passed through untouched.
+	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
