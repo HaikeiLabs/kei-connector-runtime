@@ -1,9 +1,11 @@
 package connectorruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,27 +127,31 @@ func TestSyncToolsSendsPUTAndParsesResponse(t *testing.T) {
 		if got := r.Header.Get("Content-Type"); got != "application/json" {
 			t.Fatalf("Content-Type = %q", got)
 		}
-		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v3+json" {
-			t.Fatalf("Accept = %q, want v2 media type", got)
+		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v4+json" {
+			t.Fatalf("Accept = %q, want v4 media type", got)
 		}
 		var body ToolManifest
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if len(body.Tools) != 1 || body.Tools[0].Name != "test.tool" {
+		if body.Schema != ToolManifestSchemaV4 || body.SyncMode != nil {
+			t.Fatalf("body = %+v, want schema v4 without sync_mode", body)
+		}
+		if len(body.Tools) != 1 || body.Tools[0].Name != "test.tool" || body.Tools[0].Route.HarnessExecutor == nil {
 			t.Fatalf("unexpected body: %+v", body)
 		}
 		routes["PUT /api/v1/runtime/tools"]++
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(ToolManifestProtocolHeader, ToolManifestSchemaV3)
-		w.Header().Set(ToolManifestSupportedHeader, ToolManifestSchemaV3)
+		w.Header().Set(ToolManifestProtocolHeader, ToolManifestSchemaV4)
+		w.Header().Set(ToolManifestSupportedHeader, ToolManifestSchemaV4)
 		json.NewEncoder(w).Encode(ToolSyncResponse{Added: 1, Unchanged: 1})
 	}))
 	defer server.Close()
 
 	client := NewRuntimeClient(server.URL, time.Second)
+	// A v3 harness_executor registration still succeeds and arrives as v4.
 	manifest := &ToolManifest{Schema: ToolManifestSchemaV3, Tools: []ToolDefinition{
-		{Name: "test.tool", Source: "test", RequiredCapabilities: []string{"r"}, ResourceTypes: []KeiResourceType{{Type: "r"}}, OperationClass: "read"},
+		{Name: "test.tool", Service: "test", Source: "test", OperationClass: "read", Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "test", Registration: "test.tool"}}},
 	}}
 	if err := client.SyncTools(context.Background(), "test-token", manifest); err != nil {
 		t.Fatal(err)
@@ -155,12 +161,12 @@ func TestSyncToolsSendsPUTAndParsesResponse(t *testing.T) {
 	}
 }
 
-func TestSyncToolsV3RequiresExplicitProtocolAcknowledgment(t *testing.T) {
+func TestSyncToolsUpgradedV3RequiresExplicitProtocolAcknowledgment(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v3+json" {
-			t.Fatalf("Accept = %q, want v3 media type", got)
+		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v4+json" {
+			t.Fatalf("Accept = %q, want v4 media type", got)
 		}
-		w.WriteHeader(http.StatusOK) // legacy endpoint did not negotiate v3
+		w.WriteHeader(http.StatusOK) // endpoint did not acknowledge the protocol
 	}))
 	defer server.Close()
 	client := NewRuntimeClient(server.URL, time.Second)
@@ -169,14 +175,14 @@ func TestSyncToolsV3RequiresExplicitProtocolAcknowledgment(t *testing.T) {
 		Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "harness", Registration: "echo"}},
 	}}}
 	if err := client.SyncTools(context.Background(), "test-token", manifest); err == nil || !strings.Contains(err.Error(), "not explicitly negotiated") {
-		t.Fatalf("SyncTools error = %v, want missing-v3-ack failure", err)
+		t.Fatalf("SyncTools error = %v, want missing-ack failure", err)
 	}
 }
 
-func TestSyncToolsAcceptsNegotiatedV3(t *testing.T) {
+func TestSyncToolsRejectsV3Acknowledgment(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v3+json" {
-			t.Fatalf("Accept = %q", got)
+		if got := r.Header.Get("Accept"); got != "application/json, application/vnd.kei.tool-manifest.v4+json" {
+			t.Fatalf("Accept = %q, want v4 media type", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(ToolManifestProtocolHeader, ToolManifestSchemaV3)
@@ -189,8 +195,86 @@ func TestSyncToolsAcceptsNegotiatedV3(t *testing.T) {
 		Name: "local.echo", Service: "harness", Source: "local", OperationClass: "write",
 		Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "harness", Registration: "echo"}},
 	}}}
-	if err := client.SyncTools(context.Background(), "test-token", manifest); err != nil {
-		t.Fatalf("negotiated v3 sync: %v", err)
+	if err := client.SyncTools(context.Background(), "test-token", manifest); err == nil || !strings.Contains(err.Error(), "acknowledgment mismatch") {
+		t.Fatalf("SyncTools error = %v, want v3 acknowledgment mismatch", err)
+	}
+}
+
+func TestSyncToolsV3ConnectorRouteIsClientSideSyncError(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := NewRuntimeClient(server.URL, time.Second)
+	manifest := &ToolManifest{Schema: ToolManifestSchemaV3, Tools: []ToolDefinition{{
+		Name: "github.get_issue", Service: "github", Source: "github", OperationClass: "read",
+		RequiredCapabilities: []string{"issue.read"},
+		ResourceTypes:        []KeiResourceType{{Type: "issue", ParentType: "repository"}},
+		Route:                &ToolRoute{ConnectorBinding: &ConnectorBindingRoute{AgentID: "agent-1", ConnectorID: "connector-1"}},
+	}}}
+	err := client.SyncTools(context.Background(), "test-token", manifest)
+	if err == nil {
+		t.Fatal("expected the v3 connector route to fail the sync")
+	}
+	var syncErr *ToolSyncError
+	if !as(err, &syncErr) || syncErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("error = %T %v, want ToolSyncError with HTTP 400", err, err)
+	}
+	for _, want := range []string{"github.get_issue", ToolManifestSchemaV4, "plan"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want containing %q", err.Error(), want)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("catalog requests = %d, want 0 (the upgrade fails before any request)", requests)
+	}
+}
+
+func TestSyncToolsLogsDeprecatedV3Upgrade(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(ToolManifestProtocolHeader, ToolManifestSchemaV4)
+		w.Header().Set(ToolManifestSupportedHeader, ToolManifestSchemaV4)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	client := NewRuntimeClient(server.URL, time.Second)
+	v3 := &ToolManifest{Schema: ToolManifestSchemaV3, Tools: []ToolDefinition{{
+		Name: "local.echo", Service: "harness", Source: "local", OperationClass: "write",
+		Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "harness", Registration: "echo"}},
+	}}}
+	if err := client.SyncTools(context.Background(), "test-token", v3); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "upgraded"); n != 1 {
+		t.Fatalf("deprecated-v3 log lines = %d, want 1: %q", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "v3") || !strings.Contains(logs.String(), "v4") {
+		t.Fatalf("log line should name both schemas: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "test-token") || strings.Contains(logs.String(), "local.echo") {
+		t.Fatalf("log line must not carry the token or tool names: %q", logs.String())
+	}
+
+	logs.Reset()
+	v4 := &ToolManifest{Schema: ToolManifestSchemaV4, Tools: []ToolDefinition{{
+		Name: "local.echo", Service: "harness", Source: "local", OperationClass: "write",
+		Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "harness", Registration: "echo"}},
+	}}}
+	if err := client.SyncTools(context.Background(), "test-token", v4); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("v4 sync must not log an upgrade: %q", logs.String())
 	}
 }
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed: tool registrations reach the catalog as v4
+
+kei-proxy now sends every tool registration to the catalog as
+`kei.tool-manifest/v4`. A v3 manifest from an older harness is upgraded before
+it is sent and logged as deprecated. A v3 tool with a `connector_binding` route
+cannot be upgraded, because v4 requires a plan that v3 does not carry: such a
+registration is refused with a client error, and the tool must be registered
+with `kei.tool-manifest/v4` and a plan. The `kei-proxy harness tools sync`
+discovery manifest is v4 as well.
+
 ### Fixed: `subject_source` now reaches Kei
 
 `collector` and `serve` dropped `subject_source` before sending decision

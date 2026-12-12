@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -250,7 +251,14 @@ func (c *runtimeClient) syncTools(ctx context.Context, token string, manifest *T
 	if manifest == nil || toolManifestMediaType(manifest.Schema) == "" {
 		return nil, fmt.Errorf("unsupported tool manifest protocol")
 	}
-	body, err := json.Marshal(manifest)
+	upgraded, err := upgradeToolManifestToV4(manifest)
+	if err != nil {
+		return nil, &ToolSyncError{StatusCode: http.StatusBadRequest, Message: err.Error()}
+	}
+	if manifest.Schema == ToolManifestSchemaV3 {
+		slog.Warn("deprecated v3 tool manifest received; upgraded to v4 for catalog sync")
+	}
+	body, err := json.Marshal(upgraded)
 	if err != nil {
 		return nil, fmt.Errorf("encode tool manifest: %w", err)
 	}
@@ -260,7 +268,7 @@ func (c *runtimeClient) syncTools(ctx context.Context, token string, manifest *T
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, "+toolManifestMediaType(manifest.Schema))
+	req.Header.Set("Accept", "application/json, "+toolManifestMediaType(upgraded.Schema))
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tool sync request failed: %w", err)
@@ -286,17 +294,17 @@ func (c *runtimeClient) syncTools(ctx context.Context, token string, manifest *T
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
 	}
 	ack := response.Header.Get(ToolManifestProtocolHeader)
-	if ack != "" && ack != manifest.Schema {
+	if ack != "" && ack != upgraded.Schema {
 		return nil, fmt.Errorf("tool sync protocol acknowledgment mismatch")
 	}
 	supportedHeader := response.Header.Get(ToolManifestSupportedHeader)
-	if supportedHeader != "" && !containsManifestSchema(supportedHeader, manifest.Schema) {
+	if supportedHeader != "" && !containsManifestSchema(supportedHeader, upgraded.Schema) {
 		return nil, fmt.Errorf("tool sync protocol is not in the catalog's supported schemas")
 	}
-	if supportedHeader != "" && (ack != manifest.Schema || response.Header.Get("Content-Type") != "application/json") {
+	if supportedHeader != "" && (ack != upgraded.Schema || response.Header.Get("Content-Type") != "application/json") {
 		return nil, fmt.Errorf("tool sync protocol was advertised but not explicitly selected")
 	}
-	if ack != manifest.Schema || !containsManifestSchema(supportedHeader, manifest.Schema) || response.Header.Get("Content-Type") != "application/json" {
+	if ack != upgraded.Schema || !containsManifestSchema(supportedHeader, upgraded.Schema) || response.Header.Get("Content-Type") != "application/json" {
 		return nil, fmt.Errorf("tool sync protocol was not explicitly negotiated")
 	}
 	if !readCounts {

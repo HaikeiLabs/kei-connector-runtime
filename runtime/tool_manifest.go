@@ -210,6 +210,33 @@ func validateToolRoute(td ToolDefinition, prefix string) error {
 	return nil
 }
 
+// upgradeToolManifestToV4 returns the manifest to send to the catalog. A v4
+// manifest passes through unchanged. A v3 manifest is copied with the v4
+// schema and no sync_mode (the catalog default, replace, matches what v3
+// sync did). A v3 tool with a connector_binding route cannot be upgraded
+// because v4 requires a plan that v3 does not carry.
+func upgradeToolManifestToV4(m *ToolManifest) (*ToolManifest, error) {
+	if m == nil {
+		return nil, fmt.Errorf("tool manifest is nil")
+	}
+	switch m.Schema {
+	case ToolManifestSchemaV4:
+		return m, nil
+	case ToolManifestSchemaV3:
+	default:
+		return nil, fmt.Errorf("unsupported manifest schema: supported %s and %s, received %q", ToolManifestSchemaV3, ToolManifestSchemaV4, m.Schema)
+	}
+	upgraded := *m
+	upgraded.Schema = ToolManifestSchemaV4
+	upgraded.SyncMode = nil
+	for _, td := range upgraded.Tools {
+		if td.Route != nil && td.Route.ConnectorBinding != nil {
+			return nil, fmt.Errorf("tool %q uses a connector_binding route, which v3 cannot upgrade; register it with %s and a plan", td.Name, ToolManifestSchemaV4)
+		}
+	}
+	return &upgraded, nil
+}
+
 // LoadToolManifest reads and strictly validates a v3 or v4 tool manifest.
 func LoadToolManifest(path string) (*ToolManifest, error) {
 	data, err := os.ReadFile(path)

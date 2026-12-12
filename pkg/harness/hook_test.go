@@ -33,9 +33,9 @@ func TestClaudeHookReportsDigestWithoutDecisionOrArguments(t *testing.T) {
 	}
 }
 
-func TestManifestFromDiscoveryUsesV3HarnessRoutes(t *testing.T) {
+func TestManifestFromDiscoveryUsesV4HarnessRoutes(t *testing.T) {
 	m := ManifestFromDiscovery(Discovery{BuiltIns: []Tool{{Name: "codex.read", Service: "harness", Source: "codex", Executor: "codex", Registration: "codex.read", OperationClass: "read"}}, MCP: []Tool{{Name: "codex.mcp.linear.create_issue", Service: "harness", Source: "mcp", Executor: "codex", Registration: "mcp:linear.create_issue", OperationClass: "write"}}})
-	if m.Schema != "kei.tool-manifest/v3" || len(m.Tools) != 2 {
+	if m.Schema != "kei.tool-manifest/v4" || len(m.Tools) != 2 {
 		t.Fatalf("manifest = %#v", m)
 	}
 	for _, tool := range m.Tools {
