@@ -14,6 +14,16 @@ Permits, denies, and unmatched requests are all covered.
 any form. Without an active key nothing changes: the record carries the digest
 only, and the command is never stored in plaintext.
 
+### Fixed: `subject_source` now reaches Kei
+
+`collector` and `serve` dropped `subject_source` before sending decision
+records, so Kei recorded how every user was identified as unknown. They now send
+it. Records sent before the upgrade are not corrected.
+
+A self-hosted control plane must accept the field (kei-policy-catalog migration
+217) before you upgrade. An older one rejects every decision record that carries
+it, and the collector drops rejected records.
+
 ### Added: decision records say how their user was identified
 
 `collector` and `serve` now send `subject_source` with decision records. It

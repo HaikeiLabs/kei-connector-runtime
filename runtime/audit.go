@@ -83,6 +83,10 @@ type DecisionEvent struct {
 	// keys. Kei cannot decrypt it (ADR-030); it is passed through untouched.
 	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
+	// SubjectSource is how InvokingSubject was bound (pdp.SubjectSourceFor).
+	// Empty means unknown. Catalogs before migration 217 reject the field, so
+	// the catalog must accept it before a runtime that sends it is deployed.
+	SubjectSource string `json:"subject_source,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
