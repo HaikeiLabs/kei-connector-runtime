@@ -2,15 +2,35 @@
 
 ## Unreleased
 
-### Changed: tool registrations reach the catalog as v4
+### Changed: shell denies name the failing stage and construct
 
-kei-proxy now sends every tool registration to the catalog as
-`kei.tool-manifest/v4`. A v3 manifest from an older harness is upgraded before
-it is sent and logged as deprecated. A v3 tool with a `connector_binding` route
-cannot be upgraded, because v4 requires a plan that v3 does not carry: such a
-registration is refused with a client error, and the tool must be registered
-with `kei.tool-manifest/v4` and a plan. The `kei-proxy harness tools sync`
-discovery manifest is v4 as well.
+A shell deny's reason, which the audit record keeps as `policy_reason`, now
+starts with the stage that decided it, and with the refused construct for
+unsupported syntax. Examples:
+
+- `shell stage 2: unsupported_glob; use one command, or commands joined with ...`
+- `shell stage 2: policy denied`
+
+Before, a refused line carried only the generic message, so the console could
+not say which part of a joined command failed or why. The stage is a number
+and the construct is a fixed code: no command text is added. `pdp.Decision`
+gains `ShellStage`, and `shellpolicy` gains `ParseWithStage` and
+`EvaluateWithStage`. The generic message now lists newlines as a separator.
+
+### Changed: newlines and trailing comments in shell commands
+
+The shell parser now accepts two shapes that agents write often. Before, both
+were denied as `unsupported_shell_syntax`.
+
+- An unquoted newline separates commands like `;`. Each line is checked as its
+  own stage. Blank lines are ignored, and a newline after `&&`, `||`, `;` or
+  `|` continues the line.
+- A `#` that starts an unquoted word begins a comment to the end of the line,
+  as in the shell. Nothing after it runs, so it is dropped before the check.
+
+Everything else stays denied: a newline inside quotes, tabs, carriage
+returns, a backslash before a newline, a `#` inside a word (`a#b`), a line
+holding only a redirect, and every construct denied before.
 
 ### Added: shell commands are audited, encrypted to your own key
 
@@ -309,3 +329,13 @@ Before upgrading, remove `ABAC_URL`, `ABAC_API_SECRET`, `OIDC_BRIDGE_URL` and
 `OIDC_BRIDGE_SECRET` from runtime deployments. Make sure each runtime,
 including a standalone `collector`, has `KEI_RUNTIME_TOKEN` and
 `KEI_RUNTIME_CONTROL_PLANE_URL`.
+
+### Changed: tool registrations reach the catalog as v4
+
+kei-proxy now sends every tool registration to the catalog as
+`kei.tool-manifest/v4`. A v3 manifest from an older harness is upgraded before
+it is sent and logged as deprecated. A v3 tool with a `connector_binding` route
+cannot be upgraded, because v4 requires a plan that v3 does not carry: such a
+registration is refused with a client error, and the tool must be registered
+with `kei.tool-manifest/v4` and a plan. The `kei-proxy harness tools sync`
+discovery manifest is v4 as well.

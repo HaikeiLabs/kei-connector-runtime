@@ -3,6 +3,7 @@ package pdp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -244,8 +245,59 @@ func TestAuthorizeShellUnsupportedSyntaxReasonSaysWhatIsSupported(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "use one command, or commands joined with && || ; |; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
-	if d.Allow || d.ReasonCode != ReasonUnsupportedShellSyntax || d.SyntaxCode != "unsupported_redirection" || d.Reason != want {
+	want := "shell stage 1: unsupported_redirection; use one command, or commands joined with && || ; | or newlines; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
+	if d.Allow || d.ReasonCode != ReasonUnsupportedShellSyntax || d.SyntaxCode != "unsupported_redirection" || d.ShellStage != 1 || d.Reason != want {
 		t.Fatalf("decision=%+v; want reason %q", d, want)
+	}
+}
+
+// A shell deny names the stage that decided it and, for refused syntax, the
+// construct, so the audit record says more than the generic message. It never
+// carries command text.
+func TestAuthorizeShellDenyNamesTheFailingStage(t *testing.T) {
+	policybundle.SetV2SchemaValidator(func([]byte) error { return nil })
+	t.Cleanup(func() { policybundle.SetV2SchemaValidator(nil) })
+	now := time.Now().UTC()
+	policies := []map[string]any{
+		shellPolicy("p-cd", "user:u-alice", "shell:cd", "permit", 10, nil),
+		shellPolicy("d-rm", "user:u-alice", "shell:rm -rf", "deny", 10, nil),
+	}
+	tests := []struct {
+		name, command, reasonPrefix string
+		stage                       int
+		allow                       bool
+	}{
+		{"policy deny at stage 2", "cd x && rm -rf y", "shell stage 2: ", 2, false},
+		{"unmatched at stage 2", "cd x\nwhoami", "shell stage 2: ", 2, false},
+		{"syntax at stage 2", "cd x && ls *.go", "shell stage 2: unsupported_glob; use one command", 2, false},
+		{"allowed line names no stage", "cd x && cd y", "", 0, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := NewSessions()
+			sessionID, err := sessions.Create(Subject{UserID: "u-alice", Source: "discord", ExternalID: "discord-alice", Status: StatusLinked})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, _ := newTestEvaluator(t, now, shellV2Bundle(t, now, []map[string]any{linkedIdentity("engineering")}, policies), sessions)
+			d, err := e.AuthorizeShell(context.Background(), sessionID, tc.command, testAgent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Allow != tc.allow || d.ShellStage != tc.stage {
+				t.Fatalf("decision=%+v; want allow=%v stage=%d", d, tc.allow, tc.stage)
+			}
+			if tc.reasonPrefix != "" && !strings.HasPrefix(d.Reason, tc.reasonPrefix) {
+				t.Fatalf("reason=%q; want prefix %q", d.Reason, tc.reasonPrefix)
+			}
+			if tc.allow && strings.HasPrefix(d.Reason, "shell stage") {
+				t.Fatalf("allowed reason=%q names a stage", d.Reason)
+			}
+			for _, text := range []string{"rm -rf y", "whoami", "*.go"} {
+				if strings.Contains(d.Reason, text) {
+					t.Fatalf("reason %q echoes command text %q", d.Reason, text)
+				}
+			}
+		})
 	}
 }
