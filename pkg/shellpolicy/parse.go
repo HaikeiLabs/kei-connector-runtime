@@ -77,7 +77,10 @@ const (
 	DiagnosticInvalidCommandStructure     DiagnosticCode = "invalid_command_structure"
 )
 
-// Parse tokenizes a command into stages split on unquoted && || ; |.
+// Parse tokenizes a command into stages split on unquoted && || ; | and
+// newlines. Blank lines are ignored, and a newline after an operator continues
+// the line. A # that starts an unquoted word begins a comment to the end of
+// the line, as in the shell, so nothing after it runs.
 // Words follow shell quoting: single quotes are literal, double quotes reject
 // $ ` and backslash, a backslash escapes one character. The only redirects
 // accepted (and dropped from argv) are 2>&1 and >, 1>, 2> to /dev/null.
@@ -104,6 +107,10 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 		word    strings.Builder
 		started bool // a word is open, possibly empty (e.g. "")
 		literal bool // the open word held a quote or escape, so it is never a redirect fd
+		// pendingOp: the last stage ended at an operator, so another stage
+		// must follow. redirected: the open stage has a redirect, so it must
+		// also have a command.
+		pendingOp, redirected bool
 	)
 	flushWord := func() {
 		if started {
@@ -119,6 +126,7 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 		}
 		stages = append(stages, argv)
 		argv = nil
+		pendingOp, redirected = false, false
 		return true
 	}
 	// boundary reports whether a redirect may end before runes[j].
@@ -127,6 +135,19 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 	}
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
+		if r == '\n' {
+			// A newline ends a stage like ;. An empty line, or one after an
+			// operator, adds nothing.
+			flushWord()
+			if len(argv) > 0 {
+				if !endStage() {
+					return nil, DiagnosticInvalidCommandStructure
+				}
+			} else if redirected {
+				return nil, DiagnosticInvalidCommandStructure
+			}
+			continue
+		}
 		if unicode.IsControl(r) {
 			return nil, DiagnosticControlCharacter
 		}
@@ -175,6 +196,7 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 			if !endStage() {
 				return nil, DiagnosticInvalidCommandStructure
 			}
+			pendingOp = true
 		case '|':
 			if i+1 < len(runes) && runes[i+1] == '|' {
 				i++
@@ -182,6 +204,7 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 			if !endStage() {
 				return nil, DiagnosticInvalidCommandStructure
 			}
+			pendingOp = true
 		case '&':
 			// Only && joins stages; a lone & backgrounds, &> redirects.
 			if i+1 >= len(runes) || runes[i+1] != '&' {
@@ -194,6 +217,7 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 			if !endStage() {
 				return nil, DiagnosticInvalidCommandStructure
 			}
+			pendingOp = true
 		case '>':
 			fd := word.String()
 			if started && (literal || (fd != "1" && fd != "2")) {
@@ -219,6 +243,7 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 			}
 			word.Reset()
 			started, literal = false, false
+			redirected = true
 		case '<':
 			return nil, DiagnosticUnsupportedRedirection
 		case '$', '`':
@@ -232,11 +257,26 @@ func ParseWithDiagnostic(command string) ([][]string, DiagnosticCode) {
 		case '!':
 			return nil, DiagnosticUnsupportedHistoryExpansion
 		case '#':
-			return nil, DiagnosticUnsupportedShellComment
+			// Only a # that starts a word begins a comment; inside a word
+			// (a#b) it is refused rather than guessed.
+			if started {
+				return nil, DiagnosticUnsupportedShellComment
+			}
+			for i+1 < len(runes) && runes[i+1] != '\n' {
+				i++
+				if unicode.IsControl(runes[i]) {
+					return nil, DiagnosticControlCharacter
+				}
+			}
 		default:
 			word.WriteRune(r)
 			started = true
 		}
+	}
+	flushWord()
+	if len(argv) == 0 && len(stages) > 0 && !pendingOp && !redirected {
+		// The input ended after a newline or a comment.
+		return stages, ""
 	}
 	if !endStage() {
 		return nil, DiagnosticInvalidCommandStructure

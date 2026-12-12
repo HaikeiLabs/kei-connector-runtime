@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed: newlines and trailing comments in shell commands
+
+The shell parser now accepts two shapes that agents write often. Before, both
+were denied as `unsupported_shell_syntax`.
+
+- An unquoted newline separates commands like `;`. Each line is checked as its
+  own stage. Blank lines are ignored, and a newline after `&&`, `||`, `;` or
+  `|` continues the line.
+- A `#` that starts an unquoted word begins a comment to the end of the line,
+  as in the shell. Nothing after it runs, so it is dropped before the check.
+
+Everything else stays denied: a newline inside quotes, tabs, carriage
+returns, a backslash before a newline, a `#` inside a word (`a#b`), a line
+holding only a redirect, and every construct denied before.
+
 ### Added: decision records say how their user was identified
 
 `collector` and `serve` now send `subject_source` with decision records. It
