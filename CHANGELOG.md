@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed: backslashes inside double quotes
+
+A backslash inside double quotes is no longer denied as `malformed_quoting`.
+As in the shell, it escapes only `$`, a backtick, `"` and another backslash.
+Before any other character it stays literal, so a regex such as
+`grep "a\|b"` is checked with the argument `a\|b`. An escaped `$` or backtick
+is literal text, not an expansion. A backslash before a newline inside double
+quotes stays denied. Unquoted globs, `~` and expansions stay denied, and glob
+characters inside quotes stay literal, as before.
+
 ### Changed: shell denies name the failing stage and construct
 
 A shell deny's reason, which the audit record keeps as `policy_reason`, now
