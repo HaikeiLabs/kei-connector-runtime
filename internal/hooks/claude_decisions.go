@@ -23,11 +23,23 @@ type pendingCall struct {
 	ArgsDigest string `json:"args_digest"`
 	// DigestKeyID is the key ArgsDigest was computed under; empty for a
 	// plain sha256 digest and for calls stored before it was recorded.
-	DigestKeyID string    `json:"digest_key_id,omitempty"`
-	Asked       bool      `json:"asked"`
-	Executed    bool      `json:"executed"`
-	Decided     bool      `json:"decided"`
-	CreatedAt   time.Time `json:"created_at"`
+	DigestKeyID string `json:"digest_key_id,omitempty"`
+	// ArgsCiphertext is the args encrypted to the organization's audit keys,
+	// RecipientKeyIDs, for the record that closes the call. Plaintext args are
+	// never stored. Both are dropped once the call is decided (decide).
+	ArgsCiphertext  string    `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs []string  `json:"recipient_key_ids,omitempty"`
+	Asked           bool      `json:"asked"`
+	Executed        bool      `json:"executed"`
+	Decided         bool      `json:"decided"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// decide marks the call decided. No later record is built from it, and the
+// state file is rewritten on every hook call, so its ciphertext goes.
+func (pc *pendingCall) decide() {
+	pc.Decided = true
+	pc.ArgsCiphertext, pc.RecipientKeyIDs = "", nil
 }
 
 type claudeSessionCalls struct {
@@ -225,7 +237,7 @@ func (s *ClaudeDecisionStore) MarkDenied(sessionID string, idx int) error {
 			return fmt.Errorf("call index %d out of range", idx)
 		}
 		sess.Calls[idx].Asked = true
-		sess.Calls[idx].Decided = true
+		sess.Calls[idx].decide()
 		return nil
 	})
 }
@@ -239,7 +251,7 @@ func (s *ClaudeDecisionStore) MarkDecided(sessionID string, idx int) error {
 		if idx < 0 || idx >= len(sess.Calls) {
 			return fmt.Errorf("call index %d out of range", idx)
 		}
-		sess.Calls[idx].Decided = true
+		sess.Calls[idx].decide()
 		return nil
 	})
 }
@@ -436,11 +448,13 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 	if store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir); err == nil {
 		closeStaleSessions(store, ctx, cfg)
 		_ = store.Add(in.SessionID, pendingCall{
-			ToolUseID:   in.ToolUseID,
-			ToolName:    ctx.tool,
-			ArgsDigest:  ctx.argsDigest,
-			DigestKeyID: ctx.digestKeyID,
-			CreatedAt:   time.Now().UTC(),
+			ToolUseID:       in.ToolUseID,
+			ToolName:        ctx.tool,
+			ArgsDigest:      ctx.argsDigest,
+			DigestKeyID:     ctx.digestKeyID,
+			ArgsCiphertext:  ctx.argsCiphertext,
+			RecipientKeyIDs: ctx.recipientKeyIDs,
+			CreatedAt:       time.Now().UTC(),
 		})
 	}
 	writeEvent(ctx, "pre", "unknown", in.ToolUseID, false, cfg)
@@ -575,15 +589,14 @@ func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claud
 
 // pendingCallContext describes a call closed by a later event (Stop,
 // SessionEnd, or a stale-session sweep). That event carries no tool_name or
-// tool_input of its own, so the tool and args digest come from the stored
-// call; the closing event's argv0 and ciphertext describe nothing and are
-// dropped.
+// tool_input of its own, so the tool, args digest and ciphertext come from the
+// stored call; the closing event's argv0 describes nothing and is dropped.
 func pendingCallContext(ctx claudeEventContext, pc pendingCall) claudeEventContext {
 	ctx.tool = pc.ToolName
 	ctx.argsDigest = pc.ArgsDigest
 	ctx.digestKeyID = pc.DigestKeyID
 	ctx.argv0 = ""
-	ctx.argsCiphertext = ""
-	ctx.recipientKeyIDs = nil
+	ctx.argsCiphertext = pc.ArgsCiphertext
+	ctx.recipientKeyIDs = pc.RecipientKeyIDs
 	return ctx
 }

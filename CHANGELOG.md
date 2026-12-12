@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed: denied Claude Code calls keep their encrypted arguments
+
+When your organization has an active audit encryption key, the audit record of
+a Claude Code call that was denied, or asked and never run, now carries the
+call's encrypted arguments. Before, only the earlier `pre` record had them, so
+the deny itself could not be decrypted. `kei-proxy hook` keeps the ciphertext in
+its owner-only state file until the call is decided. Plaintext arguments are
+never stored.
+
 ### Added: decision records say how their user was identified
 
 `collector` and `serve` now send `subject_source` with decision records. It
