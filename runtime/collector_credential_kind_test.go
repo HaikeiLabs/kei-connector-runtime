@@ -130,7 +130,8 @@ var catalogFieldsBeforeCredentialKind = map[string]bool{
 }
 
 // A decision that names no connector sends only fields an older catalog
-// accepts. One that names a connector adds only the connector fields.
+// accepts, plus subject_source, which needs catalog migration 217. One that
+// names a connector adds only the connector fields.
 func TestCollectorDecisionWithoutCredentialKeepsOlderCatalogFields(t *testing.T) {
 	l := &LocalPDP{Sessions: pdp.NewSessions()}
 	digest := "sha256:abc"
@@ -153,7 +154,7 @@ func TestCollectorDecisionWithoutCredentialKeepsOlderCatalogFields(t *testing.T)
 	} {
 		for k := range flushBody(t, []DecisionEvent{tc.event})[0] {
 			connectorField := k == "connector_id" || k == "connector_capability"
-			if !catalogFieldsBeforeCredentialKind[k] && !(tc.connector && connectorField) {
+			if !catalogFieldsBeforeCredentialKind[k] && k != "subject_source" && !(tc.connector && connectorField) {
 				t.Errorf("%s: flush body carries %s, which an older catalog rejects", name, k)
 			}
 		}
