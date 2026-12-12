@@ -186,3 +186,30 @@ func TestParseRejectsControlCharactersInsideQuotes(t *testing.T) {
 		}
 	}
 }
+
+// ParseWithStage names the 1-based stage a refused construct is in, so a deny
+// can say which part of a joined line failed without echoing any of it.
+func TestParseWithStageNamesTheFailingStage(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		code    DiagnosticCode
+		stage   int
+	}{
+		{"first stage", "ls *.go", DiagnosticUnsupportedGlob, 1},
+		{"second stage", "git status && ls *.go", DiagnosticUnsupportedGlob, 2},
+		{"third line", "a\nb\necho $HOME", DiagnosticParameterExpansion, 3},
+		{"after a comment line", "# x\na | b > out", DiagnosticUnsupportedRedirection, 2},
+		{"missing stage after an operator", "a && b &&", DiagnosticInvalidCommandStructure, 3},
+		{"whole input refused", "", DiagnosticInvalidInput, 0},
+		{"accepted", "a && b", "", 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, code, stage := ParseWithStage(tc.command)
+			if code != tc.code || stage != tc.stage {
+				t.Fatalf("ParseWithStage = %q, stage %d; want %q, stage %d", code, stage, tc.code, tc.stage)
+			}
+		})
+	}
+}

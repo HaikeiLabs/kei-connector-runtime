@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed: shell denies name the failing stage and construct
+
+A shell deny's reason, which the audit record keeps as `policy_reason`, now
+starts with the stage that decided it, and with the refused construct for
+unsupported syntax. Examples:
+
+- `shell stage 2: unsupported_glob; use one command, or commands joined with ...`
+- `shell stage 2: policy denied`
+
+Before, a refused line carried only the generic message, so the console could
+not say which part of a joined command failed or why. The stage is a number
+and the construct is a fixed code: no command text is added. `pdp.Decision`
+gains `ShellStage`, and `shellpolicy` gains `ParseWithStage` and
+`EvaluateWithStage`. The generic message now lists newlines as a separator.
+
 ### Changed: newlines and trailing comments in shell commands
 
 The shell parser now accepts two shapes that agents write often. Before, both

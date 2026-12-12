@@ -2,6 +2,7 @@ package pdp
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/shellpolicy"
@@ -32,11 +33,11 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 	if agentID == "" {
 		return decisionWithSubject(Decision{ReasonCode: ReasonAgentNotAssigned, DenySource: "registry", Reason: "the trusted default agent is unavailable"}, current), nil
 	}
-	stages, syntaxCode := shellpolicy.ParseWithDiagnostic(command)
+	stages, syntaxCode, syntaxStage := shellpolicy.ParseWithStage(command)
 	if syntaxCode != "" {
 		return decisionWithSubject(Decision{
-			ReasonCode: ReasonUnsupportedShellSyntax, SyntaxCode: string(syntaxCode),
-			DenySource: "policy", Reason: unsupportedShellReason,
+			ReasonCode: ReasonUnsupportedShellSyntax, SyntaxCode: string(syntaxCode), ShellStage: syntaxStage,
+			DenySource: "policy", Reason: stageReason(syntaxStage, string(syntaxCode)+"; "+unsupportedShellReason),
 		}, current), nil
 	}
 	v, state, err := e.check()
@@ -45,7 +46,7 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 	}
 	subject := sessionPolicySubject(current)
 	now := e.now().UTC()
-	decision := shellpolicy.Evaluate(stages, func(argv []string) (policybundle.Decision, shellpolicy.Verdict) {
+	decision, stage := shellpolicy.EvaluateWithStage(stages, func(argv []string) (policybundle.Decision, shellpolicy.Verdict) {
 		d := v.EvaluateV2ShellForKind(kind, argv, agentID, subject, now)
 		switch {
 		case d.Outcome == "allow":
@@ -57,7 +58,8 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 		}
 	})
 	return decisionWithSubject(Decision{
-		Allow: decision.Outcome == "allow", Reason: decision.Reason, ReasonCode: ReasonCode(decision.ReasonCode),
+		Allow: decision.Outcome == "allow", Reason: stageReason(stage, decision.Reason), ReasonCode: ReasonCode(decision.ReasonCode),
+		ShellStage: stage,
 		DenySource: denySource(ReasonCode(decision.ReasonCode)), PolicyID: decision.PolicyID,
 		BundleVersion: v.Payload.BundleVersion, BundleDigest: v.Digest,
 		PolicyRevision: v.Payload.PolicyRevision, BundleState: string(state),
@@ -66,7 +68,17 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 
 // unsupportedShellReason names what is supported so a denied agent can rewrite
 // the command instead of retrying it.
-const unsupportedShellReason = "use one command, or commands joined with && || ; |; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
+const unsupportedShellReason = "use one command, or commands joined with && || ; | or newlines; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
+
+// stageReason prefixes a deny or unmatched reason with the 1-based stage that
+// decided it. The audit record keeps the reason, so it names the failing stage
+// and construct; it never holds command text. Stage 0 (allowed) is unchanged.
+func stageReason(stage int, reason string) string {
+	if stage == 0 {
+		return reason
+	}
+	return "shell stage " + strconv.Itoa(stage) + ": " + reason
+}
 
 // ShellKindForTool returns the harness kind whose shell command line the local
 // PDP decides when tool is that kind's shell tool. The generic "shell" tool is
