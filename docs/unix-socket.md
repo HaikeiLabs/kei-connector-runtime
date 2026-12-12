@@ -253,9 +253,21 @@ may also carry a bounded `syntax_code` category (for example,
 expansions/substitutions, redirections, grouping, globs, background execution,
 tilde/history/comment syntax, quoting, control characters, invalid command
 structure/input, and parser size limits. These fields identify only the
-construct category and safe next step: neither response nor audit includes the
-command, a snippet, an offset, or parsed arguments. The command digest remains
-for audit correlation. `policy_deny` and `no_matching_policy` continue to mean
+construct category and safe next step: neither the response nor any plaintext
+audit field includes the command, a snippet, an offset, or parsed arguments. The
+command digest remains for audit correlation.
+
+If the organization has an active audit encryption key, the decision record of
+a request with a `shell_command` (permit, deny, or unmatched) also carries the
+command as `args_ciphertext`, with `recipient_key_ids`. `kei-proxy serve`
+encrypts it with age to the organization's public keys before it writes the
+record. Only the holder of a matching private key can read it; Kei cannot. The
+decrypted value is `{"command":"..."}`. Without a usable key the command is not
+recorded in any form. The daemon loads the keys in the background, so a decision
+never waits for them, and a request in the first moments after startup can be
+recorded with the digest only.
+
+`policy_deny` and `no_matching_policy` continue to mean
 authorization outcomes, not parser failures. Rewriting a command does not
 change policy and every revised command is independently authorized.
 

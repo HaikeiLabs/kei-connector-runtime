@@ -106,7 +106,14 @@ func (p *Provider) Encrypt(canonicalJSON []byte) (ciphertext string, keyIDs []st
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = p.ensureFresh(ctx)
+	return p.EncryptCached(canonicalJSON)
+}
 
+// EncryptCached is Encrypt with the recipients already in memory. It never
+// contacts the control plane, so it is safe while a caller waits for an
+// authorization decision. Pair it with KeepFresh: with nothing loaded yet both
+// values are empty.
+func (p *Provider) EncryptCached(canonicalJSON []byte) (ciphertext string, keyIDs []string) {
 	p.mu.Lock()
 	cached := p.cached
 	p.mu.Unlock()
@@ -149,6 +156,31 @@ func (p *Provider) Encrypt(canonicalJSON []byte) (ciphertext string, keyIDs []st
 	}
 
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), keyIDs
+}
+
+// KeepFresh loads the recipients now and renews them in the background as they
+// expire, until ctx ends or stop is called. stop blocks until the refresh has
+// finished.
+func (p *Provider) KeepFresh(ctx context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(fetchBackoff)
+		defer ticker.Stop()
+		for {
+			_ = p.ensureFresh(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // ensureFresh fetches new material from the control plane if the cache is
