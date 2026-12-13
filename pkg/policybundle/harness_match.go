@@ -46,6 +46,22 @@ func (v *Verified) EvaluateV2ShellForKind(kind string, argv []string, agentID st
 	return v.toBundle().EvaluateV2ShellForKind(kind, argv, agentID, subject, now)
 }
 
+// HarnessPolicyDst returns the destination pattern of the harness policy with
+// this id in the verified bundle, so a deny reason can name its target. It is
+// policy data, never call data.
+func (v *Verified) HarnessPolicyDst(policyID string) (string, bool) {
+	var set v2PolicySet
+	if policyID == "" || strictJSON(v.Payload.PolicySet, &set) != nil {
+		return "", false
+	}
+	for _, policy := range set.HarnessPolicies {
+		if policy.PolicyID == policyID {
+			return policy.Dst, true
+		}
+	}
+	return "", false
+}
+
 // EvaluateV2MCP applies ordered v2 harness policies to an MCP tool call
 // using the authenticated session subject, the verified membership snapshot,
 // and the calling harness kind (ADR-036 §4.6).

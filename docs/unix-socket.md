@@ -246,9 +246,16 @@ Pi shell command with no matching shell policy, while SDK and connector callers
 remain on their existing non-permit paths. A matching explicit deny remains
 `deny` with `reason_code: policy_deny`.
 
-A shell parser rejection remains `deny` with the compatibility code
-`unsupported_shell_syntax`; it is never returned as `unmatched`. The response
-may also carry a bounded `syntax_code` category (for example,
+A shell line the parser cannot read is `unmatched` with `reason_code:
+unsupported_shell_syntax`: Kei cannot tell which commands it runs, so no policy
+decided it and the adapter's own default applies (the Pi adapter keeps blocking
+this reason code). It is never a permit. It stays `deny` with `reason_code:
+policy_deny` and the policy's `policy_id` when a deny target of the effective
+policy appears anywhere in the raw line, including inside a substitution,
+backticks or a subshell. That check reads words literally: it does not see
+commands built at run time (variables, `eval`, encoded text). The audit record
+of an unparseable line is `decision: unmatched` and its `policy_reason` says the
+line could not be parsed. The response may also carry a bounded `syntax_code` category (for example,
 `unsupported_redirection`) and a static `hint`. The bounded categories cover
 expansions/substitutions, redirections, grouping, globs, background execution,
 tilde/history/comment syntax, quoting, control characters, invalid command

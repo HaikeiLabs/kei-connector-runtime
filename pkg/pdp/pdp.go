@@ -56,6 +56,7 @@ type Decision struct {
 	ReasonCode     ReasonCode
 	SyntaxCode     string // bounded shellpolicy diagnostic; never contains command text
 	ShellStage     int    // 1-based stage of a shell line that decided a deny or unmatched; 0 otherwise
+	Unparsed       bool   // shell line Kei cannot parse and no deny target appears in: unmatched
 	DenySource     string // runtime_state | registry | identity | policy
 	PolicyID       string
 	BundleVersion  int64

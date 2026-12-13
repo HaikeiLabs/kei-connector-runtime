@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Changed: unparseable shell lines are unmatched unless a denied command appears
+
+A shell line the parser cannot read (a substitution, glob, `~`, an unsupported
+redirect, a newline inside quotes, and the rest of `unsupported_shell_syntax`)
+is now **unmatched** instead of denied. No policy can allow a line Kei cannot
+read, so the harness's own default applies. The answer keeps
+`reason_code: unsupported_shell_syntax` and its `syntax_code`, and the audit
+record says `decision: unmatched` with a `policy_reason` saying the line could
+not be parsed. The Pi adapter does not defer this reason code, so Pi keeps
+blocking these lines.
+
+It stays **denied** when a deny target of the effective policy appears anywhere
+in the raw line, for example `echo $(rm -rf /tmp/x)` against a `shell:rm -rf`
+deny. The reason names the policy and its target. The check finds commands
+written literally, including inside substitutions, backticks and subshells,
+after quote or backslash splitting (`"r"m`, `r\m`), and by path (`/bin/rm`). It
+cannot see commands built at run time, such as variables, `eval` or encoded
+text.
+
+Lines the parser reads are unchanged: split into stages, decided with
+deny > unmatched > allow.
+
 ### Fixed: denied Claude Code calls keep their encrypted arguments
 
 When your organization has an active audit encryption key, the audit record of

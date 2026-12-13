@@ -52,7 +52,8 @@ func (e *Evaluator) Decide(ctx context.Context, req DecideRequest) (DecideResult
 			kind = "pi"
 		}
 		d, err := e.AuthorizeShellForKind(ctx, req.Session, kind, t.Shell, req.TrustedAgent)
-		return DecideResult{Decision: d, Unmatched: d.ReasonCode == ReasonNoMatchingPolicy, AuditTrustedAgent: true}, err
+		// An unparsed line is unmatched too: no policy decided it.
+		return DecideResult{Decision: d, Unmatched: d.ReasonCode == ReasonNoMatchingPolicy || d.Unparsed, AuditTrustedAgent: true}, err
 	}
 	switch {
 	case t.Tool != "" && t.Connector == nil && req.OwnerSession && e.IsV2UnregisteredTool(t.Tool):
