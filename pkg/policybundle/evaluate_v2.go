@@ -226,7 +226,7 @@ func (v *Verified) EvaluateV2HarnessTool(toolName, agentID string, subject *Sess
 // capability, or resource; omitted selector dimensions remain governed by the
 // tool's ordinary authorization policy.
 func (v *Verified) EvaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource string, subject *SessionSubject, now time.Time) Decision {
-	decision, _ := v.evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource, subject, now)
+	decision, _ := v.evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource, subject, now, false)
 	return decision
 }
 
@@ -242,7 +242,7 @@ const ReasonConnectorNotNamed = "connector_not_named"
 // through EvaluateV2HarnessTool but never releases a credential. The check is
 // local to the verified bundle.
 func (v *Verified) EvaluateV2HarnessToolRelease(toolName, agentID, connectorID, capability, resource string, subject *SessionSubject, now time.Time) Decision {
-	decision, winner := v.evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource, subject, now)
+	decision, winner := v.evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource, subject, now, true)
 	if decision.Outcome != "allow" {
 		return decision
 	}
@@ -254,7 +254,7 @@ func (v *Verified) EvaluateV2HarnessToolRelease(toolName, agentID, connectorID, 
 
 // evaluateV2HarnessToolForTarget returns the decision and, when a tool policy
 // decided it, that winning check. An access-grant decision has no check.
-func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource string, subject *SessionSubject, now time.Time) (Decision, *v2Check) {
+func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID, capability, resource string, subject *SessionSubject, now time.Time, credentialRelease bool) (Decision, *v2Check) {
 	if decision, denied := v.v2SubjectDenial(subject, now); denied {
 		return decision, nil
 	}
@@ -280,16 +280,68 @@ func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID
 		request["capability"] = capability
 	}
 	if resource != "" {
+		// Preserve existing typed-resource matching while exposing the exact
+		// opaque identity used by resource-scoped operation grants.
 		request["resource_id"] = resource
+		request["resource"] = resource
 	}
 	groups, roles := v.v2Memberships(subject, now)
-	decision, winner := evaluateV2CheckWinner(set.denyOverrides(), set.ToolPolicies, request, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
+	checks := set.ToolPolicies
+	requireScopedOperationGrant := credentialRelease && connectorID != "" && capability != "" && resource != "" && v.hasApplicableResourceScopedOperationPolicy(set.ToolPolicies, registered.Name, connectorID, capability, subject, groups, roles, agentID, request)
+	if requireScopedOperationGrant {
+		// Once an operation-specific permit exists for this subject and
+		// capability, broader tool/connector permits cannot bypass its exact
+		// resource condition. Denies remain effective at every scope.
+		checks = make([]v2Check, 0, len(set.ToolPolicies))
+		for _, check := range set.ToolPolicies {
+			if check.Effect == "deny" || (check.Selector["tool"] == registered.Name && check.Selector["connector_id"] == connectorID && check.Selector["capability"] == capability && check.Selector["resource"] == resource) {
+				checks = append(checks, check)
+			}
+		}
+	}
+	decision, winner := evaluateV2CheckWinner(set.denyOverrides(), checks, request, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
 	if winner != nil {
 		return decision, winner
+	}
+	if requireScopedOperationGrant {
+		// An active scoped permit for this operation makes its resource check
+		// mandatory. A connector access grant is not a substitute for it.
+		return Decision{Outcome: "deny", ReasonCode: "no_matching_policy", Reason: "no matching policy"}, nil
 	}
 	// No rule matched. A live access grant may still open the call
 	// (ADR-038 §2); it decides without a check.
 	return v.v2GrantOrRule(decision, v2ToolTarget(registered.Name), subject, groups, now), nil
+}
+
+// hasApplicableResourceScopedOperationPolicy reports whether this subject has
+// an eligible permit for this exact tool/connector/capability that constrains
+// the opaque resource. It omits the resource value from eligibility matching
+// so a permit for another resource cannot fall through to a broader permit.
+func (v *Verified) hasApplicableResourceScopedOperationPolicy(checks []v2Check, toolName, connectorID, capability string, subject *SessionSubject, groups, roles []string, agentID string, request map[string]string) bool {
+	call := Call{AgentID: agentID, UserID: subject.UserID, Email: subject.Email}
+	withoutResource := make(map[string]string, len(request))
+	for key, value := range request {
+		if key != "resource" {
+			withoutResource[key] = value
+		}
+	}
+	for _, check := range checks {
+		selector := check.Selector
+		if check.Effect != policyPermitAction || selector["tool"] != toolName || selector["connector_id"] != connectorID || selector["capability"] != capability || selector["resource"] == "" {
+			continue
+		}
+		selectorWithoutResource := make(map[string]string, len(selector))
+		for key, value := range selector {
+			if key != "resource" {
+				selectorWithoutResource[key] = value
+			}
+		}
+		if !v2ScopeMatches(check.Scope, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID) || !srcMatch(selector["source_principal"], call, groups, roles) || !v2SelectorMatches(selectorWithoutResource, withoutResource) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // V2ToolRegistered reports whether a v2 policy set has a catalog registration
