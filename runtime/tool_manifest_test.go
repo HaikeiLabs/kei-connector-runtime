@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,73 @@ func TestLoadToolManifestV3AndV4(t *testing.T) {
 				t.Fatalf("sync_mode=%s, want merge", manifest.SyncMode)
 			}
 		})
+	}
+}
+
+func TestUpgradeToolManifestToV4(t *testing.T) {
+	v4Merge := &ToolManifest{
+		Schema:   ToolManifestSchemaV4,
+		SyncMode: json.RawMessage(`"merge"`),
+		Tools: []ToolDefinition{
+			{Name: "local.echo", Service: "local", Source: "local", OperationClass: "write", Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "local", Registration: "echo"}}},
+		},
+	}
+	v3Harness := &ToolManifest{Schema: ToolManifestSchemaV3, Tools: []ToolDefinition{
+		{Name: "codex.shell", Service: "codex", Source: "codex", OperationClass: "write", Route: &ToolRoute{HarnessExecutor: &HarnessExecutorRoute{Executor: "codex", Registration: "codex.shell"}}},
+	}}
+	v3Connector := &ToolManifest{Schema: ToolManifestSchemaV3, Tools: []ToolDefinition{
+		{Name: "github.get_issue", Service: "github", Source: "github", OperationClass: "read", RequiredCapabilities: []string{"issue.read"}, ResourceTypes: []KeiResourceType{{Type: "issue", ParentType: "repository"}}, Route: &ToolRoute{ConnectorBinding: &ConnectorBindingRoute{AgentID: "agent-1", ConnectorID: "connector-1"}}},
+	}}
+	cases := []struct {
+		name            string
+		in              *ToolManifest
+		wantSchema      string
+		wantSamePointer bool
+		wantSyncMode    string
+		wantErrContains []string
+	}{
+		{name: "v4 passes through unchanged", in: v4Merge, wantSchema: ToolManifestSchemaV4, wantSamePointer: true, wantSyncMode: `"merge"`},
+		{name: "v3 is copied to v4 without sync_mode", in: v3Harness, wantSchema: ToolManifestSchemaV4, wantSyncMode: ""},
+		{name: "v3 connector_binding route cannot be upgraded", in: v3Connector, wantErrContains: []string{"github.get_issue", ToolManifestSchemaV4, "plan"}},
+		{name: "unsupported schema is refused", in: &ToolManifest{Schema: "kei.tool-manifest/v2"}, wantErrContains: []string{"unsupported"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upgraded, err := upgradeToolManifestToV4(tc.in)
+			if len(tc.wantErrContains) > 0 {
+				if err == nil {
+					t.Fatalf("upgradeToolManifestToV4(%+v) = %+v, want error", tc.in, upgraded)
+				}
+				for _, want := range tc.wantErrContains {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error = %q, want containing %q", err.Error(), want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("upgradeToolManifestToV4(%+v) error = %v", tc.in, err)
+			}
+			if upgraded.Schema != tc.wantSchema {
+				t.Fatalf("schema = %q, want %q", upgraded.Schema, tc.wantSchema)
+			}
+			if (upgraded == tc.in) != tc.wantSamePointer {
+				t.Fatalf("same pointer = %v, want %v", upgraded == tc.in, tc.wantSamePointer)
+			}
+			if string(upgraded.SyncMode) != tc.wantSyncMode {
+				t.Fatalf("sync_mode = %s, want %q", upgraded.SyncMode, tc.wantSyncMode)
+			}
+			if len(upgraded.Tools) != len(tc.in.Tools) {
+				t.Fatalf("tools = %d, want %d", len(upgraded.Tools), len(tc.in.Tools))
+			}
+		})
+	}
+	// The v3 input must be left untouched by the upgrade.
+	if v3Harness.Schema != ToolManifestSchemaV3 || v3Harness.SyncMode != nil {
+		t.Fatalf("v3 input was mutated: schema=%q sync_mode=%s", v3Harness.Schema, v3Harness.SyncMode)
+	}
+	if v4Merge.Schema != ToolManifestSchemaV4 {
+		t.Fatalf("v4 input was mutated: schema=%q", v4Merge.Schema)
 	}
 }
 

@@ -160,8 +160,14 @@ func TestSocketToolRegistrationRoundTrip(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "Bearer "+policyTestToken {
 			t.Errorf("catalog authorization = %q", got)
 		}
-		w.Header().Set("X-Kei-Tool-Manifest-Schema", keiruntime.ToolManifestSchemaV3)
-		w.Header().Set("X-Kei-Supported-Tool-Manifest-Schemas", keiruntime.ToolManifestSchemaV3)
+		var body keiruntime.ToolManifest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode catalog body: %v", err)
+		} else if body.Schema != keiruntime.ToolManifestSchemaV4 {
+			t.Errorf("catalog body schema = %q, want v4", body.Schema)
+		}
+		w.Header().Set("X-Kei-Tool-Manifest-Schema", keiruntime.ToolManifestSchemaV4)
+		w.Header().Set("X-Kei-Supported-Tool-Manifest-Schemas", keiruntime.ToolManifestSchemaV4)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"added":1,"updated":2,"removed":3,"unchanged":4}`))
 	}))

@@ -59,7 +59,7 @@ func TestRunHarnessToolsSyncDiscoversAndPutsManifest(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
-	if got.Schema != "kei.tool-manifest/v3" || len(got.Tools) < 20 {
+	if got.Schema != "kei.tool-manifest/v4" || len(got.Tools) < 20 {
 		t.Fatalf("manifest schema=%q tools=%d", got.Schema, len(got.Tools))
 	}
 	seen := make(map[string]bool)
