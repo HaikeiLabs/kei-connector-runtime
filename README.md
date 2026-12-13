@@ -90,7 +90,8 @@ Run `kei-proxy <command> --help` for flags. `kei-proxy model profile` prints the
 - [Unix socket API](docs/unix-socket.md) and [sessions](docs/sessions.md)
 - [OpenShell sandboxes](docs/openshell.md) and the Kei endpoints kei-proxy calls
 - [Policy bundles](docs/policy-bundles.md) and [policy refresh](docs/policy-refresh.md)
-- [Tool manifest v3](docs/tool-manifest-v3.md) and [v4](docs/tool-manifest-v4.md)
+- [Tool manifest v4](docs/tool-manifest-v4.md), and [how to move a v2 or v3
+  manifest to v4](docs/tool-manifest-v3.md)
 - [Opt-in diagnostic OTLP export](docs/diagnostics-otlp.md)
 - [Release runbook](docs/release.md)
 
