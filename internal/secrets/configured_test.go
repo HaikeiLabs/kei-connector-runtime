@@ -3,6 +3,8 @@ package secrets
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -148,20 +150,33 @@ func TestNewStoreFromEnvInvalid(t *testing.T) {
 }
 
 func TestNewStoreFromEnvValid(t *testing.T) {
+	requests := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Get("X-Amz-Target")
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"__type":"InvalidRequestException","message":"test-only backend failure"}`))
+	}))
+	defer server.Close()
+
 	t.Setenv("KEI_SECRETS_BACKEND", "aws-secrets-manager")
+	t.Setenv("KEI_AWS_SECRETS_MANAGER_ENDPOINT", server.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	store, err := NewStoreFromEnv()
 	if err != nil {
 		t.Fatalf("NewStoreFromEnv: %v", err)
 	}
-	// The store must exist and route to the configured backend; the call
-	// itself fails closed (no AWS credentials in the test) but the error
-	// must be the backend's, not a construction error.
+	// Exercise the configured backend against a local fake only; this test
+	// must never make a request to AWS or depend on ambient credentials.
 	_, err = store.Get(context.Background(), "aws-secrets-manager", "aws-secrets-manager://us-east-1/my-secret")
-	if err == nil {
-		t.Skip("unexpectedly succeeded; no AWS in test env")
-	}
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Get error = %v, want ErrUnavailable", err)
+	}
+	if got := <-requests; got != "secretsmanager.GetSecretValue" {
+		t.Fatalf("AWS action = %q, want secretsmanager.GetSecretValue", got)
 	}
 }
 
