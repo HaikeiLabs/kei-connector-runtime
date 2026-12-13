@@ -21,7 +21,7 @@ Send `kei.tool-manifest/v4`. See
 
 ## What kei-proxy does with a v3 file
 
-kei-proxy releases newer than proxy-v0.16.2 send only v4 to Kei. They convert
-a v3 manifest first and log a deprecation warning. They cannot convert a v3
-`connector_binding` tool, because v3 has no `plan`, so they reject the whole
-manifest. Do not rely on the conversion: send v4.
+kei-proxy 0.17.0 or later sends only v4 to Kei. It converts a v3 manifest first
+and logs a deprecation warning. It cannot convert a v3 `connector_binding` tool,
+because v3 has no `plan`, so it rejects the whole manifest. Do not rely on the
+conversion: send v4.
