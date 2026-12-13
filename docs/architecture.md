@@ -351,8 +351,7 @@ the socket. The socket serves health, readiness, model profile, and
 chat-completion, authorize, and session routes; tool authorization
 (the PEP) over the socket replaces the legacy `authorize` CLI subprocess.
 Clients can register tool metadata with `POST /v1/tools:register` by sending
-the tool-manifest JSON body. The daemon accepts v3 and v4; v1, v2, and unknown
-versions are rejected. Agentware 0.12.0 posts v3 and is unaffected. The daemon
+a [`kei.tool-manifest/v4`](tool-manifest-v4.md) JSON body. The daemon
 strictly validates the manifest (including v4 connector plans), syncs it to
 the catalog using its runtime credential, and returns the catalog's added,
 updated, removed, and unchanged counts. Registration requires the normal socket runtime
