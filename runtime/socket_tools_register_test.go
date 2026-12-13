@@ -182,6 +182,97 @@ func TestSocketToolsRegisterCatalog400(t *testing.T) {
 	}
 }
 
+func TestSocketToolsRegisterV3HarnessManifestReachesCatalogAsV4(t *testing.T) {
+	var gotAccept string
+	var gotBody keiruntime.ToolManifest
+	catalogRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		catalogRequests++
+		gotAccept = r.Header.Get("Accept")
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode catalog body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(keiruntime.ToolManifestProtocolHeader, keiruntime.ToolManifestSchemaV4)
+		w.Header().Set(keiruntime.ToolManifestSupportedHeader, keiruntime.ToolManifestSchemaV4)
+		json.NewEncoder(w).Encode(keiruntime.ToolSyncResponse{Added: 1})
+	}))
+	defer server.Close()
+
+	// No SetToolRegistrar: the real registrar syncs through the runtime client,
+	// so a v3 registration must reach the catalog upgraded to v4.
+	l := keiruntime.NewLocalPDP(connectorruntime.Config{
+		RuntimeToken:           "test-token",
+		RuntimeControlPlaneURL: server.URL,
+	}, nil)
+	handler := l.NewHandler(http.NotFoundHandler(), func() error { return nil }, func(r *http.Request) bool { return true })
+
+	body := `{"schema":"kei.tool-manifest/v3","tools":[{"name":"test.tool","service":"test","source":"test","operation_class":"read","route":{"harness_executor":{"executor":"test","registration":"test.tool"}}}]}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/tools:register", strings.NewReader(body)))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if catalogRequests != 1 {
+		t.Fatalf("catalog requests = %d, want 1", catalogRequests)
+	}
+	if gotAccept != "application/json, application/vnd.kei.tool-manifest.v4+json" {
+		t.Fatalf("catalog Accept = %q, want v4 media type", gotAccept)
+	}
+	if gotBody.Schema != keiruntime.ToolManifestSchemaV4 || gotBody.SyncMode != nil {
+		t.Fatalf("catalog body = %+v, want schema v4 without sync_mode", gotBody)
+	}
+	if len(gotBody.Tools) != 1 || gotBody.Tools[0].Name != "test.tool" || gotBody.Tools[0].Route.HarnessExecutor == nil {
+		t.Fatalf("catalog body tools = %+v", gotBody.Tools)
+	}
+}
+
+func TestSocketToolsRegisterV3ConnectorManifestIsBadRequest(t *testing.T) {
+	catalogRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		catalogRequests++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	l := keiruntime.NewLocalPDP(connectorruntime.Config{
+		RuntimeToken:           "test-token",
+		RuntimeControlPlaneURL: server.URL,
+	}, nil)
+	handler := l.NewHandler(http.NotFoundHandler(), func() error { return nil }, func(r *http.Request) bool { return true })
+
+	// A v3 connector_binding tool has no plan, so the upgrade must fail closed
+	// with a client error instead of forwarding v3 or failing with a 502.
+	body := `{"schema":"kei.tool-manifest/v3","tools":[{"name":"github.get_issue","service":"github","source":"github","operation_class":"read","required_capabilities":["issue.read"],"resource_types":[{"type":"issue","parent_type":"repository"}],"route":{"connector_binding":{"agent_id":"00000000-0000-0000-0000-000000000001","connector_id":"00000000-0000-0000-0000-000000000002"}}}]}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/tools:register", strings.NewReader(body)))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if errResp.Error.Code != "tool_sync_error" {
+		t.Fatalf("error code = %q, want tool_sync_error", errResp.Error.Code)
+	}
+	for _, want := range []string{"github.get_issue", keiruntime.ToolManifestSchemaV4, "plan"} {
+		if !strings.Contains(errResp.Error.Message, want) {
+			t.Fatalf("error message = %q, want containing %q", errResp.Error.Message, want)
+		}
+	}
+	if catalogRequests != 0 {
+		t.Fatalf("catalog requests = %d, want 0", catalogRequests)
+	}
+}
+
 func TestSocketToolsRegisterUnsupportedSchema(t *testing.T) {
 	registrar := &fakeToolRegistrar{response: &keiruntime.ToolSyncResponse{}}
 	l := keiruntime.NewLocalPDP(connectorruntime.Config{
