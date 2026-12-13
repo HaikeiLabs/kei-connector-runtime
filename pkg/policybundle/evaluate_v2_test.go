@@ -182,6 +182,95 @@ func v2HarnessBundle(t *testing.T, now time.Time, status, effect string) *Verifi
 // A session subject the bundle's identity snapshot does not hold is unlinked:
 // it is denied before any policy can permit the tool. (This replaces the v1
 // subject_pending case for a user missing from the bundle.)
+func v2HarnessBundleWithPolicies(t *testing.T, now time.Time, policies []any) *Verified {
+	t.Helper()
+	v := v2HarnessBundle(t, now, "linked", "permit")
+	var set map[string]any
+	if err := json.Unmarshal(v.Payload.PolicySet, &set); err != nil {
+		t.Fatal(err)
+	}
+	tools := set["tools"].([]any)
+	tools[0].(map[string]any)["name"] = "github.create_fix_pr"
+	set["tool_policies"] = policies
+	encoded, err := json.Marshal(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Payload.PolicySet = encoded
+	return v
+}
+
+func harnessReleasePolicy(id, capability, resource string) any {
+	selector := map[string]any{
+		"source_principal": "user:user-alice", "source": "discord", "tool": "github.create_fix_pr",
+		"connector_id": "conn-a", "capability": capability,
+	}
+	if resource != "" {
+		selector["resource"] = resource
+	}
+	return map[string]any{
+		"policy_id": id, "name": id, "effect": "permit", "priority": 0,
+		"scope": map[string]any{"org_id": "org-v2", "workspace_id": "ws-v2"}, "selector": selector,
+	}
+}
+
+func TestEvaluateV2HarnessToolReleaseRequiresScopedOperationGrantWhenConfigured(t *testing.T) {
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	subject := &SessionSubject{UserID: "user-alice", Source: "discord", ExternalID: "ext-alice", Status: SubjectLinked}
+	const repo = "repos/HaikeiLabs/kei-console"
+	broad := harnessReleasePolicy("broad-connector", "", "")
+	broad.(map[string]any)["selector"].(map[string]any)["capability"] = nil
+	delete(broad.(map[string]any)["selector"].(map[string]any), "capability")
+	specific := harnessReleasePolicy("repo-trees-create", "github.git.trees.create", repo)
+	v := v2HarnessBundleWithPolicies(t, now, []any{broad, specific})
+	// A broad live access grant is not a substitute for this operation's
+	// scoped resource permit once that permit is configured.
+	var doc map[string]any
+	if err := json.Unmarshal(v.PayloadBytes, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["policy_set"] = json.RawMessage(v.Payload.PolicySet)
+	doc["access_grants"] = []any{v2LiveGrant(now, "user:user-alice", "tool:github.create_fix_pr")}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strictJSON(raw, &v.Payload); err != nil {
+		t.Fatal(err)
+	}
+	v.PayloadBytes = raw
+
+	if d := v.EvaluateV2HarnessToolRelease("github.create_fix_pr", "", "conn-a", "github.git.trees.create", repo, subject, now); d.Outcome != "allow" || d.PolicyID != "repo-trees-create" {
+		t.Fatalf("exact repository release = %+v; want scoped permit", d)
+	}
+	if d := v.EvaluateV2HarnessToolRelease("github.create_fix_pr", "", "conn-a", "github.git.trees.create", "repos/HaikeiLabs/other", subject, now); d.Outcome != "deny" || d.ReasonCode != "no_matching_policy" {
+		t.Fatalf("other repository release = %+v; want fail-closed no_matching_policy", d)
+	}
+}
+
+func TestEvaluateV2HarnessToolReleaseKeepsCapabilityGrantsIndependent(t *testing.T) {
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	subject := &SessionSubject{UserID: "user-alice", Source: "discord", ExternalID: "ext-alice", Status: SubjectLinked}
+	const repo = "repos/HaikeiLabs/kei-console"
+	policies := []any{
+		harnessReleasePolicy("trees", "github.git.trees.create", repo),
+		harnessReleasePolicy("refs", "github.git.refs.create", repo),
+	}
+	v := v2HarnessBundleWithPolicies(t, now, policies)
+	for _, tc := range []struct{ capability, wantPolicy string }{
+		{"github.git.trees.create", "trees"},
+		{"github.git.refs.create", "refs"},
+	} {
+		d := v.EvaluateV2HarnessToolRelease("github.create_fix_pr", "", "conn-a", tc.capability, repo, subject, now)
+		if d.Outcome != "allow" || d.PolicyID != tc.wantPolicy {
+			t.Errorf("%s release = %+v", tc.capability, d)
+		}
+	}
+	if d := v.EvaluateV2HarnessToolRelease("github.create_fix_pr", "", "conn-a", "github.git.refs.create", "repos/HaikeiLabs/other", subject, now); d.Outcome != "deny" {
+		t.Fatalf("different repo release = %+v, want deny", d)
+	}
+}
+
 func TestEvaluateV2HarnessToolDeniesASubjectMissingFromTheSnapshot(t *testing.T) {
 	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 	v := v2HarnessBundle(t, now, "linked", "permit")
