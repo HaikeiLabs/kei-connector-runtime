@@ -5,12 +5,16 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue on main waits for this workflow's checks on each entry.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
 # Keyed by ref so a pull request run never cancels a main run. Only a newer
-# push to the same pull request cancels its older run; main runs always finish.
+# push to the same pull request cancels its older run; main and merge queue runs
+# always finish. Each queue entry has its own ref.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
