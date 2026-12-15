@@ -62,7 +62,9 @@ CI also checks that:
 - Update the docs in the same pull request when you change a command, flag,
   environment variable, socket route or exit code: the README command table,
   `kei-proxy --help`, and the matching page under `docs/`.
-- Add a line to [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
+- For any user-visible change, add a changelog fragment under
+  [changes/](changes/README.md). Don't edit [CHANGELOG.md](CHANGELOG.md); a
+  release collects the fragments into it.
 
 ## Pull request checklist
 

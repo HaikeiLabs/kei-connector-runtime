@@ -84,6 +84,24 @@ gpg --verify "kei-proxy_${V}_checksums.txt.sig" "kei-proxy_${V}_checksums.txt"
 tar -xzf "$A" kei-proxy && ./kei-proxy version
 ```
 
+### Update the changelog
+
+Each change since the last release left a fragment in
+[changes/](../changes/README.md). Collect the ones that shipped, starting from
+the released commit so a fragment merged since then waits for the next release:
+
+```sh
+git fetch --tags origin
+git switch -c "changelog/proxy-v$V" "proxy-v$V"
+scripts/changelog.sh collect "$V"
+git add -A CHANGELOG.md changes
+git commit -m "docs(changelog): proxy-v$V"
+```
+
+Push the branch, open a pull request, and merge it before you cut the next
+release. Until it merges, the fragments are still on `main` and the next
+release would collect them again.
+
 ### Ship it in kei-cli
 
 A proxy release is not included in `kei` installs until kei-cli's pin is
