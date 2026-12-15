@@ -128,7 +128,7 @@ func (r *serveRun) client() *http.Client {
 // authorizeReason asks the daemon's socket PDP for a decision with the
 // runtime token and returns its reason, or "" while the socket has not
 // decided. An unauthenticated probe can be refused (401) before the PDP is
-// reached, and a refusal must never read as a resolved identity.
+// reached, and a refusal must never be read as a decision.
 func (r *serveRun) authorizeReason() string {
 	req, err := http.NewRequest(http.MethodPost, "http://localhost/v1/authorize",
 		strings.NewReader(`{"schema":"kei.authorize-request/v1","tool":"web_search","resource":"query"}`))
@@ -152,9 +152,12 @@ func (r *serveRun) authorizeReason() string {
 	return decision.Reason
 }
 
-func (r *serveRun) identityResolved() bool {
-	reason := r.authorizeReason()
-	return reason != "" && reason != "runtime identity is not resolved yet"
+// socketDecides reports whether the daemon's socket PDP answers. The probe
+// has no session, so the answer is "a named session is required" whether or
+// not the identity is resolved yet: it shows the socket is serving, not that
+// whoami has run. Wait for whoami on the fake control plane for that.
+func (r *serveRun) socketDecides() bool {
+	return r.authorizeReason() != ""
 }
 
 func TestServeSendsHeartbeats(t *testing.T) {
@@ -174,11 +177,12 @@ func TestServeSendsHeartbeats(t *testing.T) {
 
 func TestServeResolvesIdentityOnStartup(t *testing.T) {
 	cp, server := newFakeControlPlane(t)
-	run := startServe(t, supervisedServeConfig(server.URL, t.TempDir()))
-	eventually(t, "the socket PDP to have a runtime identity", run.identityResolved)
-	if _, whoamis, _ := cp.counts(); whoamis == 0 {
-		t.Fatal("serve resolved an identity without calling whoami")
-	}
+	startServe(t, supervisedServeConfig(server.URL, t.TempDir()))
+	// Nothing calls the socket, so only serve's own startup can call whoami.
+	eventually(t, "serve to call whoami on startup", func() bool {
+		_, whoamis, _ := cp.counts()
+		return whoamis > 0
+	})
 }
 
 func TestServeContextCancelStopsAllChildren(t *testing.T) {
@@ -186,8 +190,8 @@ func TestServeContextCancelStopsAllChildren(t *testing.T) {
 	stateDir := t.TempDir()
 	run := startServe(t, supervisedServeConfig(server.URL, stateDir))
 	eventually(t, "identity and a heartbeat", func() bool {
-		_, _, beats := cp.counts()
-		return beats > 0 && run.identityResolved()
+		_, whoamis, beats := cp.counts()
+		return beats > 0 && whoamis > 0 && run.socketDecides()
 	})
 	run.cancel()
 	if code := run.exit(t); code != 0 {
@@ -226,7 +230,7 @@ func TestRuntimeHeartbeatRefusesWhenServeOwnsStateDir(t *testing.T) {
 	_, serveCP := newFakeControlPlane(t)
 	stateDir := t.TempDir()
 	run := startServe(t, supervisedServeConfig(serveCP.URL, stateDir))
-	eventually(t, "serve to resolve its identity", run.identityResolved)
+	eventually(t, "serve to answer on its socket", run.socketDecides)
 
 	heartbeatCP, heartbeatServer := newFakeControlPlane(t)
 	cfg := supervisedServeConfig(heartbeatServer.URL, stateDir)
@@ -257,8 +261,8 @@ func TestRuntimeHeartbeatRefusesWhenServeOwnsStateDir(t *testing.T) {
 	if _, err := os.Stat(cfg.AuditPath); !os.IsNotExist(err) {
 		t.Fatalf("refused heartbeat touched the audit spool: %v", err)
 	}
-	if !run.identityResolved() {
-		t.Fatal("serve lost its identity after a refused heartbeat")
+	if !run.socketDecides() {
+		t.Fatal("serve stopped answering after a refused heartbeat")
 	}
 }
 
@@ -296,7 +300,7 @@ func TestServeAndHeartbeatStartedTogetherNeverShareStateDir(t *testing.T) {
 			if code != heartbeatExitTransient || !strings.Contains(heartbeatErr.String(), "run only kei-proxy serve") {
 				t.Fatalf("iteration %d: heartbeat exit = %d, stderr=%q", i, code, heartbeatErr.String())
 			}
-			eventually(t, "serve to resolve its identity", run.identityResolved)
+			eventually(t, "serve to answer on its socket", run.socketDecides)
 			eventually(t, "serve's own heartbeat", func() bool {
 				_, _, beats := cp.counts()
 				return beats > 0
