@@ -24,7 +24,14 @@ ARG GO_TAGS
 # /tmp/kei-proxy fallback, and it is published under the kei-proxy/ S3 release
 # prefix. ADR-017 treats those as external contracts, not cosmetics: renaming
 # the artifact is gated separately from renaming the service.
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "$GO_TAGS" -o kei-proxy ./cmd/kei-proxy
+#
+# TARGETOS and TARGETARCH are set by BuildKit (docker buildx) and by
+# podman/buildah from --platform, or from the host when it is omitted, so the
+# binary matches the image being built. A builder that sets neither (the
+# legacy docker builder) gets linux/amd64, as before.
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" go build -tags "$GO_TAGS" -o kei-proxy ./cmd/kei-proxy
 
 FROM alpine:3.24
 
