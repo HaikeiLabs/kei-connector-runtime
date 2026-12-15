@@ -26,7 +26,7 @@ ARG GO_TAGS
 # the artifact is gated separately from renaming the service.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "$GO_TAGS" -o kei-proxy ./cmd/kei-proxy
 
-FROM alpine:3.19
+FROM alpine:3.24
 
 RUN apk --no-cache add ca-certificates
 
