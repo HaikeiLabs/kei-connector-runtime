@@ -3,6 +3,7 @@ package pdp
 import (
 	"context"
 	"strconv"
+	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/shellpolicy"
@@ -34,18 +35,15 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 		return decisionWithSubject(Decision{ReasonCode: ReasonAgentNotAssigned, DenySource: "registry", Reason: "the trusted default agent is unavailable"}, current), nil
 	}
 	stages, syntaxCode, syntaxStage := shellpolicy.ParseWithStage(command)
-	if syntaxCode != "" {
-		return decisionWithSubject(Decision{
-			ReasonCode: ReasonUnsupportedShellSyntax, SyntaxCode: string(syntaxCode), ShellStage: syntaxStage,
-			DenySource: "policy", Reason: stageReason(syntaxStage, string(syntaxCode)+"; "+unsupportedShellReason),
-		}, current), nil
-	}
 	v, state, err := e.check()
 	if err != nil {
 		return decisionWithSubject(stateDenial(state), current), nil
 	}
 	subject := sessionPolicySubject(current)
 	now := e.now().UTC()
+	if syntaxCode != "" {
+		return decisionWithSubject(e.decideUnparseable(v, string(state), kind, command, agentID, subject, now, string(syntaxCode), syntaxStage), current), nil
+	}
 	decision, stage := shellpolicy.EvaluateWithStage(stages, func(argv []string) (policybundle.Decision, shellpolicy.Verdict) {
 		d := v.EvaluateV2ShellForKind(kind, argv, agentID, subject, now)
 		switch {
@@ -64,6 +62,38 @@ func (e *Evaluator) AuthorizeShellForKind(ctx context.Context, sessionID, kind, 
 		BundleVersion: v.Payload.BundleVersion, BundleDigest: v.Digest,
 		PolicyRevision: v.Payload.PolicyRevision, BundleState: string(state),
 	}, current), nil
+}
+
+// decideUnparseable decides a line the parser refused. Kei cannot tell which
+// commands it runs, so no policy can allow it. It stays denied when a deny
+// target of the effective policy appears anywhere in it (any candidate command
+// the loose scan finds is denied by policy, or the subject itself is refused);
+// otherwise it is unmatched, so the harness's own default applies.
+func (e *Evaluator) decideUnparseable(v *policybundle.Verified, state, kind, command, agentID string, subject *policybundle.SessionSubject, now time.Time, syntaxCode string, stage int) Decision {
+	bundle := Decision{
+		BundleVersion: v.Payload.BundleVersion, BundleDigest: v.Digest,
+		PolicyRevision: v.Payload.PolicyRevision, BundleState: state,
+	}
+	for _, argv := range shellpolicy.CandidateCommands(command) {
+		d := v.EvaluateV2ShellForKind(kind, argv, agentID, subject, now)
+		if d.Outcome == "allow" || d.ReasonCode == string(ReasonNoMatchingPolicy) {
+			continue
+		}
+		bundle.ReasonCode, bundle.DenySource, bundle.PolicyID = ReasonCode(d.ReasonCode), denySource(ReasonCode(d.ReasonCode)), d.PolicyID
+		bundle.ShellStage = stage
+		if d.PolicyID == "" {
+			// The subject or bundle refuses every command: keep that reason.
+			bundle.Reason = stageReason(stage, d.Reason)
+			return bundle
+		}
+		target, _ := v.HarnessPolicyDst(d.PolicyID)
+		bundle.Reason = stageReason(stage, syntaxCode+"; denied by policy "+d.PolicyID+" ("+target+"), which appears in a line Kei cannot parse")
+		return bundle
+	}
+	bundle.ReasonCode, bundle.SyntaxCode, bundle.ShellStage, bundle.Unparsed = ReasonUnsupportedShellSyntax, syntaxCode, stage, true
+	bundle.DenySource = "policy"
+	bundle.Reason = stageReason(stage, syntaxCode+"; Kei cannot parse this line, so no policy decided it (unmatched); "+unsupportedShellReason)
+	return bundle
 }
 
 // unsupportedShellReason names what is supported so a denied agent can rewrite

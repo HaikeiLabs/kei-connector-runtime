@@ -810,8 +810,9 @@ func TestTokenlessOwnerSocketReturnsGenericUnmatchedDecision(t *testing.T) {
 		{name: "matching shell deny", tool: "shell", shell: "git log", shellEffect: "deny", wantDecision: "deny", wantReason: "policy_deny", wantPolicyID: "shell-policy"},
 		{name: "compound shell command with no policies is unmatched", tool: "shell", shell: "git status && whoami", wantDecision: "unmatched", wantReason: "no_matching_policy"},
 		{name: "compound shell command is denied by an explicit deny on one stage", tool: "shell", shell: "git status && whoami", shellEffect: "deny", shellDst: "whoami", wantDecision: "deny", wantReason: "policy_deny", wantPolicyID: "shell-policy"},
-		{name: "unsupported shell syntax remains denied", tool: "shell", shell: "git status > out", wantDecision: "deny", wantReason: "unsupported_shell_syntax", wantSyntaxCode: "unsupported_redirection"},
-		{name: "command substitution remains denied", tool: "shell", shell: "git status $(whoami)", wantDecision: "deny", wantReason: "unsupported_shell_syntax", wantSyntaxCode: "command_substitution"},
+		{name: "unsupported shell syntax is unmatched", tool: "shell", shell: "git status > out", wantDecision: "unmatched", wantReason: "unsupported_shell_syntax", wantSyntaxCode: "unsupported_redirection"},
+		{name: "command substitution is unmatched", tool: "shell", shell: "git status $(whoami)", wantDecision: "unmatched", wantReason: "unsupported_shell_syntax", wantSyntaxCode: "command_substitution"},
+		{name: "a deny target inside an unparseable line stays denied", tool: "shell", shell: "git status $(rm -rf y)", shellEffect: "deny", shellDst: "rm -rf", wantDecision: "deny", wantReason: "policy_deny", wantPolicyID: "shell-policy"},
 		{name: "legacy pi.bash tool name is not a shell tool", tool: "shell", wireTool: "pi.bash", shell: "git log", wantDecision: "deny", wantReason: "invalid_shell_request"},
 	}
 	for _, tc := range tests {
@@ -887,8 +888,8 @@ func TestTokenlessOwnerSocketReturnsGenericUnmatchedDecision(t *testing.T) {
 					ReasonCode string `json:"reason_code"`
 					SyntaxCode string `json:"syntax_code"`
 				}
-				if err := json.Unmarshal(audit, &event); err != nil || event.Decision != "deny" || event.ReasonCode != "unsupported_shell_syntax" || event.SyntaxCode != tc.wantSyntaxCode {
-					t.Fatalf("syntax audit event=%s err=%v; want deny/unsupported_shell_syntax/%s", audit, err, tc.wantSyntaxCode)
+				if err := json.Unmarshal(audit, &event); err != nil || event.Decision != tc.wantDecision || event.ReasonCode != "unsupported_shell_syntax" || event.SyntaxCode != tc.wantSyntaxCode {
+					t.Fatalf("syntax audit event=%s err=%v; want %s/unsupported_shell_syntax/%s", audit, err, tc.wantDecision, tc.wantSyntaxCode)
 				}
 				if response.Hint == "" {
 					t.Fatalf("syntax denial response lacks actionable hint: %+v", response)
@@ -899,8 +900,8 @@ func TestTokenlessOwnerSocketReturnsGenericUnmatchedDecision(t *testing.T) {
 					Decision   string `json:"decision"`
 					ReasonCode string `json:"reason_code"`
 				}
-				if err := json.Unmarshal(audit, &event); err != nil || event.Decision != "unmatched" || event.ReasonCode != "no_matching_policy" {
-					t.Fatalf("audit event=%s err=%v, want unmatched/no_matching_policy", audit, err)
+				if err := json.Unmarshal(audit, &event); err != nil || event.Decision != "unmatched" || event.ReasonCode != tc.wantReason {
+					t.Fatalf("audit event=%s err=%v, want unmatched/%s", audit, err, tc.wantReason)
 				}
 			}
 		})

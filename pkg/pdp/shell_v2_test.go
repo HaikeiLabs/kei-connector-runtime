@@ -245,8 +245,8 @@ func TestAuthorizeShellUnsupportedSyntaxReasonSaysWhatIsSupported(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "shell stage 1: unsupported_redirection; use one command, or commands joined with && || ; | or newlines; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
-	if d.Allow || d.ReasonCode != ReasonUnsupportedShellSyntax || d.SyntaxCode != "unsupported_redirection" || d.ShellStage != 1 || d.Reason != want {
+	want := "shell stage 1: unsupported_redirection; Kei cannot parse this line, so no policy decided it (unmatched); use one command, or commands joined with && || ; | or newlines; redirects other than 2>&1 and /dev/null, subshells, substitutions and globs are not supported"
+	if d.Allow || !d.Unparsed || d.ReasonCode != ReasonUnsupportedShellSyntax || d.SyntaxCode != "unsupported_redirection" || d.ShellStage != 1 || d.Reason != want {
 		t.Fatalf("decision=%+v; want reason %q", d, want)
 	}
 }
@@ -269,7 +269,7 @@ func TestAuthorizeShellDenyNamesTheFailingStage(t *testing.T) {
 	}{
 		{"policy deny at stage 2", "cd x && rm -rf y", "shell stage 2: ", 2, false},
 		{"unmatched at stage 2", "cd x\nwhoami", "shell stage 2: ", 2, false},
-		{"syntax at stage 2", "cd x && ls *.go", "shell stage 2: unsupported_glob; use one command", 2, false},
+		{"syntax at stage 2", "cd x && ls *.go", "shell stage 2: unsupported_glob; Kei cannot parse this line", 2, false},
 		{"allowed line names no stage", "cd x && cd y", "", 0, true},
 	}
 	for _, tc := range tests {
@@ -299,5 +299,96 @@ func TestAuthorizeShellDenyNamesTheFailingStage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A line Kei cannot parse is unmatched, so the harness's own default applies,
+// unless a deny target of the effective policy appears anywhere in it: then
+// it stays denied, naming that policy. Parseable lines are unchanged.
+func TestAuthorizeShellUnparseableIsUnmatchedUnlessADenyTargetAppears(t *testing.T) {
+	policybundle.SetV2SchemaValidator(func([]byte) error { return nil })
+	t.Cleanup(func() { policybundle.SetV2SchemaValidator(nil) })
+	now := time.Now().UTC()
+	policies := []map[string]any{
+		shellPolicy("p-echo", "user:u-alice", "shell:echo", "permit", 10, nil),
+		shellPolicy("p-status", "user:u-alice", "shell:git status", "permit", 10, nil),
+		shellPolicy("d-rm", "user:u-alice", "shell:rm -rf", "deny", 10, nil),
+		shellPolicy("d-push", "user:u-alice", "shell:git push --force", "deny", 10, nil),
+		shellPolicy("d-bob", "user:u-bob", "shell:curl", "deny", 10, nil),
+	}
+	tests := []struct {
+		name, command string
+		unmatched     bool   // unparsed and no deny target: unmatched
+		syntaxCode    string // for unmatched
+		denyPolicy    string // for a deny
+	}{
+		{"substitution", "echo $(date)", true, "command_substitution", ""},
+		{"newline inside quotes", "echo 'a\nb'", true, "control_character", ""},
+		{"glob", "ls *.go", true, "unsupported_glob", ""},
+		{"tilde", "cat ~/notes", true, "tilde_expansion", ""},
+		{"redirect", "git status > out.txt", true, "unsupported_redirection", ""},
+		{"another subject's deny target does not trip", "echo $(curl x)", true, "command_substitution", ""},
+		{"rm -rf inside a substitution stays denied", "echo $(rm -rf /tmp/x)", false, "", "d-rm"},
+		{"rm -rf in backticks stays denied", "echo `rm -rf y`", false, "", "d-rm"},
+		{"deny target after an unparseable stage", "ls *.go; git push --force", false, "", "d-push"},
+		{"absolute path to a denied command", "/bin/rm -rf y > out", false, "", "d-rm"},
+		{"parseable joined line still denies at its stage", "git status && git push --force", false, "", "d-push"},
+		{"parseable lines split on newlines still deny", "git status\ngit push --force", false, "", "d-push"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := NewSessions()
+			sessionID, err := sessions.Create(Subject{UserID: "u-alice", Source: "discord", ExternalID: "discord-alice", Status: StatusLinked})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, _ := newTestEvaluator(t, now, shellV2Bundle(t, now, []map[string]any{linkedIdentity("engineering")}, policies), sessions)
+			res, err := e.Decide(context.Background(), DecideRequest{Session: sessionID, Target: Target{Shell: tc.command}, TrustedAgent: testAgent, AgentID: testAgent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := res.Decision
+			if d.Allow {
+				t.Fatalf("decision=%+v; an unparseable or denied line is never allowed", d)
+			}
+			if tc.unmatched {
+				if !res.Unmatched || !d.Unparsed || d.ReasonCode != ReasonUnsupportedShellSyntax || d.SyntaxCode != tc.syntaxCode {
+					t.Fatalf("result=%+v; want unmatched, unparsed, unsupported_shell_syntax/%s", res, tc.syntaxCode)
+				}
+				if !strings.Contains(d.Reason, "cannot parse this line") {
+					t.Fatalf("reason=%q; want it to say the line is unmatched because it cannot be parsed", d.Reason)
+				}
+				return
+			}
+			if res.Unmatched || d.Unparsed || d.ReasonCode != "policy_deny" || d.PolicyID != tc.denyPolicy {
+				t.Fatalf("result=%+v; want a policy_deny by %s", res, tc.denyPolicy)
+			}
+		})
+	}
+}
+
+// The deny reason for an unparseable line names the policy and its target.
+func TestAuthorizeShellUnparseableDenyNamesThePolicy(t *testing.T) {
+	policybundle.SetV2SchemaValidator(func([]byte) error { return nil })
+	t.Cleanup(func() { policybundle.SetV2SchemaValidator(nil) })
+	now := time.Now().UTC()
+	sessions := NewSessions()
+	sessionID, err := sessions.Create(Subject{UserID: "u-alice", Source: "discord", ExternalID: "discord-alice", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies := []map[string]any{shellPolicy("d-rm", "user:u-alice", "shell:rm -rf", "deny", 10, nil)}
+	e, _, _ := newTestEvaluator(t, now, shellV2Bundle(t, now, []map[string]any{linkedIdentity("engineering")}, policies), sessions)
+	d, err := e.AuthorizeShell(context.Background(), sessionID, "echo $(rm -rf /tmp/private-marker)", testAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"d-rm", "shell:rm -rf", "command_substitution"} {
+		if !strings.Contains(d.Reason, want) {
+			t.Fatalf("reason=%q; want it to name %q", d.Reason, want)
+		}
+	}
+	if strings.Contains(d.Reason, "private-marker") {
+		t.Fatalf("reason=%q echoes command text", d.Reason)
 	}
 }

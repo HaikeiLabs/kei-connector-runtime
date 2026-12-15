@@ -114,3 +114,28 @@ func TestShellDenyStageReachesTheShippedAuditRecord(t *testing.T) {
 		t.Fatalf("audit line echoed command text: %s", line)
 	}
 }
+
+// An unparseable line answers and audits as unmatched, with the reason and
+// construct, and still without command text.
+func TestUnparseableShellAuditsAsUnmatched(t *testing.T) {
+	const command = "ls private-marker*.go"
+	d := pdp.Decision{
+		ReasonCode: pdp.ReasonUnsupportedShellSyntax, SyntaxCode: "unsupported_glob", ShellStage: 1, Unparsed: true,
+		DenySource: "policy", Reason: "shell stage 1: unsupported_glob; Kei cannot parse this line, so no policy decided it (unmatched)",
+	}
+	local := &LocalPDP{Sessions: pdp.NewSessions()}
+	line := local.decisionEventJSONWithUnmatched(socketAuthorizeRequest{Tool: "shell", ShellCommand: command}, pdp.DefaultSession, d, "", true)
+	var shipped DecisionEvent
+	if err := json.Unmarshal(line, &shipped); err != nil {
+		t.Fatal(err)
+	}
+	if shipped.Decision != "unmatched" || shipped.ReasonCode != "unsupported_shell_syntax" {
+		t.Fatalf("shipped decision=%q reason_code=%q; want unmatched / unsupported_shell_syntax", shipped.Decision, shipped.ReasonCode)
+	}
+	if shipped.PolicyReason == nil || !strings.Contains(*shipped.PolicyReason, "cannot parse this line") {
+		t.Fatalf("shipped policy_reason=%v; want the unparseable reason", shipped.PolicyReason)
+	}
+	if strings.Contains(string(line), "private-marker") {
+		t.Fatalf("audit line echoed command text: %s", line)
+	}
+}

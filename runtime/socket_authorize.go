@@ -1526,7 +1526,7 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 		Decision: "deny", BundleState: d.BundleState, DenySource: d.DenySource, ReasonCode: string(d.ReasonCode),
 		SyntaxCode: authorizeSyntaxCode(d), CredentialKind: credentialKind,
 	}
-	if unmatched && d.ReasonCode == "no_matching_policy" {
+	if unmatched && (d.ReasonCode == "no_matching_policy" || d.Unparsed) {
 		e.Decision = "unmatched"
 	} else if d.Allow {
 		e.Decision = "allow"
