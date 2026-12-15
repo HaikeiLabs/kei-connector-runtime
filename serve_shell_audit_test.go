@@ -142,11 +142,17 @@ func TestServeWithoutUsableRecipientShipsDigestOnly(t *testing.T) {
 func TestServeLoadsAuditRecipientsAtStartup(t *testing.T) {
 	loaded := make(chan struct{}, 16)
 	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/runtime/audit-encryption-recipients" {
+		switch r.URL.Path {
+		case "/api/v1/runtime/audit-encryption-recipients":
 			select {
 			case loaded <- struct{}{}:
 			default:
 			}
+		case "/api/v1/runtime:heartbeat":
+			// A rejected heartbeat stops serve, which could then exit
+			// before its first recipient fetch.
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		http.NotFound(w, r)
 	}))

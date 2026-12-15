@@ -538,9 +538,13 @@ an access grant (its target names only the tool) still permit the tool call on
 credential; the audit record is the same deny record as any other release
 deny. The check reads only the in-memory bundle. A direct capability permit
 (a check with no `tool` selector) never permits a harness tool, so it releases
-nothing. `connector_binding` tools are unchanged: the bundle binds each one to
-exactly one connector, and its release re-evaluates the complete plan for that
-connector.
+nothing. For an operation with an eligible tool policy that also names its
+`capability` and exact opaque `resource`, that operation-scoped policy is
+required for release; broader tool/connector permits cannot bypass its resource
+condition. Resource strings are matched literally, without parsing or
+normalization. `connector_binding` tools are unchanged: the bundle binds each
+one to exactly one connector, and its release re-evaluates the complete plan
+for that connector.
 
 A permit that names a connector matches only a call that names the same one, on
 `/v1/authorize` too. A harness that uses the connector's credential sends the

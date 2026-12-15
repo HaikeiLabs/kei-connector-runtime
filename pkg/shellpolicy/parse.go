@@ -88,8 +88,9 @@ const (
 // newlines. Blank lines are ignored, and a newline after an operator continues
 // the line. A # that starts an unquoted word begins a comment to the end of
 // the line, as in the shell, so nothing after it runs.
-// Words follow shell quoting: single quotes are literal, double quotes reject
-// $ ` and backslash, a backslash escapes one character. The only redirects
+// Words follow shell quoting: single quotes are literal; double quotes reject
+// $ and ` and keep a backslash literal except before $ ` " and \; an unquoted
+// backslash escapes one character. The only redirects
 // accepted (and dropped from argv) are 2>&1 and >, 1>, 2> to /dev/null.
 // Everything else rejects the whole line rather than guess shell semantics.
 // It is not a general shell parser.
@@ -198,7 +199,19 @@ func ParseWithStage(command string) ([][]string, DiagnosticCode, int) {
 					return nil, expansionDiagnostic(runes, i), len(stages) + 1
 				}
 				if runes[i] == '\\' {
-					return nil, DiagnosticMalformedQuoting, len(stages) + 1
+					// As in the shell, a backslash escapes only $ ` " and \
+					// inside double quotes; before anything else it is literal.
+					if i+1 == len(runes) {
+						return nil, DiagnosticMalformedQuoting, len(stages) + 1
+					}
+					switch next := runes[i+1]; {
+					case unicode.IsControl(next):
+						return nil, DiagnosticControlCharacter, len(stages) + 1
+					case next == '$' || next == '`' || next == '"' || next == '\\':
+						i++
+						word.WriteRune(next)
+						continue
+					}
 				}
 				word.WriteRune(runes[i])
 			}

@@ -1,5 +1,27 @@
-# Tool manifest v3 routes
+# Move a v2 or v3 tool manifest to v4
 
-A v3 connector route carries both explicit `agent_id` and `connector_id`, plus non-empty `required_capabilities`. Runtime validates this closed route shape but does not infer either identity from caller/default-agent metadata. The catalog is authoritative for confirming installation assignment and the exact workspace/agent/connector binding and capability subset during sync.
+`kei.tool-manifest/v2` and `kei.tool-manifest/v3` were sunset on 2026-12-11.
+Send `kei.tool-manifest/v4`. See
+[Tool manifest v4](tool-manifest-v4.md).
 
-Harness-native routes use `harness_executor` and omit connector-only capabilities and resource types. V3 remains supported and must be explicitly negotiated; a missing, mismatched, unsupported, or unacknowledged protocol fails closed before sync. Runtime also supports v4, which adds validated connector operation plans and merge sync; see [Tool manifest v4](tool-manifest-v4.md). The shared v3 wire example is `fixtures/kei/tool-manifest.v3.json` in Agentware.
+1. Set `schema` to `kei.tool-manifest/v4`.
+2. From v2 only: give every tool a `service` and a `route`, and set
+   `operation_class` to `read` or `write`.
+3. For each `harness_executor` tool, remove `required_capabilities` and
+   `resource_types` if they are there. Do not add a `plan`.
+4. For each `connector_binding` tool, add a `plan`. v4 rejects a connector
+   tool without one. Keep `resource_types` only if an operation in the plan
+   names a resource.
+5. Choose `sync_mode`. v2 and v3 always replaced the whole set, and v4 does
+   the same if you leave the field out: every tool this installation
+   registered that is not in the file is removed. Set `"sync_mode": "merge"`
+   to keep them.
+6. If you call the API yourself, send
+   `Accept: application/vnd.kei.tool-manifest.v4+json`.
+
+## What kei-proxy does with a v3 file
+
+kei-proxy 0.17.0 or later sends only v4 to Kei. It converts a v3 manifest first
+and logs a deprecation warning. It cannot convert a v3 `connector_binding` tool,
+because v3 has no `plan`, so it rejects the whole manifest. Do not rely on the
+conversion: send v4.

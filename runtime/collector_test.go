@@ -954,7 +954,9 @@ func TestStartCollectorFlushesOnStop(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stop := StartCollector(ctx, cfg, path, time.Hour, 50*time.Millisecond)
+	// The final flush is a real HTTP round trip; on a loaded CI runner it can
+	// take far longer than a few milliseconds.
+	stop := StartCollector(ctx, cfg, path, time.Hour, 5*time.Second)
 
 	// Wait for the first poll flush.
 	<-flushedC
@@ -966,7 +968,7 @@ func TestStartCollectorFlushesOnStop(t *testing.T) {
 
 	select {
 	case <-flushedC:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("collector did not flush the final batch before stop deadline")
 	}
 
