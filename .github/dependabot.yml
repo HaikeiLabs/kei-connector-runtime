@@ -1,5 +1,7 @@
 # Routine version updates, one grouped PR per ecosystem each week.
-# Minor and patch bumps are grouped; major bumps open their own PRs.
+# Minor and patch bumps are grouped. GitHub Actions majors join the same
+# group. Library majors stay one PR per dependency, and a bump that spans
+# several directories lands as one PR (group-by: dependency-name).
 # Security updates are enabled separately in the repository settings.
 version: 2
 updates:
@@ -15,8 +17,13 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      github-actions-minor-patch:
+      # Action majors are mostly Node runtime bumps: one PR for every
+      # action update, major included.
+      github-actions:
+        patterns:
+          - "*"
         update-types:
+          - major
           - minor
           - patch
 
