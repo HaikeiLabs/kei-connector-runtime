@@ -177,7 +177,7 @@ jobs:
       # The connector contract is a released private module, so both need
       # authenticated access to GitHub.
       - name: Import GPG signing key
-        uses: crazy-max/ghaction-import-gpg@v6
+        uses: crazy-max/ghaction-import-gpg@v7
         with:
           gpg_private_key: ${{ secrets.GORELEASER_SIGNING_KEY }}
           passphrase: ''
