@@ -55,7 +55,7 @@ func TestRuntimeDaemonReleaseWorkflowStaticValidation(t *testing.T) {
 		"authorize_manual_release:", "Require repository or organization owner",
 		"LATEST_TAG=\"$(git tag --list 'proxy-v*'", "INPUT_BUMP", "proxy-v0.0.1",
 		"on:\n  workflow_dispatch:", "proxy-v${MAJOR}.${MINOR}.${PATCH}", "runs-on: ubuntu-latest", "runs-on: kei-proxy-release", "AWS_S3_RELEASES_BUCKET",
-		"actions/create-github-app-token@v1", "RELEASE_APP_ID", "RELEASE_APP_PRIVATE_KEY",
+		"actions/create-github-app-token@v3", "RELEASE_APP_ID", "RELEASE_APP_PRIVATE_KEY",
 		"https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs",
 		"if: github.ref == 'refs/heads/main' && needs.validate-tag.result == 'success'",
 		"AWS_S3_RELEASES_REGION", "goreleaser/goreleaser-action@v6", ".goreleaser.yaml",
