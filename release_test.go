@@ -58,7 +58,7 @@ func TestRuntimeDaemonReleaseWorkflowStaticValidation(t *testing.T) {
 		"actions/create-github-app-token@v1", "RELEASE_APP_ID", "RELEASE_APP_PRIVATE_KEY",
 		"https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs",
 		"if: github.ref == 'refs/heads/main' && needs.validate-tag.result == 'success'",
-		"AWS_S3_RELEASES_REGION", "goreleaser/goreleaser-action@v6", ".goreleaser.yaml",
+		"AWS_S3_RELEASES_REGION", "goreleaser/goreleaser-action@v7", ".goreleaser.yaml",
 		"kei-proxy/", "scripts/install.sh", "kei-proxy/install.sh", "channel=$CHANNEL",
 		"GORELEASER_SIGNING_KEY",
 	} {

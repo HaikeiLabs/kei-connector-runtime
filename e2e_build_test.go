@@ -69,7 +69,7 @@ func TestReleaseBuildsNeverUseE2ETag(t *testing.T) {
 	}
 	// The release job checks the binaries it built, after GoReleaser.
 	workflow := readReleaseFile(t, filepath.Join(".github", "workflows", "release.yaml"))
-	_, afterRelease, _ := strings.Cut(workflow, "goreleaser/goreleaser-action@v6")
+	_, afterRelease, _ := strings.Cut(workflow, "goreleaser/goreleaser-action@v7")
 	for _, want := range []string{"Verify release binaries exclude the e2e build", "go version -m"} {
 		if !strings.Contains(afterRelease, want) {
 			t.Errorf("release workflow lacks the e2e artifact check (%q after GoReleaser)", want)
