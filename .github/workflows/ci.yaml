@@ -33,7 +33,7 @@ jobs:
     env:
       CGO_ENABLED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
@@ -121,7 +121,7 @@ jobs:
       SMOKE_NETWORK: kei-proxy-runtime-ci-${{ github.run_id }}-${{ github.run_attempt }}
       SMOKE_VOLUME: kei-proxy-runtime-socket-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Wait for Docker daemon
         run: |
