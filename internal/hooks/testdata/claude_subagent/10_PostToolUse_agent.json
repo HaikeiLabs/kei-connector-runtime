@@ -1,0 +1,92 @@
+{
+  "session_id": "9575cfff-9120-4fd0-930c-7cc6211a0dc8",
+  "transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8.jsonl",
+  "cwd": "/home/user/proj",
+  "prompt_id": "40fa015f-35b3-4b59-9a5d-40230e2e9996",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "Read a.txt and report contents",
+    "prompt": "Use the Read tool to read the file /home/user/proj/a.txt and report its full contents back verbatim. Do not modify anything.",
+    "subagent_type": "Explore",
+    "run_in_background": false
+  },
+  "tool_response": {
+    "status": "completed",
+    "prompt": "Use the Read tool to read the file /home/user/proj/a.txt and report its full contents back verbatim. Do not modify anything.",
+    "agentId": "a06a746ca1838f1b0",
+    "agentType": "Explore",
+    "toolsUsed": [
+      "Read"
+    ],
+    "harnessNoteCount": 0,
+    "harnessTailCount": 0,
+    "adviceNotes": [],
+    "harnessSectionHash": "d25dd3f317383745",
+    "content": [
+      {
+        "type": "text",
+        "text": "The file contains two lines:\n\n```\nhello\n\n```\n\nLine 1 is `hello`. Line 2 is empty. The Read tool numbers lines but does not show whether the file ends with a newline, so I can't tell whether it is `hello\\n` or `hello\\n\\n`. I did not modify anything."
+      }
+    ],
+    "resolvedModel": "claude-haiku-5-5",
+    "totalDurationMs": 3604,
+    "totalTokens": 12847,
+    "totalToolUseCount": 1,
+    "usage": {
+      "output_tokens_details": {
+        "thinking_tokens": 251
+      },
+      "input_tokens": 2,
+      "cache_creation_input_tokens": 1145,
+      "cache_read_input_tokens": 11352,
+      "output_tokens": 348,
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 0,
+        "ephemeral_5m_input_tokens": 1145
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 348,
+          "cache_read_input_tokens": 11352,
+          "cache_creation_input_tokens": 1145,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 1145,
+            "ephemeral_1h_input_tokens": 0
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "toolStats": {
+      "readCount": 1,
+      "searchCount": 0,
+      "bashCount": 0,
+      "editFileCount": 0,
+      "linesAdded": 0,
+      "linesRemoved": 0,
+      "otherToolCount": 0
+    },
+    "toolsUsedLine": "<tools-used-before-summary>Read</tools-used-before-summary>",
+    "canContinueAgent": true
+  },
+  "tool_use_id": "toolu_01C473CogQYfB9RDHSAT11uE",
+  "duration_ms": 3604
+}

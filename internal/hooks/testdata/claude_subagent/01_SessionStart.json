@@ -1,0 +1,7 @@
+{
+  "session_id": "9575cfff-9120-4fd0-930c-7cc6211a0dc8",
+  "transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8.jsonl",
+  "cwd": "/home/user/proj",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

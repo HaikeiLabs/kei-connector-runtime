@@ -36,23 +36,46 @@ func (s *TraceStamper) active() bool {
 	return s != nil && s.sessions != nil && s.features != nil && s.features.Has(FeatureTraceRefV1)
 }
 
-// stamp resolves req to its trace session and root run. ok is false when the
-// request has no session key or the result breaks the wire rule.
-func (s *TraceStamper) stamp(req sessionid.Request, linkage traceref.Linkage) (ref *traceref.TraceRef, sessionRef string, ok bool) {
+// subagentRun names the harness's own subagent a record comes from. The zero
+// value is the session's root run.
+type subagentRun struct {
+	// NativeAgentID is the harness's subagent ID; it is the run key.
+	NativeAgentID string
+	AgentType     string
+}
+
+// stamp resolves req to its trace session and to the record's run: the root
+// run, or for a subagent a child run whose parent is the root run (Claude
+// Code subagents do not nest). ok is false when the request has no session
+// key or the result breaks the wire rule.
+func (s *TraceStamper) stamp(req sessionid.Request, linkage traceref.Linkage, sub subagentRun) (ref *traceref.TraceRef, sessionRef string, ok bool) {
 	sess, err := s.sessions.Resolve(req)
 	if err != nil {
 		return nil, "", false
 	}
-	run, err := s.sessions.RunID(sess.TraceSessionID, sessionid.RootRun)
+	root, err := s.sessions.RunID(sess.TraceSessionID, sessionid.RootRun)
 	if err != nil {
 		return nil, "", false
 	}
-	r := traceref.TraceRef{TraceSessionID: sess.TraceSessionID, AgentRunID: run, Linkage: linkage}
+	r := traceref.TraceRef{TraceSessionID: sess.TraceSessionID, AgentRunID: root, Linkage: linkage}
+	if sub.NativeAgentID != "" && sub.NativeAgentID != sessionid.RootRun {
+		child, err := s.sessions.RunID(sess.TraceSessionID, sub.NativeAgentID)
+		if err != nil {
+			return nil, "", false
+		}
+		parent := root // a copy, so root runs do not pay for the pointer
+		r.AgentRunID, r.ParentAgentRunID, r.Linkage = child, &parent, traceref.LinkageHook
+		r.NativeAgentID, r.AgentType = sub.NativeAgentID, sub.AgentType
+	}
 	if !s.features.Has(FeatureSubagentFieldsV1) {
 		r = r.WithoutSubagentFields()
 	}
 	if r.Validate() != nil {
-		return nil, "", false
+		// Over-long native fields are display-only: drop them, keep the run.
+		r = r.WithoutSubagentFields()
+		if r.Validate() != nil {
+			return nil, "", false
+		}
 	}
 	if req.KSToken != "" {
 		sessionRef = sessionid.KSRef(req.KSToken)
@@ -77,7 +100,7 @@ func (s *TraceStamper) stampBatch(b *parsedBatch) {
 		// A decision record comes from the socket: an SDK or custom session
 		// known by its ks_ token, at its root run.
 		if ks := b.decisionKS[ref.i]; ks != "" {
-			if tr, sessionRef, ok := s.stamp(sessionid.Request{KSToken: ks}, traceref.LinkageNone); ok {
+			if tr, sessionRef, ok := s.stamp(sessionid.Request{KSToken: ks}, traceref.LinkageNone, subagentRun{}); ok {
 				e.Trace, e.SessionRef = tr, sessionRef
 			}
 		}
@@ -92,6 +115,10 @@ type spoolHarnessSession struct {
 	// SessionID is the raw ks_ token (KEI_SESSION_ID); it is never sent.
 	SessionID     string `json:"session_id"`
 	SessionSource string `json:"session_source"`
+	// AgentID and AgentType name the Claude Code subagent that made the
+	// call; empty for the main agent.
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
 }
 
 var (
@@ -108,18 +135,20 @@ func (s *TraceStamper) stampHarness(raw json.RawMessage, active bool) json.RawMe
 	if active {
 		var sess spoolHarnessSession
 		if json.Unmarshal(raw, &sess) == nil {
-			linkage := traceref.LinkageUnknown
+			linkage, sub := traceref.LinkageUnknown, subagentRun{}
 			if sess.HarnessKind == "claude" {
-				// I2 stamps root runs; Claude Code subagent runs (linkage
-				// hook) come with the subagent hook fields.
+				// Claude Code names the subagent on every hook input inside
+				// one (agent_id, agent_type); without them the record is the
+				// main agent's, the root run.
 				linkage = traceref.LinkageNone
+				sub = subagentRun{NativeAgentID: sess.AgentID, AgentType: sess.AgentType}
 			}
 			tr, sessionRef, _ = s.stamp(sessionid.Request{
 				HarnessKind:      sess.HarnessKind,
 				HarnessSessionID: sess.HarnessSessionID,
 				KSToken:          sess.SessionID,
 				PIDFallback:      sess.SessionSource == sessionid.SourcePIDFallback,
-			}, linkage)
+			}, linkage, sub)
 		}
 	}
 	hasKeys := bytes.Contains(raw, traceKey) || bytes.Contains(raw, sessionRefKey)
