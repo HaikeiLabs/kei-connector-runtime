@@ -742,7 +742,138 @@ Environment=KEI_RUNTIME_CONTROL_PLANE_URL=https://...
 
 The service manager creates `/run/kei-proxy` owned by `kei-runtime` and removes
 it when the service stops. The harness process, also running as `kei-runtime`,
-opens the socket directly.
+opens the socket directly. Restart this system-level unit with
+`sudo systemctl restart kei-proxy.service` after replacing the binary. The
+`kei upgrade` command does not restart a system-level unit; it can restart the
+supported user-level serve agent described below, but it does not use `sudo`.
+
+### Serve process lifecycle and upgrades
+
+`kei-proxy serve` is a foreground daemon; the command itself does not install a
+service or daemonize. Use a service manager or container supervisor when the
+runtime must survive logout, reboot, or process failure. This is an OS lifecycle
+choice, not a Kei policy requirement. For an interactive local harness, running
+`kei-proxy serve` in its own terminal is also valid, provided it remains running
+and the harness uses the same socket path and OS user.
+
+After `kei upgrade` replaces the binaries, it restarts the recognized user-level
+serve agent if one is installed. It also attempts to restart the standard
+runtime LaunchAgent (`com.haikeilabs.kei-runtime`) on macOS. If a custom wrapper
+runs `serve` under that runtime agent, the wrapper is restarted by that path;
+the serve-specific stale-process warning may still report its PID because it
+only recognizes the dedicated serve-agent label. Check `kei doctor` or
+`launchctl print` before stopping a reported process.
+
+- macOS LaunchAgent: `~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist`
+  (`launchctl kickstart -k gui/$(id -u)/com.haikeilabs.kei-proxy-serve`)
+- Linux systemd user unit: `~/.config/systemd/user/kei-proxy-serve.service`
+  (`systemctl --user restart kei-proxy-serve`)
+
+Those commands restart an existing service; they do not install one. `kei`
+currently has no `kei-proxy serve install` command. The following is a manual
+macOS user LaunchAgent setup. A system-level Linux unit such as the example
+above must be restarted through its own service manager.
+
+#### Install a macOS LaunchAgent
+
+A LaunchAgent runs as the logged-in user and starts at login. Check whether an
+existing LaunchAgent already starts `kei-proxy serve`; do not install a second
+agent for a process that is already supervised. Before loading a new agent,
+stop any existing `kei-proxy serve` process so the new process can own the
+socket and runtime state. Find the installed binary with `command -v kei-proxy`
+and use its absolute path below; launchd does not use your interactive shell's
+`PATH`.
+
+Create the LaunchAgents and log directories if needed:
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+```
+
+Create `~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist` with this
+content, replacing the binary path, control-plane URL, and token locally. Use
+the same runtime installation credential and control-plane URL configured for
+your runtime. `serve` reads these values from its environment and has no
+`--config` option.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.haikeilabs.kei-proxy-serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/kei-proxy</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/USERNAME/Library/Logs/kei-proxy-serve.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/USERNAME/Library/Logs/kei-proxy-serve.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KEI_RUNTIME_CONTROL_PLANE_URL</key>
+    <string>https://runtime.haikeilabs.com</string>
+    <key>KEI_RUNTIME_TOKEN</key>
+    <string>REPLACE_WITH_RUNTIME_TOKEN</string>
+  </dict>
+</dict>
+</plist>
+```
+
+This direct-environment example stores a second plaintext copy of the runtime
+token in the plist. Mode `0600` restricts access by other local accounts, but
+does not encrypt the file. Prefer a wrapper that retrieves the token from your
+secret manager at launch when available; Kei does not currently provide that
+wrapper. If you use this simpler fallback, set the plist to owner-only
+permissions (`chmod 600`) and do not put the real token in shell commands, shell
+history, or source control. When rotating the runtime token, update the plist
+and reload the agent using the commands below.
+
+If this label is already loaded, boot it out before reloading the definition:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.haikeilabs.kei-proxy-serve"
+```
+
+Validate and load the agent:
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist"
+chmod 600 "$PLIST"
+plutil -lint "$PLIST"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+launchctl print "gui/$(id -u)/com.haikeilabs.kei-proxy-serve"
+kei-proxy status
+```
+
+To restart it manually, run the `launchctl kickstart` command above. To apply
+changes to the plist, unload and load it again:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.haikeilabs.kei-proxy-serve"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+```
+
+To remove the agent, `bootout` it and then delete the plist. When installed at
+the standard path, `kei upgrade` detects and restarts this agent automatically.
+
+If `kei upgrade` finds a `kei-proxy serve` process not managed by either
+recognized service path (for example, one started by hand or by a harness), it
+reports the PID and does not kill it. Restart it through the program or
+supervisor that started it. A custom wrapper under the runtime LaunchAgent may
+already have been restarted even if the serve-specific warning lists its PID;
+verify the loaded job and binary version before stopping it. For a foreground
+terminal, stop it with Ctrl-C and relaunch
+`kei-proxy serve` in the same configured environment; for an unmanaged
+background process, stop the reported PID and relaunch it. A replaced binary
+does not change the code in an already-running process.
 
 ### Docker same-container deployment
 
