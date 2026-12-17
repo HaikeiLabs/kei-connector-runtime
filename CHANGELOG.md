@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed: shell syntax hints name the construct and one allowed rewrite
+
+The static `hint` on an `unsupported_shell_syntax` answer now names the
+construct by its own token and gives one rewrite Kei accepts: a glob points to
+an explicit file list or `rg -g`, `~` to an absolute path, unquoted `( )` to a
+quoted argument or `git commit -F FILE`, and an unclosed quote to closing it
+(with `rg -e A -e B` for alternation). The hints no longer say "Reformulate
+only if you can preserve its meaning", which made weaker models deliberate
+instead of rewriting. Reason codes, `syntax_code` values and decisions are
+unchanged, and the hint still carries no command text, snippet or offset
+(HAI-1466).
+
 ### Changed: unparseable shell lines are unmatched unless a denied command appears
 
 A shell line the parser cannot read (a substitution, glob, `~`, an unsupported

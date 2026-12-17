@@ -26,22 +26,25 @@ func Hint(reasonCode string) string {
 	return hints[reasonCode]
 }
 
+// shellSyntaxHints names each construct by its own token and gives one
+// allowed rewrite. The text is static: it never carries command text, a
+// snippet or an offset (see docs/unix-socket.md).
 var shellSyntaxHints = map[string]string{
-	"parameter_expansion":       "Kei cannot safely evaluate parameter expansion. Reformulate only if you can preserve the command's meaning using supported shell syntax; the resulting command must still pass policy.",
-	"command_substitution":      "Kei cannot safely evaluate command substitution. Reformulate only if you can preserve the command's meaning using supported shell syntax; the resulting command must still pass policy.",
-	"backtick_substitution":     "Kei cannot safely evaluate backtick substitution. Reformulate only if you can preserve the command's meaning using supported shell syntax; the resulting command must still pass policy.",
-	"unsupported_redirection":   "This redirection is outside Kei's supported shell grammar. Use only a supported redirection if it preserves the intended behavior; the resulting command must still pass policy.",
-	"unsupported_grouping":      "This shell grouping construct is outside Kei's supported grammar. Reformulate only if you can preserve the command's meaning using supported syntax; the resulting command must still pass policy.",
-	"unsupported_glob":          "Kei cannot safely expand globs. Replace them only with an equivalent explicit argument list; the resulting command must still pass policy.",
-	"unsupported_background":    "Background shell execution is outside Kei's supported grammar. Use a foreground operation only if that preserves the intended behavior; it must still pass policy.",
-	"tilde_expansion":           "Kei cannot safely expand a tilde path. Use an explicit path only if it preserves the intended target; the resulting command must still pass policy.",
-	"history_expansion":         "Shell history expansion is outside Kei's supported grammar. Reformulate only if you can preserve the command's meaning using supported syntax; it must still pass policy.",
-	"shell_comment":             "A # inside a word is outside Kei's supported grammar; a comment must start a word. Reformulate only if you can preserve the command's meaning using supported syntax; it must still pass policy.",
-	"malformed_quoting":         "Kei could not safely parse the quoting or escape syntax. Correct it without changing the intended command; the resulting command must still pass policy.",
-	"control_character":         "Control characters other than a newline between commands (tabs, carriage returns, a newline inside quotes) are outside Kei's supported shell grammar. Remove them only if the command's intended behavior is preserved; the resulting command must still pass policy.",
-	"input_too_large":           "The shell command exceeds Kei's parser limit. Reduce it without changing its intended behavior; the resulting command must still pass policy.",
-	"invalid_command_structure": "Kei could not parse the command structure safely. Reformulate only within the documented grammar; the resulting command must still pass policy.",
-	"invalid_input":             "Kei could not parse the shell input safely. Correct the input without changing its intended behavior; the resulting command must still pass policy.",
+	"parameter_expansion":       "Kei does not expand $VAR or ${...}. Write the value literally, for example an absolute path in place of $HOME. The new command must still pass policy.",
+	"command_substitution":      "Kei does not run $(...). Run the inner command on its own first, then write its output literally into the next command. The new command must still pass policy.",
+	"backtick_substitution":     "Kei does not run `...` backticks. Run the inner command on its own first, then write its output literally into the next command. The new command must still pass policy.",
+	"unsupported_redirection":   "Kei accepts only 2>&1 and >, 1> or 2> to /dev/null. Drop the other redirect, or use the tool's own output option, for example sort -o FILE. The new command must still pass policy.",
+	"unsupported_grouping":      "Kei does not run unquoted ( ) or { } grouping. If the parentheses are text, quote the argument, for example git commit -m 'feat(x): y', or use git commit -F FILE; otherwise split the group into separate commands.",
+	"unsupported_glob":          "Kei does not expand unquoted *, ? or [...] globs. List the files explicitly, or let the tool filter them, for example rg -g '*.ts' PATTERN DIR. The new command must still pass policy.",
+	"unsupported_background":    "Kei does not run commands in the background with a trailing &. Drop the & and run the command in the foreground; chain commands with &&. The new command must still pass policy.",
+	"tilde_expansion":           "Kei does not expand ~ at the start of a path. Use the absolute path instead, for example /Users/NAME/code in place of ~/code. The new command must still pass policy.",
+	"history_expansion":         "Kei does not expand ! history references such as !! or !$. Write the command out in full, and put a literal ! in single quotes, for example 'a!b'. The new command must still pass policy.",
+	"shell_comment":             "Kei reads # as a comment only at the start of a word. Put a # that is text in quotes, for example 'a#b', or put a space before a comment's #. The new command must still pass policy.",
+	"malformed_quoting":         "Kei could not read a quote or backslash: a quote is not closed, or a backslash ends the line. Close every quote. For alternation use rg 'A|B' or rg -e A -e B in place of \\|. The new command must still pass policy.",
+	"control_character":         "Kei accepts a newline only between commands, not tabs, carriage returns or a newline inside quotes. Use spaces, and put multi-line text in a file, for example git commit -F FILE. The new command must still pass policy.",
+	"input_too_large":           "The command is longer than Kei's parser limit. Split it into several shorter commands, or move long text into a file the command reads. The new command must still pass policy.",
+	"invalid_command_structure": "Kei could not find a complete command, for example an operator (&& || ; |) with no command after it, or too many commands in one line. Give every operator a command on both sides, or split the line.",
+	"invalid_input":             "The command is empty or is not valid UTF-8. Send one command as plain UTF-8 text. The new command must still pass policy.",
 }
 
 // ShellSyntaxHint returns a static, bounded remediation for a parser category.

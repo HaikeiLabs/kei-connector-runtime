@@ -96,3 +96,41 @@ func TestHintUnknownCodeIsEmpty(t *testing.T) {
 		}
 	}
 }
+
+// TestShellSyntaxHintNamesConstructAndAllowedRewrite pins, for each construct
+// coding agents hit most (HAI-1466), that the hint names the construct's own
+// token and one concrete allowed rewrite, and does not invite deliberation.
+// The hint is static: it never carries command text, a snippet or an offset.
+func TestShellSyntaxHintNamesConstructAndAllowedRewrite(t *testing.T) {
+	tests := []struct {
+		code    string
+		token   string // the construct's token, as the hint names it
+		rewrite string // one allowed rewrite the hint must give
+	}{
+		{code: "malformed_quoting", token: "quote", rewrite: "rg -e A -e B"},
+		{code: "unsupported_glob", token: "*", rewrite: "rg -g"},
+		{code: "tilde_expansion", token: "~", rewrite: "absolute path"},
+		{code: "unsupported_grouping", token: "( )", rewrite: "git commit -F"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			hint := ShellSyntaxHint(tt.code)
+			if !strings.Contains(hint, tt.token) {
+				t.Errorf("hint does not name the token %q: %q", tt.token, hint)
+			}
+			if !strings.Contains(hint, tt.rewrite) {
+				t.Errorf("hint does not give the rewrite %q: %q", tt.rewrite, hint)
+			}
+		})
+	}
+}
+
+// TestShellSyntaxHintsDoNotInviteDeliberation: "Reformulate only if you can
+// preserve its meaning" made weaker models deliberate instead of rewriting.
+func TestShellSyntaxHintsDoNotInviteDeliberation(t *testing.T) {
+	for code, hint := range shellSyntaxHints {
+		if strings.Contains(hint, "Reformulate only") || strings.Contains(hint, "only if") {
+			t.Errorf("ShellSyntaxHint(%q) invites deliberation: %q", code, hint)
+		}
+	}
+}
