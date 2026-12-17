@@ -17,7 +17,12 @@ is exhausted.
 
 The runtime daemon refreshes effective first-party diagnostics eligibility
 from the control plane with its normal `whoami` refresh and exposes only the
-cached boolean over its owner-only Unix socket. Hooks make no control-plane
+cached boolean over its owner-only Unix socket. The organization mode is
+`opt_in` by default or `enabled`; `enabled` covers all configured agents and
+installations. Under `opt_in`, an agent opt-in covers that agent's
+installations, while an installation opt-in covers only that installation;
+these grants are additive. Switching from `enabled` to `opt_in` removes inherited coverage but
+preserves explicit agent and installation opt-ins. Hooks make no control-plane
 request; an absent daemon, missing snapshot, or snapshot older than ten minutes
 fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
 vetoes first-party delivery for this process, even when admin settings enable
