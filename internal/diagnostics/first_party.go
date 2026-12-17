@@ -18,11 +18,11 @@ import (
 )
 
 const (
-	FirstPartyEnv       = "KEI_DIAGNOSTICS_FIRST_PARTY"
-	firstPartyURL       = "https://runtime.haikeilabs.com/v1/logs"
-	firstPartyTimeout   = 500 * time.Millisecond
-	firstPartyQueueSize = 64
-	firstPartyBatchSize = 16
+	FirstPartyDisabledEnv = "KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED"
+	firstPartyURL         = "https://runtime.haikeilabs.com/v1/logs"
+	firstPartyTimeout     = 500 * time.Millisecond
+	firstPartyQueueSize   = 64
+	firstPartyBatchSize   = 16
 )
 
 var firstPartyToolName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
@@ -42,10 +42,12 @@ type FirstPartyExporter struct {
 	shutdownCtx context.Context
 }
 
-// NewFirstParty is strictly opt-in; it neither resolves credentials nor reads
-// hook arguments. In particular, OpenShell placeholders must not be passed here.
-func NewFirstParty(optIn, installationToken string) *FirstPartyExporter {
-	if optIn != "1" || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
+// NewFirstParty requires a fresh daemon-cached control-plane eligibility
+// decision. It neither resolves credentials nor reads hook arguments. A local
+// opt-out always wins. In particular, OpenShell placeholders must not be
+// passed here.
+func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPartyExporter {
+	if strings.EqualFold(strings.TrimSpace(localOptOut), "true") || !enabled || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
 		return nil
 	}
 	e := &FirstPartyExporter{
@@ -56,17 +58,21 @@ func NewFirstParty(optIn, installationToken string) *FirstPartyExporter {
 	return e
 }
 
-// RecordToolOutcomeLog accepts only observed Claude execution completions. It
-// deliberately ignores duration: this producer has no trusted measurement.
+// RecordToolOutcomeLog accepts only observed Claude, Codex, and OpenCode
+// completion callbacks. Codex exposes success-only callbacks; OpenCode's
+// after callback has no result signal and is recorded as unknown. No failures
+// are synthesized from missing callbacks, and duration is omitted because
+// these producers supply no trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
-	if e == nil || event.Harness != HarnessClaudeCode || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() || (event.Outcome != OutcomeSuccess && event.Outcome != OutcomeError) {
+	if e == nil || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
 		return false
 	}
+	harnessName := string(event.Harness)
 	record := &logspb.LogRecord{
 		TimeUnixNano:   uint64(time.Now().UnixNano()),
 		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_INFO, SeverityText: "INFO",
-		Body:       stringValue("claude-code.tool_execution_end"),
-		Attributes: []*commonpb.KeyValue{stringKeyValue("event.name", "tool_execution_end"), stringKeyValue("kei.harness.name", "claude-code"), stringKeyValue("kei.tool.name", event.ToolName), stringKeyValue("operation.outcome", string(event.Outcome))},
+		Body:       stringValue(harnessName + ".tool_execution_end"),
+		Attributes: []*commonpb.KeyValue{stringKeyValue("event.name", "tool_execution_end"), stringKeyValue("kei.harness.name", harnessName), stringKeyValue("kei.tool.name", event.ToolName), stringKeyValue("operation.outcome", string(event.Outcome))},
 	}
 	if event.Outcome == OutcomeError {
 		record.SeverityNumber = logspb.SeverityNumber_SEVERITY_NUMBER_ERROR
@@ -81,6 +87,19 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 	select {
 	case e.queue <- record:
 		return true
+	default:
+		return false
+	}
+}
+
+func validFirstPartyOutcome(event ToolOutcome) bool {
+	switch event.Harness {
+	case HarnessClaudeCode:
+		return event.Outcome == OutcomeSuccess || event.Outcome == OutcomeError
+	case HarnessCodex:
+		return event.Outcome == OutcomeSuccess
+	case HarnessOpenCode:
+		return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
 	default:
 		return false
 	}

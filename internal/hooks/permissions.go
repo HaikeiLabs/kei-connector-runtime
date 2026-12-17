@@ -175,15 +175,21 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 	if in.ToolName == "" {
 		return diagnostics.ToolOutcome{}, false
 	}
-	if kind != "claude" {
-		return diagnostics.ToolOutcome{}, false
-	}
+	var harness diagnostics.Harness
 	outcome := diagnostics.OutcomeUnknown
 	switch {
-	case strings.EqualFold(in.EventName, "PostToolUse"):
-		outcome = diagnostics.OutcomeSuccess
-	case strings.EqualFold(in.EventName, "PostToolUseFailure"):
-		outcome = diagnostics.OutcomeError
+	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUse"):
+		harness, outcome = diagnostics.HarnessClaudeCode, diagnostics.OutcomeSuccess
+	case kind == "claude" && strings.EqualFold(in.EventName, "PostToolUseFailure"):
+		harness, outcome = diagnostics.HarnessClaudeCode, diagnostics.OutcomeError
+	case kind == "codex" && strings.EqualFold(in.EventName, "PostToolUse"):
+		// Codex emits this callback only after successful execution. It has no
+		// paired failure callback, so missing posts remain unclassified.
+		harness, outcome = diagnostics.HarnessCodex, diagnostics.OutcomeSuccess
+	case kind == "opencode" && strings.EqualFold(in.Phase, "post"):
+		// OpenCode's after callback signals completion but carries no reliable
+		// success/failure field, so retain the completion with unknown outcome.
+		harness, outcome = diagnostics.HarnessOpenCode, diagnostics.OutcomeUnknown
 	default:
 		return diagnostics.ToolOutcome{}, false
 	}
@@ -193,7 +199,7 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 		tool = "shell"
 	}
 	event := diagnostics.ToolOutcome{
-		Harness:  diagnostics.HarnessClaudeCode,
+		Harness:  harness,
 		ToolName: tool,
 		Outcome:  outcome,
 	}

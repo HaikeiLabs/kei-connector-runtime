@@ -33,6 +33,9 @@ type RuntimeIdentity struct {
 	Platform      string         `json:"platform"`
 	Status        string         `json:"status"`
 	BindingStatus string         `json:"binding_status"`
+	// FirstPartyDiagnosticsEnabled is the control-plane eligibility snapshot
+	// for this installation. It is refreshed by the daemon's whoami poll.
+	FirstPartyDiagnosticsEnabled bool `json:"first_party_diagnostics_enabled"`
 }
 
 // RuntimeAgent is one agent assignment the runtime installation is scoped to.

@@ -34,18 +34,21 @@ func TestDiagnosticOutcomeCoverageIsConservative(t *testing.T) {
 		input   ToolInput
 		outcome diagnostics.Outcome
 		code    diagnostics.ErrorCode
+		harness diagnostics.Harness
 		want    bool
 	}{
-		{name: "claude success", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PostToolUse"}, outcome: diagnostics.OutcomeSuccess, want: true},
-		{name: "claude failure", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PostToolUseFailure"}, outcome: diagnostics.OutcomeError, code: diagnostics.ErrorExecutionFailed, want: true},
+		{name: "claude success", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PostToolUse"}, outcome: diagnostics.OutcomeSuccess, harness: diagnostics.HarnessClaudeCode, want: true},
+		{name: "claude failure", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PostToolUseFailure"}, outcome: diagnostics.OutcomeError, code: diagnostics.ErrorExecutionFailed, harness: diagnostics.HarnessClaudeCode, want: true},
 		{name: "permission decision is not outcome", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PermissionDenied"}, want: false},
 		{name: "missing callback", kind: "claude", input: ToolInput{ToolName: "Bash", Phase: "post"}, want: false},
 		{name: "unknown callback", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "FutureEvent", Phase: "post"}, want: false},
 		{name: "flush is not completion", kind: "claude", input: ToolInput{EventName: "Stop"}, want: false},
 		{name: "session end is not completion", kind: "claude", input: ToolInput{EventName: "SessionEnd"}, want: false},
 		{name: "pre-tool hook is not completion", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PreToolUse"}, want: false},
-		{name: "codex deferred to separate scope", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUse"}, want: false},
-		{name: "opencode deferred to separate scope", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, want: false},
+		{name: "codex success", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUse"}, outcome: diagnostics.OutcomeSuccess, harness: diagnostics.HarnessCodex, want: true},
+		{name: "codex missing callback is not failure", kind: "codex", input: ToolInput{ToolName: "Read", Phase: "post"}, want: false},
+		{name: "opencode completion with unknown outcome", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode pre-call is not completion", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "pre"}, want: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,7 +59,7 @@ func TestDiagnosticOutcomeCoverageIsConservative(t *testing.T) {
 			if !ok {
 				return
 			}
-			if got.Harness != diagnostics.HarnessClaudeCode || got.ToolName == "" || got.Outcome != tc.outcome || got.ErrorCode != tc.code || got.Duration != 0 {
+			if got.Harness != tc.harness || got.ToolName == "" || got.Outcome != tc.outcome || got.ErrorCode != tc.code || got.Duration != 0 {
 				t.Fatalf("unexpected content-free event: %+v", got)
 			}
 			if got.ToolName != "shell" && got.ToolName != "Read" {

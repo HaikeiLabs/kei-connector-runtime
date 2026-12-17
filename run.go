@@ -126,7 +126,14 @@ func runHook(args []string) int {
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
 	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
 	if !cfg.usesPlaceholder() {
-		firstPartyDiagnostics = diagnostics.NewFirstParty(os.Getenv(diagnostics.FirstPartyEnv), cfg.RuntimeToken)
+		localOptOut := os.Getenv(diagnostics.FirstPartyDisabledEnv)
+		firstPartyEnabled := false
+		if !strings.EqualFold(strings.TrimSpace(localOptOut), "true") {
+			policyCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			firstPartyEnabled, _ = diagnostics.FirstPartyEnabledFromSocket(policyCtx, runtimeSocketPathFromEnv(), cfg.RuntimeToken)
+			cancel()
+		}
+		firstPartyDiagnostics = diagnostics.NewFirstParty(firstPartyEnabled, localOptOut, cfg.RuntimeToken)
 	}
 	if firstPartyDiagnostics != nil {
 		defer firstPartyDiagnostics.Shutdown(context.Background())
@@ -271,6 +278,8 @@ Environment:
   KEI_RUNTIME_TOKEN_SOURCE   unset (default): KEI_RUNTIME_TOKEN is the credential itself;
                             openshell: it is an OpenShell provider placeholder, and a real
                             token is refused (see docs/openshell.md)
+  KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true unconditionally opts this process out of
+                            first-party diagnostics, regardless of the enablement setting
   KEI_CREDENTIAL_STORE_INSTALLATION_ID credential store to register for sync
   KEI_CREDENTIAL_SYNC_KEY_ID sync recipient key identifier
   KEI_CREDENTIAL_SYNC_PRIVATE_KEY base64 X25519 private key for sync (deprecated;

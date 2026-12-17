@@ -33,18 +33,22 @@ func response(status int) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("raw-error-canary"))}
 }
 
-func TestFirstPartyOptIn(t *testing.T) {
-	for _, flag := range []string{"", "0", "true", "yes"} {
-		if NewFirstParty(flag, "token") != nil {
-			t.Fatalf("enabled with %q", flag)
-		}
+func TestFirstPartyEligibilityAndLocalOptOut(t *testing.T) {
+	if NewFirstParty(false, "", "token") != nil {
+		t.Fatal("disabled control-plane policy enabled first-party diagnostics")
 	}
 	for _, token := range []string{"", " ", "bad\r\ntoken"} {
-		if NewFirstParty("1", token) != nil {
+		if NewFirstParty(true, "", token) != nil {
 			t.Fatal("invalid token accepted")
 		}
 	}
-	e := NewFirstParty("1", "token")
+	if NewFirstParty(true, "true", "token") != nil {
+		t.Fatal("local opt-out did not veto first-party diagnostics")
+	}
+	if NewFirstParty(true, "false", "token") == nil {
+		t.Fatal("false local opt-out disabled first-party diagnostics")
+	}
+	e := NewFirstParty(true, "", "token")
 	if e == nil || cap(e.queue) != 64 || e.client.Timeout != 500*time.Millisecond {
 		t.Fatal("incorrect defaults")
 	}
@@ -154,7 +158,7 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 	if batches != 8 || len(e.queue) != 0 {
 		t.Fatalf("retry/drop batches=%d queue=%d", batches, len(e.queue))
 	}
-	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
+	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
 		if e.RecordToolOutcomeLog(event) {
 			t.Fatal("accepted prohibited event")
 		}

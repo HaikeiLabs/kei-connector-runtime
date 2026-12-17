@@ -12,11 +12,15 @@ This hook path never creates spans or trace IDs. It shuts down with a 100 ms
 caller deadline; export may be dropped when that deadline or the bounded queue
 is exhausted.
 
-## First-party Claude diagnostics (independent opt-in)
+## First-party Claude diagnostics (admin-controlled eligibility)
 
-Set `KEI_DIAGNOSTICS_FIRST_PARTY=1` in the trusted runtime environment to enable
-Claude Code completion delivery. Unset, `0`, and other values remain disabled.
-The installation token is taken only from the existing kei-proxy runtime
+The runtime daemon refreshes effective first-party diagnostics eligibility
+from the control plane with its normal `whoami` refresh and exposes only the
+cached boolean over its owner-only Unix socket. Hooks make no control-plane
+request; an absent daemon, missing snapshot, or snapshot older than ten minutes
+fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
+vetoes first-party delivery for this process, even when admin settings enable
+it. The installation token is taken only from the existing kei-proxy runtime
 configuration (`KEI_RUNTIME_TOKEN`), never hook stdin, args, or a session flag.
 Missing tokens and OpenShell placeholder credentials disable this sink.
 
@@ -31,12 +35,16 @@ The exact service profile is `kei-observability` commit `69358dd`:
 
 - Resource: `service.name=kei-connector-runtime`, `service.namespace=kei`.
 - Scope: `kei-connector-runtime/diagnostics`.
-- Body: `claude-code.tool_execution_end`.
-- Attributes: `event.name=tool_execution_end`, `kei.harness.name=claude-code`,
-  bounded `kei.tool.name`, and `operation.outcome`.
-- Only observed `PostToolUse` maps to success (INFO/9); only observed
+- Body: `<harness>.tool_execution_end` (`claude-code`, `codex`, or `opencode`).
+- Attributes: `event.name=tool_execution_end`, `kei.harness.name`, bounded
+  `kei.tool.name`, and `operation.outcome`.
+- Claude Code's observed `PostToolUse` maps to success (INFO/9); observed
   `PostToolUseFailure` maps to error (ERROR/17), with
   `error.category=tool_execution` and `error.code=execution_failed`.
+- Codex's success-only `PostToolUse` maps to success (INFO/9). No failure is
+  inferred from a missing callback.
+- OpenCode's `tool.execute.after` callback maps to unknown outcome (INFO/9); it
+  does not expose a reliable result field, so no success or failure is claimed.
 - Missing/unknown events and permission callbacks emit nothing. No synthetic
   policy decisions, prompts, args, results, paths, raw errors, spans, or OTel
   trace IDs are sent. Duration and runtime session identity are omitted because

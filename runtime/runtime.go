@@ -46,6 +46,10 @@ type Identity struct {
 	// AgentIDs are all agents assigned to this installation by whoami. Explicit
 	// session selectors must match this trusted assignment set.
 	AgentIDs []string
+	// FirstPartyDiagnosticsEnabled is the cached control-plane eligibility
+	// snapshot. A zero fetched-at time means no trusted snapshot is available.
+	FirstPartyDiagnosticsEnabled bool
+	DiagnosticsPolicyFetchedAt   time.Time
 }
 
 // IsAgentAssigned reports whether agentID is the default or one of the
