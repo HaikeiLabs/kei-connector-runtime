@@ -750,7 +750,12 @@ choice, not a Kei policy requirement. For an interactive local harness, running
 and the harness uses the same socket path and OS user.
 
 After `kei upgrade` replaces the binaries, it restarts the recognized user-level
-serve agent if one is installed:
+serve agent if one is installed. It also attempts to restart the standard
+runtime LaunchAgent (`com.haikeilabs.kei-runtime`) on macOS. If a custom wrapper
+runs `serve` under that runtime agent, the wrapper is restarted by that path;
+the serve-specific stale-process warning may still report its PID because it
+only recognizes the dedicated serve-agent label. Check `kei doctor` or
+`launchctl print` before stopping a reported process.
 
 - macOS LaunchAgent: `~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist`
   (`launchctl kickstart -k gui/$(id -u)/com.haikeilabs.kei-proxy-serve`)
@@ -764,7 +769,9 @@ above must be restarted through its own service manager.
 
 #### Install a macOS LaunchAgent
 
-A LaunchAgent runs as the logged-in user and starts at login. Before loading it,
+A LaunchAgent runs as the logged-in user and starts at login. Check whether an
+existing LaunchAgent already starts `kei-proxy serve`; do not install a second
+agent for a process that is already supervised. Before loading a new agent,
 stop any existing `kei-proxy serve` process so the new process can own the
 socket and runtime state. Find the installed binary with `command -v kei-proxy`
 and use its absolute path below; launchd does not use your interactive shell's
@@ -850,10 +857,13 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 To remove the agent, `bootout` it and then delete the plist. When installed at
 the standard path, `kei upgrade` detects and restarts this agent automatically.
 
-If `kei upgrade` finds a `kei-proxy serve` process not owned by one of those
-recognized agents (for example, one started by hand or by a harness), it reports
-the PID and does not kill it. Restart it through the program or supervisor that
-started it. For a foreground terminal, stop it with Ctrl-C and relaunch
+If `kei upgrade` finds a `kei-proxy serve` process not managed by either
+recognized service path (for example, one started by hand or by a harness), it
+reports the PID and does not kill it. Restart it through the program or
+supervisor that started it. A custom wrapper under the runtime LaunchAgent may
+already have been restarted even if the serve-specific warning lists its PID;
+verify the loaded job and binary version before stopping it. For a foreground
+terminal, stop it with Ctrl-C and relaunch
 `kei-proxy serve` in the same configured environment; for an unmanaged
 background process, stop the reported PID and relaunch it. A replaced binary
 does not change the code in an already-running process.
