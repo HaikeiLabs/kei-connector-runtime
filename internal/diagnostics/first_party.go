@@ -58,11 +58,11 @@ func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPa
 	return e
 }
 
-// RecordToolOutcomeLog accepts only observed Claude, Codex, and OpenCode
-// completion callbacks. Codex exposes success-only callbacks; OpenCode's
-// after callback has no result signal and is recorded as unknown. No failures
-// are synthesized from missing callbacks, and duration is omitted because
-// these producers supply no trusted measurement.
+// RecordToolOutcomeLog accepts only bounded first-party harness completion
+// callbacks. Codex exposes success-only callbacks; OpenCode's after callback
+// has no result signal and is recorded as unknown. Missing callbacks never
+// imply failure, and duration is omitted because these producers provide no
+// trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 	if e == nil || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
 		return false

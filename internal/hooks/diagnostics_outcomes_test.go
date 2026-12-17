@@ -2,27 +2,78 @@ package hooks
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 )
 
+func TestDiagnosticOutcomeHarnessFixtures(t *testing.T) {
+	cases := []struct {
+		kind    string
+		fixture string
+		harness diagnostics.Harness
+		outcome diagnostics.Outcome
+	}{
+		{"codex", "codex/post-tool-use.json", diagnostics.HarnessCodex, diagnostics.OutcomeSuccess},
+		{"opencode", "opencode/tool-execute-after.json", diagnostics.HarnessOpenCode, diagnostics.OutcomeUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "hooks", tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var input ToolInput
+			if err := json.Unmarshal(data, &input); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := diagnosticOutcome(tc.kind, input)
+			if !ok || got.Harness != tc.harness || got.Outcome != tc.outcome || got.ToolName == "" || got.ErrorCode != "" || got.Duration != 0 {
+				t.Fatalf("unexpected fixture projection: %+v, supported=%v", got, ok)
+			}
+		})
+	}
+}
+
 func TestDiagnosticOutcomeExcludesUntrustedHookContent(t *testing.T) {
-	for _, eventName := range []string{"PostToolUse", "PostToolUseFailure"} {
-		clean, ok := diagnosticOutcome("claude", ToolInput{ToolName: "Bash", EventName: eventName})
+	cases := []struct {
+		kind string
+		json string
+	}{
+		{"claude", `"hook_event_name":"PostToolUse"`},
+		{"claude", `"hook_event_name":"PostToolUseFailure"`},
+		{"codex", `"hook_event_name":"PostToolUse"`},
+		{"opencode", `"phase":"post"`},
+	}
+	for _, tc := range cases {
+		cleanInput := ToolInput{ToolName: "Bash", EventName: "PostToolUse"}
+		if tc.kind == "claude" && strings.Contains(tc.json, "PostToolUseFailure") {
+			cleanInput.EventName = "PostToolUseFailure"
+		}
+		if tc.kind == "opencode" {
+			cleanInput = ToolInput{ToolName: "bash", Phase: "post"}
+		}
+		clean, ok := diagnosticOutcome(tc.kind, cleanInput)
 		if !ok {
-			t.Fatal("clean event rejected")
+			t.Fatalf("clean %s event rejected", tc.kind)
 		}
 		var input ToolInput
 		// Unknown fields (including credentials, output, and duration) must not
 		// enter the typed projection. Harness session IDs are not runtime IDs.
-		if err := json.Unmarshal([]byte(`{"tool_name":"Bash","hook_event_name":"`+eventName+`","tool_input":{"command":"secret-command","token":"secret-token"},"tool_response":"secret-result","error":"secret-raw-error","prompt":"secret-prompt","session_id":"untrusted-session","cwd":"/private/path","tool_use_id":"untrusted-call","native_decision":"deny","duration_ms":100,"runtime_token":"hook-token"}`), &input); err != nil {
+		payload := `{"tool_name":"Bash",` + tc.json + `,"tool_input":{"command":"secret-command","token":"secret-token"},"tool_response":"secret-result","error":"secret-raw-error","prompt":"secret-prompt","session_id":"untrusted-session","cwd":"/private/path","tool_use_id":"untrusted-call","native_decision":"deny","duration_ms":100,"runtime_token":"hook-token"}`
+		if tc.kind == "opencode" {
+			payload = `{"tool_name":"bash",` + tc.json + `,"input":{"command":"secret-command","token":"secret-token"},"output":"secret-result","error":"secret-raw-error","session_id":"untrusted-session","directory":"/private/path","call_id":"untrusted-call","runtime_token":"hook-token"}`
+		}
+		if err := json.Unmarshal([]byte(payload), &input); err != nil {
 			t.Fatal(err)
 		}
-		got, ok := diagnosticOutcome("claude", input)
+		got, ok := diagnosticOutcome(tc.kind, input)
 		if !ok || !reflect.DeepEqual(clean, got) {
-			t.Fatalf("hook content changed diagnostic: %+v", got)
+			t.Fatalf("%s hook content changed diagnostic: %+v", tc.kind, got)
 		}
 	}
 }
@@ -47,8 +98,9 @@ func TestDiagnosticOutcomeCoverageIsConservative(t *testing.T) {
 		{name: "pre-tool hook is not completion", kind: "claude", input: ToolInput{ToolName: "Bash", EventName: "PreToolUse"}, want: false},
 		{name: "codex success", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUse"}, outcome: diagnostics.OutcomeSuccess, harness: diagnostics.HarnessCodex, want: true},
 		{name: "codex missing callback is not failure", kind: "codex", input: ToolInput{ToolName: "Read", Phase: "post"}, want: false},
-		{name: "opencode completion with unknown outcome", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
-		{name: "opencode pre-call is not completion", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "pre"}, want: false},
+		{name: "codex failure is not reported by post hook", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUseFailure"}, want: false},
+		{name: "opencode post is unknown", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode pre is not completion", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "pre"}, want: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

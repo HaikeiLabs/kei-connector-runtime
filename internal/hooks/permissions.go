@@ -158,9 +158,10 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	return 0
 }
 
-// recordDiagnosticOutcome projects only verified terminal hook callbacks. It
-// never uses tool input, results, commands, paths, permission decisions, or
-// missing callbacks; diagnostics are a separate best-effort signal from audit.
+// recordDiagnosticOutcome projects only supported harness hook callbacks and
+// maps an outcome only where the callback establishes one. It never uses tool
+// input, results, commands, paths, permission decisions, or missing callbacks;
+// diagnostics are a separate best-effort signal from audit.
 func recordDiagnosticOutcome(kind string, in ToolInput, exporter *diagnostics.Exporter) {
 	if exporter == nil {
 		return
@@ -198,11 +199,7 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 	if strings.EqualFold(in.ToolName, "bash") || strings.EqualFold(in.ToolName, "shell") || strings.EqualFold(in.ToolName, "exec_command") {
 		tool = "shell"
 	}
-	event := diagnostics.ToolOutcome{
-		Harness:  harness,
-		ToolName: tool,
-		Outcome:  outcome,
-	}
+	event := diagnostics.ToolOutcome{Harness: harness, ToolName: tool, Outcome: outcome}
 	if outcome == diagnostics.OutcomeError {
 		event.ErrorCode = diagnostics.ErrorExecutionFailed
 	}
