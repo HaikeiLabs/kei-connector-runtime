@@ -735,7 +735,45 @@ Environment=KEI_RUNTIME_CONTROL_PLANE_URL=https://...
 
 The service manager creates `/run/kei-proxy` owned by `kei-runtime` and removes
 it when the service stops. The harness process, also running as `kei-runtime`,
-opens the socket directly.
+opens the socket directly. Restart this system-level unit with
+`sudo systemctl restart kei-proxy.service` after replacing the binary. The
+`kei upgrade` command does not restart a system-level unit; it can restart the supported
+user-level serve agent described below, but it does not use `sudo`.
+
+### Serve process lifecycle and upgrades
+
+`kei-proxy serve` is a foreground daemon; the command itself does not install a
+service or daemonize. Use a service manager or container supervisor when the
+runtime must survive logout, reboot, or process failure. This is an OS lifecycle
+choice, not a Kei policy requirement. For an interactive local harness, running
+`kei-proxy serve` in its own terminal is also valid, provided it remains running
+and the harness uses the same socket path and OS user.
+
+`kei runtime service install` installs the separate runtime-heartbeat service; it
+does not install `kei-proxy serve`.
+
+After `kei upgrade` replaces the binaries, it restarts the recognized user-level
+serve agent if one is installed:
+
+- macOS LaunchAgent: `~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist`
+  (`launchctl kickstart -k gui/$(id -u)/com.haikeilabs.kei-proxy-serve`)
+- Linux systemd user unit: `~/.config/systemd/user/kei-proxy-serve.service`
+  (`systemctl --user restart kei-proxy-serve`)
+
+Those commands restart an existing service; they do not install one. `kei`
+currently has no `kei-proxy serve install` command, and
+`kei runtime service install` is not a substitute. The macOS LaunchAgent
+installation procedure is
+not documented here yet. A system-level Linux unit such as the example above
+must be restarted through its own service manager.
+
+If `kei upgrade` finds a `kei-proxy serve` process not owned by one of those
+recognized agents (for example, one started by hand or by a harness), it reports
+the PID and does not kill it. Restart it through the program or supervisor that
+started it. For a foreground terminal, stop it with Ctrl-C and relaunch
+`kei-proxy serve` in the same configured environment; for an unmanaged
+background process, stop the reported PID and relaunch it. A replaced binary
+does not change the code in an already-running process.
 
 ### Docker same-container deployment
 
