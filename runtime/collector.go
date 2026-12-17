@@ -729,9 +729,13 @@ type Collector struct {
 	// skill-tool-mappings ingest.
 	HarnessAuditClient HarnessAuditFlushClient
 	CredentialClient   CredentialFlushClient
-	batchSize          int
-	logger             *slog.Logger
-	open               func(name string) (*os.File, error)
+	// trace stamps decision and harness_tool records with their trace
+	// session (ADR-054). Nil in every collector but the serve daemon's;
+	// see EnableTraceStamping.
+	trace     *TraceStamper
+	batchSize int
+	logger    *slog.Logger
+	open      func(name string) (*os.File, error)
 }
 
 func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collector {
@@ -894,7 +898,9 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 	sent, lineNo := 0, 0
 	var batch []string
 	flush := func() error {
-		n, err := c.flushBatch(ctx, parseBatch(batch), skipped)
+		b := parseBatch(batch)
+		c.trace.stampBatch(&b)
+		n, err := c.flushBatch(ctx, b, skipped)
 		sent += n
 		if err != nil {
 			return err
@@ -1230,6 +1236,20 @@ type parsedBatch struct {
 	credential  []json.RawMessage
 	unknown     int
 	malformed   int
+
+	// decisionKS is each decision's raw ks_ session (spool session_id),
+	// parallel to decisions. It is read only to resolve the trace session and
+	// is never sent.
+	decisionKS []string
+	// order lists the decision and harness_tool records in spool order, so
+	// trace sessions resolve in the order events happened.
+	order []batchRef
+}
+
+// batchRef points at one record of a parsedBatch.
+type batchRef struct {
+	harness bool // false: decisions[i], true: harnessTool[i]
+	i       int
 }
 
 func parseBatch(lines []string) parsedBatch {
@@ -1242,6 +1262,7 @@ func parseBatch(lines []string) parsedBatch {
 		}
 		var probe struct {
 			EventClass *string `json:"event_class"`
+			SessionID  string  `json:"session_id"`
 		}
 		if err := json.Unmarshal(raw, &probe); err != nil {
 			out.malformed++
@@ -1258,10 +1279,13 @@ func parseBatch(lines []string) parsedBatch {
 				out.malformed++
 				continue
 			}
+			out.order = append(out.order, batchRef{i: len(out.decisions)})
 			out.decisions = append(out.decisions, e)
+			out.decisionKS = append(out.decisionKS, probe.SessionID)
 		case EventClassLifecycle:
 			out.lifecycle = append(out.lifecycle, json.RawMessage(raw))
 		case EventClassHarnessTool:
+			out.order = append(out.order, batchRef{harness: true, i: len(out.harnessTool)})
 			out.harnessTool = append(out.harnessTool, json.RawMessage(raw))
 		case EventClassCredential:
 			out.credential = append(out.credential, json.RawMessage(raw))
@@ -1288,7 +1312,16 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	return 0
 }
 
-func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, pollInterval, finalFlushTimeout time.Duration) (stop func()) {
+// CollectorOption configures the collector StartCollector runs.
+type CollectorOption func(*Collector)
+
+// WithTraceStamping stamps trace on shipped records (see TraceStamper). Only
+// the serve daemon passes it: it is the single writer of the session map.
+func WithTraceStamping(s *TraceStamper) CollectorOption {
+	return func(c *Collector) { c.EnableTraceStamping(s) }
+}
+
+func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, pollInterval, finalFlushTimeout time.Duration, opts ...CollectorOption) (stop func()) {
 	if auditPath == "" {
 		return func() {}
 	}
@@ -1296,6 +1329,9 @@ func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, 
 	audit.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, finalFlushTimeout)
 	audit.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, finalFlushTimeout)
 	audit.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, finalFlushTimeout)
+	for _, opt := range opts {
+		opt(audit)
+	}
 	return collector.Service{
 		Flusher:           audit,
 		Path:              auditPath,

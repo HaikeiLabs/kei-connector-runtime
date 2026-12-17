@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
 
 // HarnessAuditPath is the harness-tool spool under the runtime state
@@ -66,6 +67,10 @@ type harnessAuditRecord struct {
 	// automation, so it stays unknown.
 	CallerHarness    string `json:"caller_harness,omitempty"`
 	CallerSessionRef string `json:"caller_session_ref,omitempty"`
+	// Trace and SessionRef (ADR-054) come from the daemon collector's
+	// stamp, which sets them only for a trace_ref_v1 catalog.
+	Trace      *traceref.TraceRef `json:"trace,omitempty"`
+	SessionRef string             `json:"session_ref,omitempty"`
 }
 
 // hookCallerSessionRef is an opaque, stable reference to a harness session.
@@ -97,6 +102,10 @@ type spoolHarnessToolRecord struct {
 	HarnessSessionID string   `json:"harness_session_id"`
 	ToolUseID        string   `json:"tool_use_id"`
 	ObservedAt       string   `json:"observed_at"`
+	// Trace and SessionRef are the collector's stamp (see TraceStamper),
+	// not hook output.
+	Trace      *traceref.TraceRef `json:"trace"`
+	SessionRef string             `json:"session_ref"`
 }
 
 // harnessAuditRecordFrom maps one spool record to the contract. Records that
@@ -133,6 +142,8 @@ func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 		ObservedAt:       rec.ObservedAt,
 		CallerHarness:    canonicalHarnessKind(rec.HarnessKind),
 		CallerSessionRef: hookCallerSessionRef(rec.HarnessSessionID),
+		Trace:            rec.Trace,
+		SessionRef:       rec.SessionRef,
 	}, true
 }
 

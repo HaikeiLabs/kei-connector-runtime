@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.haikeilabs.com/kei/trace-ref-v1.schema.json",
+  "title": "kei.trace-ref/v1",
+  "description": "TraceRef (ADR-054, eng spec id-through-line §4): the agent-run position of one audit record. The one shared schema for spool records, transcript records and the transcript seal binding (ADR-055). Sent only to a catalog that advertises contract_features trace_ref_v1; native_agent_id and agent_type also need subagent_fields_v1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["trace_session_id", "agent_run_id", "linkage"],
+  "properties": {
+    "trace_session_id": {"description": "One harness conversation across pause and resume, minted by the runtime daemon.", "$ref": "#/$defs/uuidv7"},
+    "agent_run_id": {"description": "One agent loop inside the session: the root run or a subagent run.", "$ref": "#/$defs/uuidv7"},
+    "parent_agent_run_id": {"description": "The parent run; absent or null for a root run.", "anyOf": [{"$ref": "#/$defs/uuidv7"}, {"type": "null"}]},
+    "linkage": {"description": "How Kei learned the parent: none (root run), hook or sdk (the reporting source), unknown (the harness cannot say).", "enum": ["none", "hook", "sdk", "unknown"]},
+    "native_agent_id": {"description": "The harness's own subagent ID, for display and filtering only. Needs subagent_fields_v1.", "anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]},
+    "agent_type": {"description": "The harness's subagent type (for example Explore). Needs subagent_fields_v1.", "anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]},
+    "traceparent": {"description": "W3C Trace Context traceparent, for correlation only.", "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"}
+  },
+  "$defs": {
+    "uuidv7": {
+      "description": "§1 wire rule: lowercase, hyphenated, 36 characters, version 7, RFC 9562 variant.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

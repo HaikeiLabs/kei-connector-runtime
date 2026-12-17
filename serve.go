@@ -27,6 +27,7 @@ import (
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
@@ -133,6 +134,19 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// signal or any child's fatal error stops all of them, and the collector
 	// makes its final flush on the way out.
 	var identity atomic.Pointer[keiruntime.Identity]
+	// features are the catalog's advertised contract features, from whoami
+	// and every heartbeat; new audit fields are sent only when advertised.
+	var features keiruntime.CatalogFeatures
+	sessions := openServeSessionMap(cfg)
+	if sessions != nil {
+		// Deferred before the supervisor waits, so it runs after the
+		// collector's final flush.
+		defer func() {
+			if err := sessions.Close(); err != nil {
+				slog.Warn("runtime_session_map_save_failed", "error", err)
+			}
+		}()
+	}
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
 		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownFlushTimeout)
@@ -163,6 +177,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			func(id *keiruntime.Identity) {
 				identity.Store(id)
 				local.SetIdentity(id)
+				features.Set(id.ContractFeatures)
 			},
 			func(err error) {
 				local.AfterSync(err)
@@ -192,10 +207,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.GoService(auditCrypto.KeepFresh)
 	}
 	children.GoService(func(ctx context.Context) func() {
-		return keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout)
+		return keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout,
+			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features)))
 	})
+	if sessions != nil {
+		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
+	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features))
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -210,7 +229,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity) func(context.Context) error {
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -230,6 +249,9 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 		loop.Report = versionedHeartbeatReport(runID, interval, time.Now(), envelope)
 		loop.Versioned = true
 		loop.Warn = os.Stderr
+		if features != nil {
+			loop.OnResponse = func(r *keiruntime.HeartbeatResponse) { features.Set(r.ContractFeatures) }
+		}
 		loop.PolicyBundle = func() *policybundlehealth.Health {
 			id := identity()
 			if id == nil {
@@ -245,6 +267,49 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 			return fmt.Errorf("control plane rejected the runtime heartbeat: %w", err)
 		}
 		return nil
+	}
+}
+
+// sessionMapSaveInterval is how often the daemon writes the session map's
+// last-use times; mints are written as they happen.
+const sessionMapSaveInterval = 5 * time.Minute
+
+// openServeSessionMap opens the daemon's trace session map,
+// <state>/sessions.json (ADR-054 §2). Without a state directory, or if the
+// map cannot be opened, the daemon runs without trace stamping.
+func openServeSessionMap(cfg Config) *sessionid.Resolver {
+	if cfg.RuntimeStateDir == "" {
+		return nil
+	}
+	ttl := cfg.SessionMapTTL
+	if ttl <= 0 {
+		ttl = defaultSessionMapTTL
+	}
+	sessions, err := sessionid.Open(cfg.RuntimeStateDir, ttl, time.Now)
+	if err != nil {
+		slog.Warn("runtime_session_map_unavailable", "dir", cfg.RuntimeStateDir, "error", err,
+			"hint", "audit records ship without trace session IDs until the state directory is writable")
+		return nil
+	}
+	return sessions
+}
+
+// saveSessionMap writes the session map's last-use times every interval
+// until ctx ends, and reports write failures.
+func saveSessionMap(sessions *sessionid.Resolver, interval time.Duration) func(context.Context) error {
+	return func(ctx context.Context) error {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				if err := sessions.Save(); err != nil {
+					slog.Warn("runtime_session_map_save_failed", "error", err)
+				}
+			}
+		}
 	}
 }
 

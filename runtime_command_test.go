@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 type recordingRuntimeClient struct {
@@ -25,11 +27,14 @@ type recordingRuntimeClient struct {
 func (c *recordingRuntimeClient) WhoAmI(context.Context, string) (*RuntimeIdentity, error) {
 	return c.identity, c.whoamiErr
 }
-func (c *recordingRuntimeClient) Heartbeat(context.Context, string, HeartbeatReport) error {
+func (c *recordingRuntimeClient) Heartbeat(context.Context, string, HeartbeatReport) (*keiruntime.HeartbeatResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.heartbeatCalls++
-	return c.heartbeatErr
+	if c.heartbeatErr != nil {
+		return nil, c.heartbeatErr
+	}
+	return &keiruntime.HeartbeatResponse{}, nil
 }
 func (c *recordingRuntimeClient) RegisterCredentialSyncKey(context.Context, string, string, string, string) error {
 	c.registerCalls++

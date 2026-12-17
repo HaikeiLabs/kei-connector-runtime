@@ -364,6 +364,7 @@ type claudeEventContext struct {
 	harnessID        string
 	harnessSessionID string
 	sessionID        string
+	sessionSource    string
 	tool             string
 	argv0            string
 	skill            string
@@ -402,6 +403,7 @@ func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID 
 		HarnessRegistered: ctx.registered,
 		HarnessSessionID:  ctx.harnessSessionID,
 		SessionID:         ctx.sessionID,
+		SessionSource:     ctx.sessionSource,
 		ToolUseID:         toolUseID,
 		Phase:             phase,
 		Tool:              ctx.tool,

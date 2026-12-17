@@ -36,6 +36,9 @@ type RuntimeIdentity struct {
 	// FirstPartyDiagnosticsEnabled is the control-plane eligibility snapshot
 	// for this installation. It is refreshed by the daemon's whoami poll.
 	FirstPartyDiagnosticsEnabled bool `json:"first_party_diagnostics_enabled"`
+	// ContractFeatures are the catalog's advertised contract features
+	// (FeatureTraceRefV1, ...). Older catalogs omit the field.
+	ContractFeatures []string `json:"contract_features,omitempty"`
 }
 
 // RuntimeAgent is one agent assignment the runtime installation is scoped to.
@@ -121,7 +124,7 @@ func DiagnoseWhoamiError(err error) WhoamiFailureCategory {
 // RuntimeClient is the HTTP client for the Kei runtime control-plane API.
 type RuntimeClient interface {
 	WhoAmI(ctx context.Context, token string) (*RuntimeIdentity, error)
-	Heartbeat(ctx context.Context, token string, report HeartbeatReport) error
+	Heartbeat(ctx context.Context, token string, report HeartbeatReport) (*HeartbeatResponse, error)
 	RegisterCredentialSyncKey(ctx context.Context, token, storeID, keyID, publicKey string) error
 	StartIdentityClaim(ctx context.Context, token string, request IdentityClaimStartRequest) (*IdentityClaimStartResponse, error)
 	SyncTools(ctx context.Context, token string, manifest *ToolManifest) error
@@ -160,32 +163,43 @@ func (c *runtimeClient) WhoAmI(ctx context.Context, token string) (*RuntimeIdent
 	return &identity, nil
 }
 
-func (c *runtimeClient) Heartbeat(ctx context.Context, token string, report HeartbeatReport) error {
+func (c *runtimeClient) Heartbeat(ctx context.Context, token string, report HeartbeatReport) (*HeartbeatResponse, error) {
 	body, err := json.Marshal(report)
 	if err != nil {
-		return fmt.Errorf("encode runtime heartbeat: %w", err)
+		return nil, fmt.Errorf("encode runtime heartbeat: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/runtime:heartbeat", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build runtime heartbeat: %w", err)
+		return nil, fmt.Errorf("build runtime heartbeat: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	response, err := c.client.Do(req)
 	if err != nil {
-		return &HeartbeatFailure{Outcome: ClassifyHeartbeatTransportError(err), Wrapped: fmt.Errorf("runtime heartbeat request failed: %w", err)}
+		return nil, &HeartbeatFailure{Outcome: ClassifyHeartbeatTransportError(err), Wrapped: fmt.Errorf("runtime heartbeat request failed: %w", err)}
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusOK {
+		// A catalog that advertises contract features answers 200 with a
+		// HeartbeatResponse. The beat still counts if the body does not
+		// decode; it then advertises nothing.
+		var out HeartbeatResponse
+		if json.NewDecoder(io.LimitReader(response.Body, 4<<10)).Decode(&out) != nil {
+			out = HeartbeatResponse{}
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
+		return &out, nil
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
 	if response.StatusCode != http.StatusNoContent {
-		return &HeartbeatFailure{
+		return nil, &HeartbeatFailure{
 			Outcome:    ClassifyHeartbeatStatus(response.StatusCode),
 			StatusCode: response.StatusCode,
 			RetryAfter: ParseHeartbeatRetryAfter(response.Header.Get("Retry-After"), time.Now()),
 			Wrapped:    fmt.Errorf("runtime heartbeat returned %d", response.StatusCode),
 		}
 	}
-	return nil
+	return &HeartbeatResponse{}, nil
 }
 
 func (c *runtimeClient) RegisterCredentialSyncKey(ctx context.Context, token, storeID, keyID, publicKey string) error {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
 
 // LifecycleEvent is a runtime lifecycle audit record written by the heartbeat
@@ -87,6 +89,12 @@ type DecisionEvent struct {
 	// Empty means unknown. Catalogs before migration 217 reject the field, so
 	// the catalog must accept it before a runtime that sends it is deployed.
 	SubjectSource string `json:"subject_source,omitempty"`
+	// Trace and SessionRef (ADR-054) are stamped by the daemon's collector at
+	// flush time and sent only to a catalog that advertises trace_ref_v1;
+	// the collector clears them otherwise. SessionRef is the hashed ks_
+	// session (sessionid.KSRef), never the raw token.
+	Trace      *traceref.TraceRef `json:"trace,omitempty"`
+	SessionRef string             `json:"session_ref,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {

@@ -249,7 +249,7 @@ func TestPlaceholderNeverFollowsARedirect(t *testing.T) {
 			_, _ = NewRuntimeClient(c.RuntimeControlPlaneURL, time.Second).WhoAmI(ctx, c.RuntimeToken)
 		},
 		"heartbeat": func(c Config) {
-			_ = NewRuntimeClient(c.RuntimeControlPlaneURL, time.Second).Heartbeat(ctx, c.RuntimeToken, HeartbeatReport{})
+			_, _ = NewRuntimeClient(c.RuntimeControlPlaneURL, time.Second).Heartbeat(ctx, c.RuntimeToken, HeartbeatReport{})
 		},
 		"sync key": func(c Config) {
 			_ = NewRuntimeClient(c.RuntimeControlPlaneURL, time.Second).RegisterCredentialSyncKey(ctx, c.RuntimeToken, "s", "k", "p")

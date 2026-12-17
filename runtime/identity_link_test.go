@@ -27,8 +27,8 @@ func (c *identityClaimTestClient) ResolveIdentityStatus(context.Context, string,
 func (c *identityClaimTestClient) WhoAmI(context.Context, string) (*RuntimeIdentity, error) {
 	return nil, nil
 }
-func (c *identityClaimTestClient) Heartbeat(context.Context, string, HeartbeatReport) error {
-	return nil
+func (c *identityClaimTestClient) Heartbeat(context.Context, string, HeartbeatReport) (*HeartbeatResponse, error) {
+	return &HeartbeatResponse{}, nil
 }
 func (c *identityClaimTestClient) RegisterCredentialSyncKey(context.Context, string, string, string, string) error {
 	return nil

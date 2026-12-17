@@ -28,7 +28,11 @@ type permissionEvent struct {
 	HarnessSessionID  string `json:"harness_session_id,omitempty"`
 	// SessionID is the kei-proxy daemon session the harness runs in
 	// (--session or $KEI_SESSION_ID), not the harness's own session.
-	SessionID        string    `json:"session_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	// SessionSource is "pid_fallback" when HarnessSessionID is the parent
+	// pid because the harness gave no session ID. The daemon's session
+	// resolver never persists such a session (ADR-054 §2): pids are reused.
+	SessionSource    string    `json:"session_source,omitempty"`
 	ToolUseID        string    `json:"tool_use_id,omitempty"`
 	Phase            string    `json:"phase"`
 	Tool             string    `json:"tool"`
@@ -43,6 +47,10 @@ type permissionEvent struct {
 	Failed           bool      `json:"failed,omitempty"`
 	ObservedAt       time.Time `json:"observed_at"`
 }
+
+// pidFallbackSource is session_source for a session keyed by the parent pid
+// (sessionid.SourcePIDFallback).
+const pidFallbackSource = "pid_fallback"
 
 // Run dispatches the report-only permission hook CLI. Every harness-facing
 // invocation returns zero, including malformed input and spool failures.
@@ -85,8 +93,10 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	if err != nil {
 		return 0
 	}
+	sessionSource := ""
 	if in.SessionID == "" {
 		in.SessionID = strconv.Itoa(os.Getppid())
+		sessionSource = pidFallbackSource
 	}
 	recordDiagnosticOutcome(kind, in, cfg.Diagnostics)
 	if event, ok := diagnosticOutcome(kind, in); ok && cfg.FirstPartyDiagnostics != nil {
@@ -127,6 +137,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	registered := harnessRegisteredFor(cfg.RuntimeStateDir, *harnessID, kind)
 	if kind == "claude" && in.EventName != "" {
 		ctx := newClaudeEventContext(in, kind, harnessID, sessionID, tool, argv0, skill, registered, argsDigest, digestKeyID, argsCiphertext, recipientKeyIDs)
+		ctx.sessionSource = sessionSource
 		return handleClaudeEvent(in, ctx, stdout, cfg)
 	}
 	if in.ToolName == "" {
@@ -134,7 +145,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		return 0
 	}
 	resources := harnessResources(tool, argv0, in.CWD)
-	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
+	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
 	data, err := json.Marshal(event)
 	if err == nil {
 		WriteAudit(cfg, data)

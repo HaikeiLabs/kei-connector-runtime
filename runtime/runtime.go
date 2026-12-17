@@ -50,6 +50,8 @@ type Identity struct {
 	// snapshot. A zero fetched-at time means no trusted snapshot is available.
 	FirstPartyDiagnosticsEnabled bool
 	DiagnosticsPolicyFetchedAt   time.Time
+	// ContractFeatures are the catalog contract features whoami advertised.
+	ContractFeatures []string
 }
 
 // IsAgentAssigned reports whether agentID is the default or one of the
@@ -103,7 +105,7 @@ type CredentialConfig interface {
 // HeartbeatClient is the subset of the root RuntimeClient that the heartbeat
 // loop needs, abstracted so runtime/ never imports the root package.
 type HeartbeatClient interface {
-	Heartbeat(ctx context.Context, token string, report HeartbeatReport) error
+	Heartbeat(ctx context.Context, token string, report HeartbeatReport) (*HeartbeatResponse, error)
 }
 
 // HeartbeatAgent is one whoami agent assignment on the identity event.

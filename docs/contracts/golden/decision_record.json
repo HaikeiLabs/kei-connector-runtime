@@ -1,0 +1,19 @@
+{
+  "span_id": "span-sdk",
+  "invoked_at": "2026-12-17T12:00:03Z",
+  "invoking_subject": "user:u-1",
+  "delegation_depth": 0,
+  "agent_id": "agent-7",
+  "framework": "agentware",
+  "tool_name": "web_search",
+  "resources_touched": [],
+  "decision": "deny",
+  "bundle_state": "fresh",
+  "reason_code": "no_matching_policy",
+  "trace": {
+    "trace_session_id": "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e",
+    "agent_run_id": "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70",
+    "linkage": "none"
+  },
+  "session_ref": "ks:840c65999147c97a53d9ad1fb0db5bd3"
+}
