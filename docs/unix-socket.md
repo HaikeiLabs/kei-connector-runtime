@@ -813,12 +813,14 @@ your runtime. `serve` reads these values from its environment and has no
 </plist>
 ```
 
-The plist stores the runtime token as plaintext. Restrict it to the owner
-(`chmod 600 ~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist`) and do
-not put the real token in shell commands, shell history, or source control.
-When rotating the runtime token, update the plist and reload the agent using the
-commands below. If you do not want a second local copy of the token, use a
-secret-manager wrapper instead of this direct-environment example.
+This direct-environment example stores a second plaintext copy of the runtime
+token in the plist. Mode `0600` restricts access by other local accounts, but
+does not encrypt the file. Prefer a wrapper that retrieves the token from your
+secret manager at launch when available; Kei does not currently provide that
+wrapper. If you use this simpler fallback, set the plist to owner-only
+permissions (`chmod 600`) and do not put the real token in shell commands, shell
+history, or source control. When rotating the runtime token, update the plist
+and reload the agent using the commands below.
 
 If this label is already loaded, boot it out before reloading the definition:
 
