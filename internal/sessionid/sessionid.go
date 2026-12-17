@@ -1,0 +1,263 @@
+// Package sessionid is the single writer of trace_session_id in the kei-proxy
+// daemon (ADR-054, eng spec id-through-line §2).
+//
+// Hooks never mint IDs: they spool the harness's native session ID, and the
+// daemon resolves it here, on the socket path and in the collector. A
+// Resolver maps two kinds of key to one UUIDv7 trace session ID:
+//
+//   - the harness key (harness_kind, harness_session_id), which decides
+//     whenever it is present;
+//   - the ks key, sha256 of the kei-proxy session token (KEI_SESSION_ID). The
+//     raw ks_ token is never stored, in memory or on disk.
+package sessionid
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Session sources, reported as session_source.
+const (
+	// SourceHarness: the harness supplied its native session ID.
+	SourceHarness = "harness"
+	// SourceKS: an SDK or custom session known only by its ks_ token.
+	SourceKS = "ks"
+	// SourcePIDFallback: the hook had no native session ID and used the
+	// parent process ID. Such a session cannot be resumed, so it is never
+	// persisted.
+	SourcePIDFallback = "pid_fallback"
+)
+
+// kindCustom is the harness kind reported for ks-only sessions (ADR-054 D8):
+// no new harness kind is added for SDK sessions.
+const kindCustom = "custom"
+
+// ErrNoSessionKey is returned when a Request carries neither a usable harness
+// key (kind and native ID) nor a ks_ token.
+var ErrNoSessionKey = errors.New("sessionid: request has no harness session id and no ks token")
+
+// Request names a session the way a hook record or socket caller sees it.
+type Request struct {
+	// HarnessKind is the kind from the hook command line (claude, codex, ...).
+	HarnessKind string
+	// HarnessSessionID is the harness's native session ID, or the parent pid
+	// when PIDFallback is set. Empty for SDK sessions.
+	HarnessSessionID string
+	// KSToken is the raw ks_ token. It is hashed before use and never stored.
+	KSToken string
+	// PIDFallback marks HarnessSessionID as a parent pid, not a native ID.
+	PIDFallback bool
+}
+
+// Session is a resolved trace session.
+type Session struct {
+	TraceSessionID uuid.UUID
+	// Kind and HarnessSessionID form the catalog's runtime_sessions key. A
+	// ks-only session reports kind "custom" and "ks:" + hex(sha256(token)[:16]).
+	Kind             string
+	HarnessSessionID string
+	// Source is one of SourceHarness, SourceKS or SourcePIDFallback.
+	Source string
+}
+
+// RootRun is the run key of a session's root agent run. A subagent run's key
+// is the harness's native subagent ID.
+const RootRun = "root"
+
+// ErrUnknownSession is returned by RunID for a trace session the Resolver
+// does not hold (never resolved, or expired).
+var ErrUnknownSession = errors.New("sessionid: unknown trace session")
+
+// ErrNoRunKey is returned by RunID for an empty run key.
+var ErrNoRunKey = errors.New("sessionid: empty run key")
+
+// Resolver mints and remembers trace session IDs and agent run IDs. It is
+// safe for concurrent use. Use New for an in-memory resolver and Open for one
+// persisted in the runtime state directory.
+type Resolver struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	ttl      time.Duration // 0: entries never expire
+	path     string        // "": in memory only
+	sessions map[uuid.UUID]*entry
+	harness  map[harnessKey]uuid.UUID
+	ks       map[ksKey]uuid.UUID
+	seq      uint64 // snapshots taken, guarded by mu
+
+	// writeMu serializes file writes, which run outside mu so a write never
+	// blocks Resolve. written is the seq of the last snapshot written.
+	writeMu sync.Mutex
+	written uint64
+	write   func(path string, data []byte) error
+
+	// The background writer (persisted resolvers only): wake is signalled,
+	// without blocking, on every change; a pending signal absorbs the rest,
+	// so bursts coalesce into one write of the latest snapshot.
+	wake      chan struct{}
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+
+	errMu    sync.Mutex
+	writeErr error // result of the last write, background or Save
+}
+
+type harnessKey struct{ kind, native string }
+
+// ksKey is sha256 of a ks_ token.
+type ksKey [sha256.Size]byte
+
+type entry struct {
+	session  Session
+	lastUsed time.Time
+	runs     map[string]uuid.UUID // run_key -> agent_run_id
+}
+
+// New returns an empty in-memory Resolver: nothing is persisted and entries
+// never expire. Use Open in the daemon.
+func New() *Resolver {
+	return &Resolver{
+		now:      time.Now,
+		sessions: make(map[uuid.UUID]*entry),
+		harness:  make(map[harnessKey]uuid.UUID),
+		ks:       make(map[ksKey]uuid.UUID),
+	}
+}
+
+// Resolve returns the trace session for req, minting a UUIDv7 the first time
+// its key is seen.
+//
+// With a harness session ID, the harness key decides. The ks key is then
+// pointed at that session only if it is unmapped or maps to a session with no
+// harness key, so two harness sessions that share one ks_ token stay two
+// sessions. Without a harness session ID, the ks key decides.
+//
+// When a key is added, a persisted Resolver signals its background writer
+// and returns without waiting for file I/O; see Err for write failures.
+func (r *Resolver) Resolve(req Request) (Session, error) {
+	s, changed, err := r.resolve(req)
+	if changed {
+		r.signal()
+	}
+	return s, err
+}
+
+// resolve does the map work of Resolve and reports whether a key was added
+// that must be persisted.
+func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
+	hasHarness := req.HarnessSessionID != ""
+	if hasHarness && req.HarnessKind == "" || !hasHarness && req.KSToken == "" {
+		return Session{}, false, ErrNoSessionKey
+	}
+	var kk ksKey
+	if req.KSToken != "" {
+		kk = sha256.Sum256([]byte(req.KSToken))
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+
+	if !hasHarness {
+		if e := r.live(r.ks[kk], now); e != nil {
+			e.lastUsed = now
+			return e.session, false, nil
+		}
+		e := r.mint(Session{Kind: kindCustom, HarnessSessionID: "ks:" + hex.EncodeToString(kk[:16]), Source: SourceKS}, now)
+		r.ks[kk] = e.session.TraceSessionID
+		return e.session, true, nil
+	}
+
+	hk := harnessKey{kind: req.HarnessKind, native: req.HarnessSessionID}
+	e := r.live(r.harness[hk], now)
+	if e == nil {
+		changed = !req.PIDFallback
+		source := SourceHarness
+		if req.PIDFallback {
+			source = SourcePIDFallback
+		}
+		e = r.mint(Session{Kind: req.HarnessKind, HarnessSessionID: req.HarnessSessionID, Source: source}, now)
+		r.harness[hk] = e.session.TraceSessionID
+	}
+	e.lastUsed = now
+	if req.KSToken != "" {
+		if cur := r.live(r.ks[kk], now); cur == nil || cur.session.Source == SourceKS {
+			if r.ks[kk] != e.session.TraceSessionID {
+				r.ks[kk] = e.session.TraceSessionID
+				changed = true
+			}
+		}
+	}
+	return e.session, changed, nil
+}
+
+// RunID returns the agent run ID for (traceSessionID, runKey), minting a
+// UUIDv7 the first time the pair is seen. runKey is RootRun or the harness's
+// native subagent ID. The run lives as long as its session.
+func (r *Resolver) RunID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, error) {
+	if runKey == "" {
+		return uuid.Nil, ErrNoRunKey
+	}
+	id, changed, err := r.runID(traceSessionID, runKey)
+	if changed {
+		r.signal()
+	}
+	return id, err
+}
+
+func (r *Resolver) runID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	e := r.live(traceSessionID, now)
+	if e == nil {
+		return uuid.Nil, false, ErrUnknownSession
+	}
+	e.lastUsed = now
+	if id, ok := e.runs[runKey]; ok {
+		return id, false, nil
+	}
+	if e.runs == nil {
+		e.runs = make(map[string]uuid.UUID)
+	}
+	id := newV7()
+	e.runs[runKey] = id
+	return id, e.session.Source != SourcePIDFallback, nil
+}
+
+// live returns the entry for id if it exists and has not expired.
+func (r *Resolver) live(id uuid.UUID, now time.Time) *entry {
+	e, ok := r.sessions[id]
+	if !ok || r.expired(e, now) {
+		return nil
+	}
+	return e
+}
+
+func (r *Resolver) expired(e *entry, now time.Time) bool {
+	return r.ttl > 0 && now.Sub(e.lastUsed) > r.ttl
+}
+
+func (r *Resolver) mint(s Session, now time.Time) *entry {
+	s.TraceSessionID = newV7()
+	e := &entry{session: s, lastUsed: now}
+	r.sessions[s.TraceSessionID] = e
+	return e
+}
+
+func newV7() uuid.UUID {
+	id, err := uuid.NewV7()
+	if err != nil {
+		// uuid.NewV7 fails only when the system entropy source is broken;
+		// there is no meaningful way to keep tracing without an ID, so fail
+		// loudly, the same way uuid.New does.
+		panic("sessionid: uuid.NewV7: " + err.Error())
+	}
+	return id
+}

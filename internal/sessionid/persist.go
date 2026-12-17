@@ -1,0 +1,293 @@
+package sessionid
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// FileName is the session map's file inside the runtime state directory.
+const FileName = "sessions.json"
+
+// fileVersion is the sessions.json schema version. A file with any other
+// version is ignored, like a corrupt one.
+const fileVersion = 1
+
+type fileMap struct {
+	Version  int           `json:"version"`
+	Sessions []fileSession `json:"sessions"`
+}
+
+type fileSession struct {
+	TraceSessionID   uuid.UUID `json:"trace_session_id"`
+	Kind             string    `json:"kind"`
+	HarnessSessionID string    `json:"harness_session_id"`
+	Source           string    `json:"source"`
+	LastUsed         time.Time `json:"last_used"`
+	// KSKeys are hex sha256 digests of ks_ tokens, never raw tokens.
+	KSKeys []string             `json:"ks_keys,omitempty"`
+	Runs   map[string]uuid.UUID `json:"runs,omitempty"`
+}
+
+// Open returns a Resolver persisted at <dir>/sessions.json. Entries expire
+// ttl after their last use. A missing, corrupt or unknown-version file loads
+// an empty map; expired entries are dropped on load. now is the clock used for
+// last-use times (time.Now in production).
+//
+// The map is written by atomic rename, mode 0600, by one background writer.
+// A mint of a session or run, or a ks remap, signals it; Resolve and RunID
+// never wait for the write, and a burst of changes coalesces into one write
+// of the latest snapshot. Hits only refresh the last-use time in memory.
+// Save writes synchronously (the daemon calls it periodically for last-use
+// times), and Close stops the writer and saves, at shutdown.
+func Open(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error) {
+	return openWith(dir, ttl, now, writeAtomic)
+}
+
+// openWith is Open with the file writer injected, for tests.
+func openWith(dir string, ttl time.Duration, now func() time.Time, write func(path string, data []byte) error) (*Resolver, error) {
+	if ttl <= 0 {
+		return nil, fmt.Errorf("sessionid: ttl must be positive, got %s", ttl)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("sessionid: create state dir: %w", err)
+	}
+	r := New()
+	r.path = filepath.Join(dir, FileName)
+	r.ttl = ttl
+	r.now = now
+	r.write = write
+	raw, err := os.ReadFile(r.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		r.startWriter()
+		return r, nil
+	case err != nil:
+		return nil, fmt.Errorf("sessionid: read %s: %w", r.path, err)
+	}
+	var m fileMap
+	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion {
+		r.load(m, now())
+	}
+	r.startWriter()
+	return r, nil
+}
+
+func (r *Resolver) load(m fileMap, now time.Time) {
+	for _, fs := range m.Sessions {
+		if fs.TraceSessionID.Version() != 7 || fs.Source == SourcePIDFallback {
+			continue
+		}
+		e := &entry{
+			session: Session{
+				TraceSessionID:   fs.TraceSessionID,
+				Kind:             fs.Kind,
+				HarnessSessionID: fs.HarnessSessionID,
+				Source:           fs.Source,
+			},
+			lastUsed: fs.LastUsed,
+			runs:     fs.Runs,
+		}
+		if r.expired(e, now) {
+			continue
+		}
+		r.sessions[fs.TraceSessionID] = e
+		if fs.Source == SourceHarness {
+			r.harness[harnessKey{kind: fs.Kind, native: fs.HarnessSessionID}] = fs.TraceSessionID
+		}
+		for _, h := range fs.KSKeys {
+			var k ksKey
+			if b, err := hex.DecodeString(h); err == nil && len(b) == len(k) {
+				copy(k[:], b)
+				r.ks[k] = fs.TraceSessionID
+			}
+		}
+	}
+}
+
+// Save writes the map now, with current last-use times, and drops expired
+// entries. It is a no-op for an in-memory Resolver.
+func (r *Resolver) Save() error {
+	err := r.persist()
+	r.setWriteErr(err)
+	return err
+}
+
+// Close stops the background writer and saves the map. Later calls return
+// the first result. Changes made after Close are kept in memory only.
+func (r *Resolver) Close() error {
+	r.closeOnce.Do(func() {
+		if r.stop != nil {
+			close(r.stop)
+			<-r.done
+		}
+		r.closeErr = r.Save()
+	})
+	return r.closeErr
+}
+
+// Err returns the error of the most recent write, background or Save, or nil
+// if it succeeded. The daemon logs it; a later successful write clears it.
+func (r *Resolver) Err() error {
+	r.errMu.Lock()
+	defer r.errMu.Unlock()
+	return r.writeErr
+}
+
+func (r *Resolver) setWriteErr(err error) {
+	r.errMu.Lock()
+	r.writeErr = err
+	r.errMu.Unlock()
+}
+
+// startWriter starts the background writer. Call it once, after path, ttl
+// and write are set and before the Resolver is shared.
+func (r *Resolver) startWriter() {
+	r.wake = make(chan struct{}, 1)
+	r.stop = make(chan struct{})
+	r.done = make(chan struct{})
+	go func() {
+		defer close(r.done)
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-r.wake:
+				r.setWriteErr(r.persist())
+			}
+		}
+	}()
+}
+
+// signal asks the background writer for a write without blocking. If a
+// signal is already pending, that write will include this change.
+func (r *Resolver) signal() {
+	if r.wake == nil {
+		return
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// persist snapshots the map under mu, then encodes and writes it under
+// writeMu only, so hits are never blocked by file I/O. A snapshot older than
+// the last one written is skipped: the newer file already holds its changes.
+func (r *Resolver) persist() error {
+	if r.path == "" {
+		return nil
+	}
+	r.mu.Lock()
+	m := r.snapshotLocked()
+	r.seq++
+	seq := r.seq
+	r.mu.Unlock()
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	if seq <= r.written {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("sessionid: encode: %w", err)
+	}
+	if err := r.write(r.path, raw); err != nil {
+		return err
+	}
+	r.written = seq
+	return nil
+}
+
+// snapshotLocked prunes expired entries and copies the persistable state.
+// r.mu must be held.
+func (r *Resolver) snapshotLocked() fileMap {
+	r.prune(r.now())
+	m := fileMap{Version: fileVersion, Sessions: make([]fileSession, 0, len(r.sessions))}
+	index := make(map[uuid.UUID]int, len(r.sessions))
+	for id, e := range r.sessions {
+		if e.session.Source == SourcePIDFallback {
+			continue
+		}
+		var runs map[string]uuid.UUID
+		if len(e.runs) > 0 {
+			runs = make(map[string]uuid.UUID, len(e.runs))
+			for k, v := range e.runs {
+				runs[k] = v
+			}
+		}
+		index[id] = len(m.Sessions)
+		m.Sessions = append(m.Sessions, fileSession{
+			TraceSessionID:   id,
+			Kind:             e.session.Kind,
+			HarnessSessionID: e.session.HarnessSessionID,
+			Source:           e.session.Source,
+			LastUsed:         e.lastUsed,
+			Runs:             runs,
+		})
+	}
+	for k, id := range r.ks {
+		if i, ok := index[id]; ok {
+			m.Sessions[i].KSKeys = append(m.Sessions[i].KSKeys, hex.EncodeToString(k[:]))
+		}
+	}
+	return m
+}
+
+// prune drops expired sessions and every key pointing at them.
+func (r *Resolver) prune(now time.Time) {
+	for id, e := range r.sessions {
+		if r.expired(e, now) {
+			delete(r.sessions, id)
+		}
+	}
+	for k, id := range r.harness {
+		if _, ok := r.sessions[id]; !ok {
+			delete(r.harness, k)
+		}
+	}
+	for k, id := range r.ks {
+		if _, ok := r.sessions[id]; !ok {
+			delete(r.ks, k)
+		}
+	}
+}
+
+// writeAtomic writes data to a 0600 temp file beside path, syncs it and
+// renames it over path, so a reader never sees a partial file.
+func writeAtomic(path string, data []byte) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+FileName+".*")
+	if err != nil {
+		return fmt.Errorf("sessionid: create temp file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	// CreateTemp already uses 0600; chmod guards against an unusual umask
+	// or platform default.
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("sessionid: write %s: %w", tmp.Name(), err)
+	}
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("sessionid: rename into %s: %w", path, err)
+	}
+	return nil
+}

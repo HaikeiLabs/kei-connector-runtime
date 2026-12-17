@@ -42,6 +42,9 @@ type Config struct {
 	// SessionIdleTTL is KEI_SESSION_IDLE_TTL: how long a named daemon session
 	// lives without use (Go duration, default 30m).
 	SessionIdleTTL time.Duration
+	// SessionMapTTL is KEI_SESSION_MAP_TTL: how long an entry in the trace
+	// session map (<state>/sessions.json) is kept after its last use.
+	SessionMapTTL time.Duration
 	// TokenlessOwnerSession enables omitted-session calls on the local owner socket.
 	TokenlessOwnerSession bool
 	// OmitModelCredentialInListings drops the model API key from
@@ -102,6 +105,21 @@ func sessionIdleTTLFromEnv() time.Duration {
 		}
 	}
 	return pdp.DefaultIdleTTL
+}
+
+// defaultSessionMapTTL keeps a trace session map entry 30 days after its last
+// use, because harnesses resume conversations days later (ADR-054 §2).
+const defaultSessionMapTTL = 720 * time.Hour
+
+// sessionMapTTLFromEnv reads KEI_SESSION_MAP_TTL (a Go duration such as
+// "720h"). Unset, malformed or non-positive values use defaultSessionMapTTL.
+func sessionMapTTLFromEnv() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("KEI_SESSION_MAP_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultSessionMapTTL
 }
 
 // omitModelCredentialInListingsFromEnv reads
@@ -178,6 +196,7 @@ func configFromEnv() Config {
 		CredentialRelease:             envOr("KEI_CREDENTIAL_RELEASE", CredentialReleaseLegacy),
 		CredentialReleaseURL:          os.Getenv("KEI_CREDENTIAL_RELEASE_URL"),
 		SessionIdleTTL:                sessionIdleTTLFromEnv(),
+		SessionMapTTL:                 sessionMapTTLFromEnv(),
 		TokenlessOwnerSession:         tokenlessOwnerSessionFromEnv(),
 		OmitModelCredentialInListings: omitModelCredentialInListingsFromEnv(),
 		RuntimeHeartbeatInterval:      runtimeHeartbeatIntervalFromEnv(),
