@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## proxy-v0.19.0
+
+### Added: local opt-out for first-party diagnostics
+
+First-party eligibility now comes from the daemon's cached control-plane policy. Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable first-party diagnostics for a runtime process, even when admin settings enable it.
+
+### Security: a deny on an agent's group now denies that agent
+
+Policy bundles may carry the optional `agent_group_memberships` field, the
+effective groups of each agent assigned to the installation. A deny policy
+whose source is `group:<name>` now also denies a call made by an agent in that
+group, on every local path: harness tools, connector plans, unregistered tools,
+Pi paths, shell commands and MCP tools. An agent's groups never satisfy a
+permit. Bundles without the field decide exactly as before. Requires
+kei-connector-contracts v0.24.0.
+
+## Earlier changes
 
 ### Changed: unparseable shell lines are unmatched unless a denied command appears
 
