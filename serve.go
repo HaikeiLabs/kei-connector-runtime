@@ -23,6 +23,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/listenaddr"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
@@ -94,6 +95,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		return 1
 	}
 	defer local.Close()
+	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
+	if !cfg.usesPlaceholder() {
+		firstPartyDiagnostics = diagnostics.NewFirstParty(local.FirstPartyDiagnosticsEnabled, os.Getenv(diagnostics.FirstPartyDisabledEnv), cfg.RuntimeToken)
+	}
+	local.SetFirstPartyDiagnosticsRecorder(firstPartyDiagnostics)
+	if firstPartyDiagnostics != nil {
+		defer firstPartyDiagnostics.Shutdown(context.Background())
+	}
 	local.SetIdentityResolver(func(ctx context.Context) (*keiruntime.Identity, error) {
 		root, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {

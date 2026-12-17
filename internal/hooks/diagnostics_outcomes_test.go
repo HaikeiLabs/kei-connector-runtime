@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,31 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 )
+
+type recordingOutcomeDiagnostics struct {
+	events []diagnostics.ToolOutcome
+}
+
+func (r *recordingOutcomeDiagnostics) RecordToolOutcomeLog(event diagnostics.ToolOutcome) bool {
+	r.events = append(r.events, event)
+	return true
+}
+
+func TestHookReportsOnlySupportedOutcomesToFirstPartyRecorder(t *testing.T) {
+	recorder := &recordingOutcomeDiagnostics{}
+	for _, input := range []string{
+		`{"tool_name":"Read","hook_event_name":"PostToolUse"}`,
+		`{"tool_name":"Read","hook_event_name":"PreToolUse","native_decision":"deny"}`,
+	} {
+		code := ReportPermissions([]string{"codex"}, strings.NewReader(input), io.Discard, Config{FirstPartyDiagnostics: recorder})
+		if code != 0 {
+			t.Fatalf("hook exit code = %d", code)
+		}
+	}
+	if len(recorder.events) != 1 || recorder.events[0].Harness != diagnostics.HarnessCodex || recorder.events[0].ToolName != "Read" || recorder.events[0].Outcome != diagnostics.OutcomeSuccess {
+		t.Fatalf("unexpected events without runtime credentials: %+v", recorder.events)
+	}
+}
 
 func TestDiagnosticOutcomeHarnessFixtures(t *testing.T) {
 	cases := []struct {

@@ -41,10 +41,12 @@ Exporter configuration, enqueue, and shutdown failures are ignored by hook
 execution. The existing complete audit spool/flush path remains unchanged. The
 independent first-party HTTP JSON sink matches the `d078c7e` service profile at
 the fixed `https://runtime.haikeilabs.com/v1/logs` route, with installation-token
-auth, queue 64, batches 16, a 500 ms budget, and at most two attempts. It does
-not apply customer sampling settings. See
+auth, queue 64, batches 16, a 500 ms budget, and at most two attempts. Hooks
+relay only a strict content-free event over the owner-only Unix socket; the
+daemon checks fresh eligibility and is the only process that uses the runtime
+token for this sink. It does not apply customer sampling settings. See
 [diagnostics-otlp.md](diagnostics-otlp.md) for the exact profile, privacy
-exclusions, and credential routing. No service API is changed here.
+exclusions, and credential routing. No remote service API is changed.
 
 ## Interpretation and boundaries
 

@@ -1,0 +1,102 @@
+package diagnostics
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	FirstPartyToolOutcomeSchema = "kei.first-party-tool-outcome/v1"
+	FirstPartyToolOutcomePath   = "/v1/diagnostics/tool-outcome"
+	firstPartySocketTimeout     = 100 * time.Millisecond
+)
+
+// FirstPartyToolOutcomeRecorder accepts only the bounded first-party
+// completion projection. Implementations must not expose errors to hooks.
+type FirstPartyToolOutcomeRecorder interface {
+	RecordToolOutcomeLog(ToolOutcome) bool
+}
+
+// FirstPartyToolOutcomeRequest is the complete local-socket wire contract.
+// It deliberately has no fields for identity, arguments, results, paths, or
+// policy decisions.
+type FirstPartyToolOutcomeRequest struct {
+	Schema    string    `json:"schema"`
+	Harness   Harness   `json:"harness"`
+	ToolName  string    `json:"tool_name"`
+	Outcome   Outcome   `json:"outcome"`
+	ErrorCode ErrorCode `json:"error_code,omitempty"`
+}
+
+func NewFirstPartyToolOutcomeRequest(event ToolOutcome) (FirstPartyToolOutcomeRequest, bool) {
+	if !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
+		return FirstPartyToolOutcomeRequest{}, false
+	}
+	return FirstPartyToolOutcomeRequest{Schema: FirstPartyToolOutcomeSchema, Harness: event.Harness, ToolName: event.ToolName, Outcome: event.Outcome, ErrorCode: event.ErrorCode}, true
+}
+
+func (r FirstPartyToolOutcomeRequest) ToolOutcome() (ToolOutcome, bool) {
+	if r.Schema != FirstPartyToolOutcomeSchema {
+		return ToolOutcome{}, false
+	}
+	event := ToolOutcome{Harness: r.Harness, ToolName: r.ToolName, Outcome: r.Outcome, ErrorCode: r.ErrorCode}
+	if !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
+		return ToolOutcome{}, false
+	}
+	return event, true
+}
+
+// FirstPartySocketReporter sends one content-free event to the local runtime
+// daemon. The only transport is the configured Unix socket; no bearer token or
+// runtime configuration is read by this client.
+type FirstPartySocketReporter struct {
+	client *http.Client
+}
+
+func NewFirstPartySocketReporter(socketPath string) *FirstPartySocketReporter {
+	socketPath = strings.TrimSpace(socketPath)
+	if socketPath == "" {
+		return nil
+	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: firstPartySocketTimeout}).DialContext(ctx, "unix", socketPath)
+	}}
+	return &FirstPartySocketReporter{client: &http.Client{
+		Timeout:       firstPartySocketTimeout,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+func (r *FirstPartySocketReporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+	if r == nil || r.client == nil {
+		return false
+	}
+	defer r.client.CloseIdleConnections()
+	payload, ok := NewFirstPartyToolOutcomeRequest(event)
+	if !ok {
+		return false
+	}
+	body, err := json.Marshal(payload)
+	if err != nil || len(body) > 512 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), firstPartySocketTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://kei"+FirstPartyToolOutcomePath, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	response, err := r.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	return response.StatusCode == http.StatusNoContent
+}

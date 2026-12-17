@@ -14,18 +14,24 @@ unready, or ready; a stale socket file is unavailable. A running version is
 reported only when the daemon's readiness response carries a valid build
 version. Custom socket paths are used for probing but redacted from status
 output; platform defaults are shown as safe platform paths/aliases. Requests
-over the socket use the runtime bearer token except for explicitly configured
-tokenless owner-session calls. `KEI_TOKENLESS_OWNER_SESSION` defaults
+over the socket use the runtime bearer token except for the explicitly
+documented tokenless local routes and owner-session calls.
+`KEI_TOKENLESS_OWNER_SESSION` defaults
 on for local desktop installs and off for server deployments; set it to `false`
 to disable. When enabled, the mode-0600 socket binds requests that omit a
 session to a named session for the v2 bundle's verified installation subject.
-The tokenless routes are `POST /v1/authorize` and
+The tokenless owner-session routes are `POST /v1/authorize` and
 `/v1/credentials:release`. The Unix socket also accepts tokenless
 `POST /v1/mcp-manifests:sync` from the local harness: it accepts MCP tool
 metadata only, resolves the connector from the verified bundle, and submits a
 candidate with the runtime credential. It never grants access; an admin must
 approve the candidate and the refreshed bundle must contain that exact hash
-before calls are permitted. This route is not served on TCP. The subject is
+before calls are permitted. This route is not served on TCP. The socket also
+accepts tokenless `POST /v1/diagnostics/tool-outcome` as a separate local,
+content-free hook relay; it validates a bounded event, requires fresh cached
+admin eligibility, and best-effort forwards through the daemon's fixed
+first-party exporter. The route is never served on TCP, does not use the
+owner-session setting, and never changes audit or authorization. The subject is
 rebound on bundle refresh and its session is ended if the subject disappears
 or changes. If the current v2 bundle
 does not provide a usable subject, tokenless calls fail closed with
@@ -150,10 +156,10 @@ This daemon-socket model brings three benefits:
 ### API surface
 
 The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
-`GET /v1/agent-config` (Unix socket only),
+`GET /v1/agent-config` and `GET /v1/diagnostics/config` (Unix socket only),
 `POST /v1/authorize`, `POST /v1/credentials:release`,
-`POST /v1/mcp-manifests:sync` (Unix socket only),
-`PUT/DELETE/GET /v1/session`, and the opt-in
+`POST /v1/mcp-manifests:sync` and `POST /v1/diagnostics/tool-outcome` (Unix
+socket only), `PUT/DELETE/GET /v1/session`, and the opt-in
 `POST /v1/session:subjectToken` (see below). Session creation accepts only `kei.session/v2`;
 the legacy `kei.session/v1` request is rejected. GET or DELETE without
 `X-Kei-Session` returns `404 session_not_found`; the operations apply only to
@@ -168,9 +174,10 @@ profile ID without an agent ID is checked against the runtime's default agent.
 The control plane validates both assignments, and invalid selections do not fall
 back. Inference **never** goes through kei-proxy, and the harness calls the
 provider directly. Governed tool authorization — the PEP — uses the local PDP on the
-socket (PRs #78, #79, #80 merged). `POST /v1/authorize`
-is the only route that does not require a bearer token on the Unix socket;
-mode `0600` limits access to processes running as the proxy's OS user.
+socket (PRs #78, #79, #80 merged). `POST /v1/authorize` is the only authorization route that does not require a
+bearer token on the Unix socket; mode `0600` limits access to processes running
+as the proxy's OS user. The diagnostics event route is a separate tokenless,
+content-free local relay and never returns a policy decision.
 Unauthenticated responses never include enrollment claim URLs. This exception
 is not enabled on TCP. The legacy `kei-proxy authorize` CLI
 subprocess is deprecated; it delegates PDP to the remote catalog and is

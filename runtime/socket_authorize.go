@@ -21,6 +21,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/denyhint"
@@ -242,6 +243,7 @@ type LocalPDP struct {
 	toolRegistrar         ToolRegistrar
 	mcpManifestRegistrar  mcpManifestSubmitter
 	modelConfigHandler    http.Handler
+	firstPartyDiagnostics diagnostics.FirstPartyToolOutcomeRecorder
 	stopSweep             chan struct{}
 	closeOnce             sync.Once
 	ownerMu               sync.RWMutex
@@ -714,6 +716,12 @@ func (l *LocalPDP) FirstPartyDiagnosticsEnabled() bool {
 	return identity.FirstPartyDiagnosticsEnabled
 }
 
+// SetFirstPartyDiagnosticsRecorder installs the daemon-owned optional sink.
+// It is set before the socket listener starts and never changed afterward.
+func (l *LocalPDP) SetFirstPartyDiagnosticsRecorder(recorder diagnostics.FirstPartyToolOutcomeRecorder) {
+	l.firstPartyDiagnostics = recorder
+}
+
 func (l *LocalPDP) handleDiagnosticsConfig(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -819,8 +827,9 @@ func (l *LocalPDP) NewHandler(next http.Handler, checkConfig func() error, check
 }
 
 // NewSocketHandler is for the owner-only Unix socket listener only. It allows
-// unauthenticated POST /v1/authorize requests, but never exposes enrollment
-// claim URLs to callers that did not authenticate with the runtime token.
+// unauthenticated POST /v1/authorize and the content-free diagnostics relay,
+// but never exposes enrollment claim URLs to callers that did not authenticate
+// with the runtime token.
 func (l *LocalPDP) NewSocketHandler(next http.Handler, checkConfig func() error, checkAuth func(*http.Request) bool) http.Handler {
 	return l.newHandler(next, checkConfig, checkAuth, true)
 }
@@ -839,6 +848,9 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		// Owner-only Unix socket only, token-authenticated, read-only.
 		case r.URL.Path == agentConfigPath && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
 		case r.URL.Path == "/v1/diagnostics/config" && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
+		// Owner-only Unix socket only; this content-free reporter is tokenless
+		// because the mode-0600 socket is the local caller boundary.
+		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only, never a TCP listener, and always
 		// token-authenticated (not a tokenless owner route).
 		case r.URL.Path == subjectTokenPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -857,7 +869,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		l.ownerMu.RUnlock()
 		unauthenticatedOwner := allowUnauthenticatedAuthorize && routeAllowsOwner && ownerEnabled && ownerID != "" && !authenticated && session.FromRequest(r) == pdp.DefaultSession
 		localManifestSync := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == mcpManifestSyncPath && !authenticated
-		if !authenticated && !unauthenticatedOwner && !localManifestSync && !(allowUnauthenticatedAuthorize && ownerEnabled && routeAllowsOwner && !authenticated && ownerUnavailable) {
+		localDiagnostics := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == diagnostics.FirstPartyToolOutcomePath && !authenticated
+		if !authenticated && !unauthenticatedOwner && !localManifestSync && !localDiagnostics && !(allowUnauthenticatedAuthorize && ownerEnabled && routeAllowsOwner && !authenticated && ownerUnavailable) {
 			writeRuntimeError(w, http.StatusUnauthorized, "invalid_runtime_token", "runtime authentication failed")
 			return
 		}
@@ -865,7 +878,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			r = r.Clone(r.Context())
 			r.Header = r.Header.Clone()
 			session.SetHeader(r, ownerID)
-		} else if !authenticated && ownerUnavailable {
+		} else if !authenticated && ownerUnavailable && !localDiagnostics {
 			writeRuntimeError(w, http.StatusForbidden, "owner_subject_unavailable", "the installation owner subject is unavailable in the current v2 bundle")
 			return
 		}
@@ -892,6 +905,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.handleAgentConfig(w)
 		case r.URL.Path == "/v1/diagnostics/config":
 			l.handleDiagnosticsConfig(w)
+		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath:
+			l.handleFirstPartyToolOutcome(w, r)
 		case r.URL.Path == subjectTokenPath:
 			l.handleSubjectToken(w, r)
 		case r.Method == http.MethodPut:
@@ -904,9 +919,27 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 	})
 }
 
-// handleSessionEnd serves DELETE /v1/session and ends the named session. A
-// user-scoped credential cache, when enabled, remains available to that user's
-// other chats.
+func (l *LocalPDP) handleFirstPartyToolOutcome(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	var request diagnostics.FirstPartyToolOutcomeRequest
+	if err := decodeSocketJSONLimit(w, r, &request, 512); err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	event, ok := request.ToolOutcome()
+	if !ok {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	if l.FirstPartyDiagnosticsEnabled() && l.firstPartyDiagnostics != nil {
+		l.firstPartyDiagnostics.RecordToolOutcomeLog(event)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (l *LocalPDP) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 	id := session.FromRequest(r)
 	if !l.Sessions.EndID(id) {
