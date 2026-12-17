@@ -58,12 +58,13 @@ func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPa
 	return e
 }
 
-// RecordToolOutcomeLog accepts only observed Claude and Codex execution
-// completions. Codex currently exposes success-only PostToolUse callbacks;
-// it does not synthesize failures from missing callbacks. Duration is omitted
-// because neither producer supplies a trusted measurement.
+// RecordToolOutcomeLog accepts only observed Claude, Codex, and OpenCode
+// completion callbacks. Codex exposes success-only callbacks; OpenCode's
+// after callback has no result signal and is recorded as unknown. No failures
+// are synthesized from missing callbacks, and duration is omitted because
+// these producers supply no trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
-	if e == nil || (event.Harness != HarnessClaudeCode && event.Harness != HarnessCodex) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() || (event.Outcome != OutcomeSuccess && event.Outcome != OutcomeError) || (event.Harness == HarnessCodex && event.Outcome != OutcomeSuccess) {
+	if e == nil || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
 		return false
 	}
 	harnessName := string(event.Harness)
@@ -86,6 +87,19 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 	select {
 	case e.queue <- record:
 		return true
+	default:
+		return false
+	}
+}
+
+func validFirstPartyOutcome(event ToolOutcome) bool {
+	switch event.Harness {
+	case HarnessClaudeCode:
+		return event.Outcome == OutcomeSuccess || event.Outcome == OutcomeError
+	case HarnessCodex:
+		return event.Outcome == OutcomeSuccess
+	case HarnessOpenCode:
+		return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
 	default:
 		return false
 	}

@@ -186,6 +186,10 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 		// Codex emits this callback only after successful execution. It has no
 		// paired failure callback, so missing posts remain unclassified.
 		harness, outcome = diagnostics.HarnessCodex, diagnostics.OutcomeSuccess
+	case kind == "opencode" && strings.EqualFold(in.Phase, "post"):
+		// OpenCode's after callback signals completion but carries no reliable
+		// success/failure field, so retain the completion with unknown outcome.
+		harness, outcome = diagnostics.HarnessOpenCode, diagnostics.OutcomeUnknown
 	default:
 		return diagnostics.ToolOutcome{}, false
 	}

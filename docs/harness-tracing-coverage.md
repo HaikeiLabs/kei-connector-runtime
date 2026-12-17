@@ -17,14 +17,13 @@ where explicitly noted.
 
 ## Opt-in content-free lifecycle log coverage (TSK-273)
 
-Claude Code and Codex callbacks with explicit completion semantics are
-projected. Customer OTLP remains controlled by `KEI_DIAGNOSTICS_OTLP_ENDPOINT`;
-first-party delivery requires the daemon's fresh, cached control-plane
-eligibility snapshot and is vetoed by
+Claude Code, Codex, and OpenCode completion callbacks are projected using only
+the outcome certainty each callback provides. Customer OTLP remains controlled
+by `KEI_DIAGNOSTICS_OTLP_ENDPOINT`; first-party delivery requires the daemon's
+fresh, cached control-plane eligibility snapshot and is vetoed by
 `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true`. They enter separate, bounded,
-best-effort log queues. OpenCode, Pi, Cursor, and other harnesses remain
-unwired because current evidence does not establish a trustworthy terminal
-outcome for this projection.
+best-effort log queues. Pi, Cursor, and other harnesses remain unwired because
+this checkout has no demonstrated tool-completion callback for them.
 This implementation does not emit spans or trace IDs from harness hooks, does
 not change audit spool/flush behavior, and does not export arguments, results,
 commands, paths, permissions, or callback payloads.
@@ -33,6 +32,7 @@ commands, paths, permissions, or callback payloads.
 | --- | --- | --- |
 | Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
 | Codex | `PostToolUse` → `success` (success-only signal). | Failure is not inferred from a missing post callback. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
+| OpenCode | `tool.execute.after` → `unknown` (completion without a result field). | No success/failure is claimed. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
 
 The log-only exporter method applies the existing sample ratio, emits no span or
 trace/span context, omits unsupported duration, and uses the separate bounded
