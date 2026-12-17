@@ -702,6 +702,25 @@ func (l *LocalPDP) flushCredentials() {
 	})
 }
 
+const firstPartyDiagnosticsPolicyMaxAge = 10 * time.Minute
+
+// FirstPartyDiagnosticsEnabled returns the freshest control-plane eligibility
+// snapshot held by the daemon. Missing or expired snapshots fail closed.
+func (l *LocalPDP) FirstPartyDiagnosticsEnabled() bool {
+	identity := l.identity.Load()
+	if identity == nil || identity.DiagnosticsPolicyFetchedAt.IsZero() || time.Since(identity.DiagnosticsPolicyFetchedAt) > firstPartyDiagnosticsPolicyMaxAge {
+		return false
+	}
+	return identity.FirstPartyDiagnosticsEnabled
+}
+
+func (l *LocalPDP) handleDiagnosticsConfig(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		FirstPartyDiagnosticsEnabled bool `json:"first_party_diagnostics_enabled"`
+	}{FirstPartyDiagnosticsEnabled: l.FirstPartyDiagnosticsEnabled()})
+}
+
 func (l *LocalPDP) SetIdentity(identity *Identity) {
 	if identity == nil || identity.WorkspaceID == nil {
 		return
@@ -819,6 +838,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		case r.URL.Path == "/v1/model-config" && r.Method == http.MethodGet && l.modelConfigHandler != nil:
 		// Owner-only Unix socket only, token-authenticated, read-only.
 		case r.URL.Path == agentConfigPath && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
+		case r.URL.Path == "/v1/diagnostics/config" && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only, never a TCP listener, and always
 		// token-authenticated (not a tokenless owner route).
 		case r.URL.Path == subjectTokenPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -870,6 +890,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.modelConfigHandler.ServeHTTP(w, r)
 		case r.URL.Path == agentConfigPath:
 			l.handleAgentConfig(w)
+		case r.URL.Path == "/v1/diagnostics/config":
+			l.handleDiagnosticsConfig(w)
 		case r.URL.Path == subjectTokenPath:
 			l.handleSubjectToken(w, r)
 		case r.Method == http.MethodPut:

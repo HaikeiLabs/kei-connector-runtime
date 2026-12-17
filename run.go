@@ -126,7 +126,14 @@ func runHook(args []string) int {
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
 	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
 	if !cfg.usesPlaceholder() {
-		firstPartyDiagnostics = diagnostics.NewFirstParty(os.Getenv(diagnostics.FirstPartyEnv), os.Getenv(diagnostics.FirstPartyDisabledEnv), cfg.RuntimeToken)
+		localOptOut := os.Getenv(diagnostics.FirstPartyDisabledEnv)
+		firstPartyEnabled := false
+		if !strings.EqualFold(strings.TrimSpace(localOptOut), "true") {
+			policyCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			firstPartyEnabled, _ = diagnostics.FirstPartyEnabledFromSocket(policyCtx, runtimeSocketPathFromEnv(), cfg.RuntimeToken)
+			cancel()
+		}
+		firstPartyDiagnostics = diagnostics.NewFirstParty(firstPartyEnabled, localOptOut, cfg.RuntimeToken)
 	}
 	if firstPartyDiagnostics != nil {
 		defer firstPartyDiagnostics.Shutdown(context.Background())

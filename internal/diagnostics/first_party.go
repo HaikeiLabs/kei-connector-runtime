@@ -18,7 +18,6 @@ import (
 )
 
 const (
-	FirstPartyEnv         = "KEI_DIAGNOSTICS_FIRST_PARTY"
 	FirstPartyDisabledEnv = "KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED"
 	firstPartyURL         = "https://runtime.haikeilabs.com/v1/logs"
 	firstPartyTimeout     = 500 * time.Millisecond
@@ -43,11 +42,12 @@ type FirstPartyExporter struct {
 	shutdownCtx context.Context
 }
 
-// NewFirstParty is strictly opt-in; it neither resolves credentials nor reads
-// hook arguments. A local opt-out always wins over optIn. In particular,
-// OpenShell placeholders must not be passed here.
-func NewFirstParty(optIn, localOptOut, installationToken string) *FirstPartyExporter {
-	if strings.EqualFold(strings.TrimSpace(localOptOut), "true") || optIn != "1" || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
+// NewFirstParty requires a fresh daemon-cached control-plane eligibility
+// decision. It neither resolves credentials nor reads hook arguments. A local
+// opt-out always wins. In particular, OpenShell placeholders must not be
+// passed here.
+func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPartyExporter {
+	if strings.EqualFold(strings.TrimSpace(localOptOut), "true") || !enabled || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
 		return nil
 	}
 	e := &FirstPartyExporter{

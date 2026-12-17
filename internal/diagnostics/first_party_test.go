@@ -33,24 +33,22 @@ func response(status int) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("raw-error-canary"))}
 }
 
-func TestFirstPartyOptIn(t *testing.T) {
-	for _, flag := range []string{"", "0", "true", "yes"} {
-		if NewFirstParty(flag, "", "token") != nil {
-			t.Fatalf("enabled with %q", flag)
-		}
+func TestFirstPartyEligibilityAndLocalOptOut(t *testing.T) {
+	if NewFirstParty(false, "", "token") != nil {
+		t.Fatal("disabled control-plane policy enabled first-party diagnostics")
 	}
 	for _, token := range []string{"", " ", "bad\r\ntoken"} {
-		if NewFirstParty("1", "", token) != nil {
+		if NewFirstParty(true, "", token) != nil {
 			t.Fatal("invalid token accepted")
 		}
 	}
-	if NewFirstParty("1", "true", "token") != nil {
+	if NewFirstParty(true, "true", "token") != nil {
 		t.Fatal("local opt-out did not veto first-party diagnostics")
 	}
-	if NewFirstParty("1", "false", "token") == nil {
+	if NewFirstParty(true, "false", "token") == nil {
 		t.Fatal("false local opt-out disabled first-party diagnostics")
 	}
-	e := NewFirstParty("1", "", "token")
+	e := NewFirstParty(true, "", "token")
 	if e == nil || cap(e.queue) != 64 || e.client.Timeout != 500*time.Millisecond {
 		t.Fatal("incorrect defaults")
 	}

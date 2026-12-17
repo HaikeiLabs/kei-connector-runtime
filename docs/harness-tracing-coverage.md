@@ -17,10 +17,11 @@ where explicitly noted.
 
 ## Opt-in content-free lifecycle log coverage (TSK-273)
 
-Only Claude Code callbacks are projected when either the customer
-`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set or the independent first-party
-`KEI_DIAGNOSTICS_FIRST_PARTY=1` flag is enabled. They enter separate,
-bounded, best-effort log queues. Codex and OpenCode are deferred to
+Only Claude Code callbacks are currently projected. Customer OTLP remains
+controlled by `KEI_DIAGNOSTICS_OTLP_ENDPOINT`; first-party delivery requires
+the daemon's fresh, cached control-plane eligibility snapshot and is vetoed by
+`KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true`. They enter separate, bounded,
+best-effort log queues. Codex and OpenCode are deferred to
 separate per-harness changes; Pi, Cursor, and other harnesses remain unwired.
 This implementation does not emit spans or trace IDs from harness hooks, does
 not change audit spool/flush behavior, and does not export arguments, results,

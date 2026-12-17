@@ -12,13 +12,15 @@ This hook path never creates spans or trace IDs. It shuts down with a 100 ms
 caller deadline; export may be dropped when that deadline or the bounded queue
 is exhausted.
 
-## First-party Claude diagnostics (independent opt-in)
+## First-party Claude diagnostics (admin-controlled eligibility)
 
-Set `KEI_DIAGNOSTICS_FIRST_PARTY=1` in the trusted runtime environment to enable
-Claude Code completion delivery. Unset, `0`, and other values remain disabled.
-Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable
-first-party delivery for this process, even when the opt-in flag is set. The
-installation token is taken only from the existing kei-proxy runtime
+The runtime daemon refreshes effective first-party diagnostics eligibility
+from the control plane with its normal `whoami` refresh and exposes only the
+cached boolean over its owner-only Unix socket. Hooks make no control-plane
+request; an absent daemon, missing snapshot, or snapshot older than ten minutes
+fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
+vetoes first-party delivery for this process, even when admin settings enable
+it. The installation token is taken only from the existing kei-proxy runtime
 configuration (`KEI_RUNTIME_TOKEN`), never hook stdin, args, or a session flag.
 Missing tokens and OpenShell placeholder credentials disable this sink.
 

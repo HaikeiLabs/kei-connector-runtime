@@ -41,10 +41,12 @@ func identityFromRoot(id *RuntimeIdentity) *keiruntime.Identity {
 		return nil
 	}
 	identity := &keiruntime.Identity{
-		ID:          id.ID,
-		OrgID:       id.OrgID,
-		WorkspaceID: id.WorkspaceID,
-		AgentID:     id.DefaultAgentID(),
+		ID:                           id.ID,
+		OrgID:                        id.OrgID,
+		WorkspaceID:                  id.WorkspaceID,
+		AgentID:                      id.DefaultAgentID(),
+		FirstPartyDiagnosticsEnabled: id.FirstPartyDiagnosticsEnabled,
+		DiagnosticsPolicyFetchedAt:   time.Now().UTC(),
 	}
 	for _, agent := range id.Agents {
 		if agent.InstallationID == id.ID && agent.AgentID != "" {
