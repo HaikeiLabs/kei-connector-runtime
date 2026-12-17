@@ -72,6 +72,23 @@ func (t TraceRef) Validate() error {
 	}
 }
 
+// ParseID parses s under the §1 wire rule: the lowercase, hyphenated,
+// 36-character form of a version 7, RFC 9562 variant UUID. Uppercase, braces,
+// "urn:uuid:" and unhyphenated forms are rejected.
+func ParseID(s string) (uuid.UUID, error) {
+	id, err := uuid.Parse(s)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("traceref: %q is not a UUID", s)
+	}
+	if id.String() != s {
+		return uuid.Nil, fmt.Errorf("traceref: %q is not in the lowercase hyphenated form", s)
+	}
+	if err := checkV7("id", id); err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
+}
+
 func checkV7(field string, id uuid.UUID) error {
 	if id.Version() != 7 || id.Variant() != uuid.RFC4122 {
 		return fmt.Errorf("traceref: %s %s is not a UUIDv7", field, id)

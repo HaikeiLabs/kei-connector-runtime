@@ -38,7 +38,15 @@ const harnessAuditBatchMax = 100
 
 // HarnessAuditFlushClient ships harness_tool spool records to the audit log.
 type HarnessAuditFlushClient interface {
-	FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (int, error)
+	FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (HarnessAuditFlushResult, error)
+}
+
+// HarnessAuditFlushResult reports what one FlushHarnessAudit call did.
+type HarnessAuditFlushResult struct {
+	Upserted int
+	// Canonical lists the trace sessions and agent runs the catalog kept in
+	// place of the ones submitted (first wins, ADR-054 §2).
+	Canonical CanonicalIDs
 }
 
 // harnessAuditRecord is the HP harness audit event contract (2026-10-06): the
@@ -182,33 +190,34 @@ func NewHarnessAuditFlushClientFromConfig(cfg CollectorConfig, timeout time.Dura
 // FlushHarnessAudit maps each spool record to the contract and POSTs them in
 // batches of at most harnessAuditBatchMax. Delivery is at-least-once: a failed
 // batch returns an error so the collector keeps its cursor and retries.
-func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (int, error) {
+func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (HarnessAuditFlushResult, error) {
 	out := make([]harnessAuditRecord, 0, len(records))
 	for _, raw := range records {
 		if rec, ok := harnessAuditRecordFrom(raw); ok {
 			out = append(out, rec)
 		}
 	}
-	total := 0
+	var res HarnessAuditFlushResult
 	for start := 0; start < len(out); start += harnessAuditBatchMax {
 		end := min(start+harnessAuditBatchMax, len(out))
-		n, err := c.flushChunk(ctx, out[start:end])
+		n, canonical, err := c.flushChunk(ctx, out[start:end])
 		if err != nil {
-			return total, err
+			return res, err
 		}
-		total += n
+		res.Upserted += n
+		res.Canonical.add(canonical)
 	}
-	return total, nil
+	return res, nil
 }
 
-func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, records []harnessAuditRecord) (int, error) {
+func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, records []harnessAuditRecord) (int, CanonicalIDs, error) {
 	body, err := json.Marshal(map[string][]harnessAuditRecord{"records": records})
 	if err != nil {
-		return 0, fmt.Errorf("marshal harness_tool audit flush: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("marshal harness_tool audit flush: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+c.path, bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("build harness_tool audit flush request: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("build harness_tool audit flush request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range c.headers {
@@ -222,14 +231,14 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, records []harn
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0, ctx.Err()
+			return 0, CanonicalIDs{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	resp, err := c.client.Do(req)
 	c.nextRequest = time.Now().Add(100 * time.Millisecond)
 	if err != nil {
-		return 0, fmt.Errorf("harness_tool audit flush request failed: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit flush request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -238,13 +247,14 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, records []harn
 		if resp.StatusCode == http.StatusTooManyRequests {
 			e.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		}
-		return 0, e
+		return 0, CanonicalIDs{}, e
 	}
 	var res struct {
 		Upserted int `json:"upserted"`
+		CanonicalIDs
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return 0, fmt.Errorf("decode harness_tool audit flush response: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("decode harness_tool audit flush response: %w", err)
 	}
-	return res.Upserted, nil
+	return res.Upserted, res.CanonicalIDs, nil
 }
