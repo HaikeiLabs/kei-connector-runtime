@@ -41,7 +41,7 @@ func identityFromRoot(id *RuntimeIdentity) *keiruntime.Identity {
 		return nil
 	}
 	identity := &keiruntime.Identity{
-ID:                           id.ID,
+		ID:                           id.ID,
 		OrgID:                        id.OrgID,
 		WorkspaceID:                  id.WorkspaceID,
 		AgentID:                      id.DefaultAgentID(),
