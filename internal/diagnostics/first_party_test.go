@@ -35,16 +35,22 @@ func response(status int) *http.Response {
 
 func TestFirstPartyOptIn(t *testing.T) {
 	for _, flag := range []string{"", "0", "true", "yes"} {
-		if NewFirstParty(flag, "token") != nil {
+		if NewFirstParty(flag, "", "token") != nil {
 			t.Fatalf("enabled with %q", flag)
 		}
 	}
 	for _, token := range []string{"", " ", "bad\r\ntoken"} {
-		if NewFirstParty("1", token) != nil {
+		if NewFirstParty("1", "", token) != nil {
 			t.Fatal("invalid token accepted")
 		}
 	}
-	e := NewFirstParty("1", "token")
+	if NewFirstParty("1", "true", "token") != nil {
+		t.Fatal("local opt-out did not veto first-party diagnostics")
+	}
+	if NewFirstParty("1", "false", "token") == nil {
+		t.Fatal("false local opt-out disabled first-party diagnostics")
+	}
+	e := NewFirstParty("1", "", "token")
 	if e == nil || cap(e.queue) != 64 || e.client.Timeout != 500*time.Millisecond {
 		t.Fatal("incorrect defaults")
 	}

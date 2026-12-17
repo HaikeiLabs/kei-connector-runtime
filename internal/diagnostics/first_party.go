@@ -18,11 +18,12 @@ import (
 )
 
 const (
-	FirstPartyEnv       = "KEI_DIAGNOSTICS_FIRST_PARTY"
-	firstPartyURL       = "https://runtime.haikeilabs.com/v1/logs"
-	firstPartyTimeout   = 500 * time.Millisecond
-	firstPartyQueueSize = 64
-	firstPartyBatchSize = 16
+	FirstPartyEnv         = "KEI_DIAGNOSTICS_FIRST_PARTY"
+	FirstPartyDisabledEnv = "KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED"
+	firstPartyURL         = "https://runtime.haikeilabs.com/v1/logs"
+	firstPartyTimeout     = 500 * time.Millisecond
+	firstPartyQueueSize   = 64
+	firstPartyBatchSize   = 16
 )
 
 var firstPartyToolName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
@@ -43,9 +44,10 @@ type FirstPartyExporter struct {
 }
 
 // NewFirstParty is strictly opt-in; it neither resolves credentials nor reads
-// hook arguments. In particular, OpenShell placeholders must not be passed here.
-func NewFirstParty(optIn, installationToken string) *FirstPartyExporter {
-	if optIn != "1" || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
+// hook arguments. A local opt-out always wins over optIn. In particular,
+// OpenShell placeholders must not be passed here.
+func NewFirstParty(optIn, localOptOut, installationToken string) *FirstPartyExporter {
+	if strings.EqualFold(strings.TrimSpace(localOptOut), "true") || optIn != "1" || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
 		return nil
 	}
 	e := &FirstPartyExporter{

@@ -16,7 +16,9 @@ is exhausted.
 
 Set `KEI_DIAGNOSTICS_FIRST_PARTY=1` in the trusted runtime environment to enable
 Claude Code completion delivery. Unset, `0`, and other values remain disabled.
-The installation token is taken only from the existing kei-proxy runtime
+Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable
+first-party delivery for this process, even when the opt-in flag is set. The
+installation token is taken only from the existing kei-proxy runtime
 configuration (`KEI_RUNTIME_TOKEN`), never hook stdin, args, or a session flag.
 Missing tokens and OpenShell placeholder credentials disable this sink.
 
