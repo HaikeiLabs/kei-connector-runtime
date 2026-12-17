@@ -158,7 +158,7 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 	if batches != 8 || len(e.queue) != 0 {
 		t.Fatalf("retry/drop batches=%d queue=%d", batches, len(e.queue))
 	}
-	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
+	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
 		if e.RecordToolOutcomeLog(event) {
 			t.Fatal("accepted prohibited event")
 		}

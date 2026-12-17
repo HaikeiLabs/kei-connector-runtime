@@ -58,17 +58,20 @@ func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPa
 	return e
 }
 
-// RecordToolOutcomeLog accepts only observed Claude execution completions. It
-// deliberately ignores duration: this producer has no trusted measurement.
+// RecordToolOutcomeLog accepts only observed Claude and Codex execution
+// completions. Codex currently exposes success-only PostToolUse callbacks;
+// it does not synthesize failures from missing callbacks. Duration is omitted
+// because neither producer supplies a trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
-	if e == nil || event.Harness != HarnessClaudeCode || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() || (event.Outcome != OutcomeSuccess && event.Outcome != OutcomeError) {
+	if e == nil || (event.Harness != HarnessClaudeCode && event.Harness != HarnessCodex) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() || (event.Outcome != OutcomeSuccess && event.Outcome != OutcomeError) || (event.Harness == HarnessCodex && event.Outcome != OutcomeSuccess) {
 		return false
 	}
+	harnessName := string(event.Harness)
 	record := &logspb.LogRecord{
 		TimeUnixNano:   uint64(time.Now().UnixNano()),
 		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_INFO, SeverityText: "INFO",
-		Body:       stringValue("claude-code.tool_execution_end"),
-		Attributes: []*commonpb.KeyValue{stringKeyValue("event.name", "tool_execution_end"), stringKeyValue("kei.harness.name", "claude-code"), stringKeyValue("kei.tool.name", event.ToolName), stringKeyValue("operation.outcome", string(event.Outcome))},
+		Body:       stringValue(harnessName + ".tool_execution_end"),
+		Attributes: []*commonpb.KeyValue{stringKeyValue("event.name", "tool_execution_end"), stringKeyValue("kei.harness.name", harnessName), stringKeyValue("kei.tool.name", event.ToolName), stringKeyValue("operation.outcome", string(event.Outcome))},
 	}
 	if event.Outcome == OutcomeError {
 		record.SeverityNumber = logspb.SeverityNumber_SEVERITY_NUMBER_ERROR

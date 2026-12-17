@@ -35,12 +35,14 @@ The exact service profile is `kei-observability` commit `69358dd`:
 
 - Resource: `service.name=kei-connector-runtime`, `service.namespace=kei`.
 - Scope: `kei-connector-runtime/diagnostics`.
-- Body: `claude-code.tool_execution_end`.
-- Attributes: `event.name=tool_execution_end`, `kei.harness.name=claude-code`,
-  bounded `kei.tool.name`, and `operation.outcome`.
-- Only observed `PostToolUse` maps to success (INFO/9); only observed
+- Body: `<harness>.tool_execution_end` (`claude-code` or `codex`).
+- Attributes: `event.name=tool_execution_end`, `kei.harness.name`, bounded
+  `kei.tool.name`, and `operation.outcome`.
+- Claude Code's observed `PostToolUse` maps to success (INFO/9); observed
   `PostToolUseFailure` maps to error (ERROR/17), with
   `error.category=tool_execution` and `error.code=execution_failed`.
+- Codex's success-only `PostToolUse` maps to success (INFO/9). No failure is
+  inferred from a missing callback.
 - Missing/unknown events and permission callbacks emit nothing. No synthetic
   policy decisions, prompts, args, results, paths, raw errors, spans, or OTel
   trace IDs are sent. Duration and runtime session identity are omitted because
