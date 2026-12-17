@@ -2,21 +2,27 @@
 
 `internal/diagnostics` is an opt-in diagnostic exporter primitive for runtime
 lifecycle signals. It is deliberately separate from the decision-audit spool,
-audit collector, and policy authorization result. It emits only completed
-tool-call lifecycle records through customer OTLP/gRPC or separately opted-in
-first-party OTLP/HTTP JSON; it does not create or modify audit rows. The current hook integration is scoped to Claude Code. It loads
+audit collector, and policy authorization result. It emits only observed
+tool-call lifecycle callbacks (with outcomes only where supported) through
+customer OTLP/gRPC or separately opted-in first-party OTLP/HTTP JSON; it does
+not create or modify audit rows. The hook
+integration supports Claude Code, Codex, and OpenCode projections. It loads
 configuration and constructs a log-only exporter only when
-`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set for customer delivery. First-party delivery
-has its own independent flag; both destinations are off by default. Other harnesses and runtime commands remain unwired.
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set for customer delivery. First-party delivery requires fresh daemon-cached control-plane eligibility and is off by default. Other harnesses and runtime commands remain unwired.
 This hook path never creates spans or trace IDs. It shuts down with a 100 ms
 caller deadline; export may be dropped when that deadline or the bounded queue
 is exhausted.
 
-## First-party Claude diagnostics (admin-controlled eligibility)
+## First-party harness diagnostics (admin-controlled eligibility)
 
 The runtime daemon refreshes effective first-party diagnostics eligibility
 from the control plane with its normal `whoami` refresh and exposes only the
-cached boolean over its owner-only Unix socket. Hooks make no control-plane
+cached boolean over its owner-only Unix socket. The organization mode is
+`opt_in` by default or `enabled`; `enabled` covers all configured agents and
+installations. Under `opt_in`, an agent opt-in covers that agent's
+installations, while an installation opt-in covers only that installation;
+these grants are additive. Switching from `enabled` to `opt_in` removes inherited coverage but
+preserves explicit agent and installation opt-ins. Hooks make no control-plane
 request; an absent daemon, missing snapshot, or snapshot older than ten minutes
 fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
 vetoes first-party delivery for this process, even when admin settings enable
@@ -31,24 +37,26 @@ redirects are refused. Customer endpoint/header and generic `OTEL_*` settings
 do not affect this sink. Its token is never copied to the customer gRPC
 exporter's headers. Both sinks can be enabled independently or together.
 
-The exact service profile is `kei-observability` commit `69358dd`:
+The exact service profile is `kei-observability` commit `d078c7e`:
 
 - Resource: `service.name=kei-connector-runtime`, `service.namespace=kei`.
 - Scope: `kei-connector-runtime/diagnostics`.
-- Body: `<harness>.tool_execution_end` (`claude-code`, `codex`, or `opencode`).
+- Body: `<harness>.tool_execution_end`, where `harness` is exactly
+  `claude-code`, `codex`, or `opencode`.
 - Attributes: `event.name=tool_execution_end`, `kei.harness.name`, bounded
   `kei.tool.name`, and `operation.outcome`.
-- Claude Code's observed `PostToolUse` maps to success (INFO/9); observed
+- Claude Code: observed `PostToolUse` maps to success (INFO/9); observed
   `PostToolUseFailure` maps to error (ERROR/17), with
   `error.category=tool_execution` and `error.code=execution_failed`.
-- Codex's success-only `PostToolUse` maps to success (INFO/9). No failure is
-  inferred from a missing callback.
-- OpenCode's `tool.execute.after` callback maps to unknown outcome (INFO/9); it
-  does not expose a reliable result field, so no success or failure is claimed.
-- Missing/unknown events and permission callbacks emit nothing. No synthetic
-  policy decisions, prompts, args, results, paths, raw errors, spans, or OTel
-  trace IDs are sent. Duration and runtime session identity are omitted because
-  these callbacks do not establish either measurement or trusted runtime identity.
+- Codex: observed `PostToolUse` maps to success (INFO/9). Its hook is
+  success-only; a missing post is not failure or denial.
+- OpenCode: observed `tool.execute.after` (`phase=post`) maps to unknown
+  (INFO/9); the callback does not establish success or failure.
+- Unsupported/missing events and permission callbacks emit nothing. No
+  synthetic policy decisions, prompts, args, results, paths, raw errors, spans,
+  or OTel trace IDs are sent. Duration and hook session identity are omitted
+  because these callbacks do not establish a trusted measurement or runtime
+  identity.
 
 The separate in-memory queue holds 64 records and drops new records when full.
 Batches contain at most 16 records, with a 500 ms total request/retry budget
@@ -96,8 +104,8 @@ values or use an invalid configuration to alter authorization or audit.
 The current typed event is `ToolOutcome`. Its accepted fields are the supported
 harness identifier, a bounded tool identifier, observed `success`, `error`, or
 `unknown` completion, a bounded error code, and (when measured) duration. The
-Claude Code hook projection in this PR omits `duration_ms`; duration is not
-measured by this change. It has no fields for
+Claude Code, Codex, and OpenCode hook projections omit `duration_ms`; duration
+is not measured by these callbacks. It has no fields for
 arguments, results, prompts, responses, commands, URLs, credentials, exception
 text, or arbitrary attributes. An authorization decision or missing completion
 hook must not be converted into a tool outcome. A W3C `traceparent` can be
@@ -115,7 +123,7 @@ is best-effort and deadline-bound. Diagnostics may be sampled; audit remains
 complete and unsampled.
 
 `RecordToolOutcome` emits `tool.execution` spans and structured OTLP logs for
-callers that explicitly use the span API. The Claude Code hook uses the
+callers that explicitly use the span API. Harness hooks use the
 separate `RecordToolOutcomeLog` method, which emits sampled structured OTLP
 logs only, with `harness.name`, `tool.name`, `tool.operation`,
 `operation.outcome`, and bounded `error.code` where observed. It omits duration

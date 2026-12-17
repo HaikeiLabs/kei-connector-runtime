@@ -7,6 +7,8 @@
 - [Deny-overrides evaluation](#deny-overrides-evaluation)
   - [Worked example](#worked-example)
   - [Which bundles carry deny-overrides](#which-bundles-carry-deny-overrides)
+- [Harness condition: `when`](#harness-condition-when)
+- [Agent group denies (`agent_group_memberships`)](#agent-group-denies-agent_group_memberships)
 - [A bundle the runtime cannot parse](#a-bundle-the-runtime-cannot-parse)
 - [The harness kind registry (`harness_kinds`)](#the-harness-kind-registry-harness_kinds)
 
@@ -94,6 +96,17 @@ A `kei.policy-bundle/v2` `harness_policies` row may carry an optional `when: {"h
 - It composes with deny-overrides: a deny whose `when` matches still beats every matching permit, and a deny whose `when` does not match is not considered.
 - Only `harness_policies` rows accept it. `checks` and `tool_policies` rows are not given the harness kind, so the closed schema keeps rejecting the member there.
 - The schema is closed. A runtime that predates `when` rejects the whole bundle, so the catalog emits the member only to runtimes at or above the first release that accepts it.
+
+## Agent group denies (`agent_group_memberships`)
+
+A `kei.policy-bundle/v2` bundle may carry an optional top-level `agent_group_memberships` list: one entry per agent assigned to the installation, with that agent's effective groups by name (`{"agent_id": "...", "groups": ["..."]}`). The catalog flattens nested groups, so the runtime uses each list as given.
+
+- A deny whose source is `group:<name>` also matches a call made by an agent in that group, even when the session user is not in it. The rule applies on every local path: harness tools and credential release, connector plans, unregistered tools, Pi paths, shell commands and MCP tools. Each path uses the agent the session is bound to, not an agent the caller names.
+- An agent's groups never satisfy a permit. A permit still has to match the session user.
+- Only the `group:<name>` form matches an agent group. A `user:`, `email:`, `role:` or bare source never does.
+- It composes with both orderings. Under deny-overrides the matching deny wins outright. Under the priority ordering it competes like any other deny.
+- A bundle without the field, or with no entry for the calling agent, decides exactly as before.
+- The schema is closed. A runtime that predates the field rejects the whole bundle, so the catalog has to send the field only to runtimes at or above the first release that accepts it.
 
 ## A bundle the runtime cannot parse
 
