@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased
+## proxy-v0.20.0
+
+### Added: local opt-out for first-party diagnostics
+
+First-party eligibility now comes from the daemon's cached control-plane policy. Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable first-party diagnostics for a runtime process, even when admin settings enable it.
+
+### Security: a deny on an agent's group now denies that agent
+
+Policy bundles may carry the optional `agent_group_memberships` field, the
+effective groups of each agent assigned to the installation. A deny policy
+whose source is `group:<name>` now also denies a call made by an agent in that
+group, on every local path: harness tools, connector plans, unregistered tools,
+Pi paths, shell commands and MCP tools. An agent's groups never satisfy a
+permit. Bundles without the field decide exactly as before. Requires
+kei-connector-contracts v0.24.0.
+
+### Added: trace session IDs on audit records
+
+`kei-proxy serve` now keeps a trace session map in `<state>/sessions.json`
+(mode 0600) and stamps decision and harness tool records with a `trace`
+object (trace session ID and root agent run ID, UUIDv7) and a hashed
+`session_ref`, so a conversation's records can be joined across resumes and
+restarts. Entries expire after `KEI_SESSION_MAP_TTL` without use (default
+`720h`). The fields are sent only to a catalog that advertises
+`trace_ref_v1`; older catalogs get the same records as before. The raw
+`KEI_SESSION_ID` token is never written to the map or sent.
+
+## Earlier changes
 
 ### Changed: unparseable shell lines are unmatched unless a denied command appears
 
