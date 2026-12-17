@@ -93,6 +93,19 @@ type Resolver struct {
 	// blocks Resolve. written is the seq of the last snapshot written.
 	writeMu sync.Mutex
 	written uint64
+	write   func(path string, data []byte) error
+
+	// The background writer (persisted resolvers only): wake is signalled,
+	// without blocking, on every change; a pending signal absorbs the rest,
+	// so bursts coalesce into one write of the latest snapshot.
+	wake      chan struct{}
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+
+	errMu    sync.Mutex
+	writeErr error // result of the last write, background or Save
 }
 
 type harnessKey struct{ kind, native string }
@@ -125,14 +138,14 @@ func New() *Resolver {
 // harness key, so two harness sessions that share one ks_ token stay two
 // sessions. Without a harness session ID, the ks key decides.
 //
-// A persisted Resolver writes its file when a key is added. If that write
-// fails, the session is still returned and held in memory, with the error.
+// When a key is added, a persisted Resolver signals its background writer
+// and returns without waiting for file I/O; see Err for write failures.
 func (r *Resolver) Resolve(req Request) (Session, error) {
 	s, changed, err := r.resolve(req)
-	if err != nil || !changed {
-		return s, err
+	if changed {
+		r.signal()
 	}
-	return s, r.persist()
+	return s, err
 }
 
 // resolve does the map work of Resolve and reports whether a key was added
@@ -192,10 +205,10 @@ func (r *Resolver) RunID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, er
 		return uuid.Nil, ErrNoRunKey
 	}
 	id, changed, err := r.runID(traceSessionID, runKey)
-	if err != nil || !changed {
-		return id, err
+	if changed {
+		r.signal()
 	}
-	return id, r.persist()
+	return id, err
 }
 
 func (r *Resolver) runID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bool, error) {

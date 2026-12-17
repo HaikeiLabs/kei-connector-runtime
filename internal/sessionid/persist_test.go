@@ -15,10 +15,24 @@ import (
 
 const day = 24 * time.Hour
 
-// clock is a settable time source for Open.
-type clock struct{ t time.Time }
+// clock is a settable time source for Open. The background writer reads it
+// concurrently, so it is guarded.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
 
-func (c *clock) now() time.Time { return c.t }
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(t time.Time) {
+	c.mu.Lock()
+	c.t = t
+	c.mu.Unlock()
+}
 
 func newClock() *clock { return &clock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)} }
 
@@ -28,13 +42,24 @@ func mustOpen(t *testing.T, dir string, c *clock) *Resolver {
 	if err != nil {
 		t.Fatalf("Open(%s): %v", dir, err)
 	}
+	t.Cleanup(func() { _ = r.Close() })
 	return r
+}
+
+// mustClose stops r's background writer and writes its final state, as the
+// daemon does at shutdown.
+func mustClose(t *testing.T, r *Resolver) {
+	t.Helper()
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }
 
 func TestOpenMissingFileLoadsEmpty(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	r := mustOpen(t, dir, newClock())
 	mustResolve(t, r, Request{HarnessKind: "claude", HarnessSessionID: "a"})
+	mustClose(t, r)
 	info, err := os.Stat(filepath.Join(dir, FileName))
 	if err != nil {
 		t.Fatalf("stat sessions file after a mint: %v", err)
@@ -73,6 +98,7 @@ func TestRestartKeepsSessionAndRunIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunID subagent: %v", err)
 	}
+	mustClose(t, r)
 
 	r2 := mustOpen(t, dir, c)
 	cases := []struct {
@@ -115,17 +141,18 @@ func TestTTLCountsFromLastUse(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			c := newClock()
-			start := c.t
+			start := c.now()
 			r := mustOpen(t, dir, c)
 			first := mustResolve(t, r, req)
 			if tc.hitAfter > 0 {
-				c.t = start.Add(tc.hitAfter)
+				c.set(start.Add(tc.hitAfter))
 				mustResolve(t, r, req)
 				if err := r.Save(); err != nil {
 					t.Fatalf("Save: %v", err)
 				}
 			}
-			c.t = start.Add(tc.reopenAt)
+			mustClose(t, r)
+			c.set(start.Add(tc.reopenAt))
 			got := mustResolve(t, mustOpen(t, dir, c), req)
 			if (got.TraceSessionID == first.TraceSessionID) != tc.wantSame {
 				t.Fatalf("after reopen at +%s got %s, first %s, want same=%v", tc.reopenAt, got.TraceSessionID, first.TraceSessionID, tc.wantSame)
@@ -139,7 +166,7 @@ func TestTTLExpiresInMemory(t *testing.T) {
 	r := mustOpen(t, t.TempDir(), c)
 	req := Request{KSToken: "ks_idle"}
 	first := mustResolve(t, r, req)
-	c.t = c.t.Add(31 * day)
+	c.set(c.now().Add(31 * day))
 	if got := mustResolve(t, r, req); got.TraceSessionID == first.TraceSessionID {
 		t.Fatalf("a session idle for 31 days still resolved to %s", got.TraceSessionID)
 	}
@@ -166,7 +193,9 @@ func TestPIDFallbackIsNotPersisted(t *testing.T) {
 	dir := t.TempDir()
 	c := newClock()
 	req := Request{HarnessKind: "claude", HarnessSessionID: "4242", PIDFallback: true}
-	first := mustResolve(t, mustOpen(t, dir, c), req)
+	r := mustOpen(t, dir, c)
+	first := mustResolve(t, r, req)
+	mustClose(t, r)
 	got := mustResolve(t, mustOpen(t, dir, c), req)
 	if got.TraceSessionID == first.TraceSessionID {
 		t.Fatalf("pid fallback session %s survived a restart; it cannot be resumed", first.TraceSessionID)
@@ -262,6 +291,7 @@ func TestConcurrentMintsAllSurviveRestart(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	mustClose(t, r)
 	r2 := mustOpen(t, dir, c)
 	for i := 0; i < n; i++ {
 		s := mustResolve(t, r2, Request{HarnessKind: "claude", HarnessSessionID: "s-" + strconv.Itoa(i)})

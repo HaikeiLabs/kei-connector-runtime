@@ -1,27 +1,26 @@
 package sessionid
 
 import (
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"testing"
-	"time"
 )
 
-// prefilled returns a persisted Resolver holding n harness sessions.
+// prefilled returns a persisted Resolver, with its background writer
+// running, holding n harness sessions already on disk.
 func prefilled(b *testing.B, n int) *Resolver {
 	b.Helper()
-	r, err := Open(b.TempDir(), 30*day, time.Now)
-	if err != nil {
-		b.Fatal(err)
-	}
-	// Fill in memory, then write once, so setup does not cost n writes.
-	r.path, r.ttl = "", 0
+	// Fill in memory first, so setup does not cost n writes.
+	r := New()
 	for i := 0; i < n; i++ {
 		if _, err := r.Resolve(Request{HarnessKind: "claude", HarnessSessionID: "fill-" + strconv.Itoa(i)}); err != nil {
 			b.Fatal(err)
 		}
 	}
-	r.path, r.ttl = b.TempDir()+"/"+FileName, 30*day
+	r.path, r.ttl, r.write = filepath.Join(b.TempDir(), FileName), 30*day, writeAtomic
+	r.startWriter()
+	b.Cleanup(func() { _ = r.Close() })
 	if err := r.Save(); err != nil {
 		b.Fatal(err)
 	}
@@ -82,6 +81,8 @@ func BenchmarkResolve(b *testing.B) {
 			}
 		}
 	})
+	// The caller's cost of a mint on a persisted 10k map: the write itself
+	// runs on the background writer (see BenchmarkSave10k).
 	b.Run("mint_and_persist_10k", func(b *testing.B) {
 		r := prefilled(b, 10_000)
 		b.ReportAllocs()

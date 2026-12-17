@@ -40,10 +40,18 @@ type fileSession struct {
 // an empty map; expired entries are dropped on load. now is the clock used for
 // last-use times (time.Now in production).
 //
-// The map is written by atomic rename, mode 0600, whenever a session or run is
-// minted. Hits only refresh the last-use time in memory; call Save to persist
-// those (the daemon does so periodically and at shutdown).
+// The map is written by atomic rename, mode 0600, by one background writer.
+// A mint of a session or run, or a ks remap, signals it; Resolve and RunID
+// never wait for the write, and a burst of changes coalesces into one write
+// of the latest snapshot. Hits only refresh the last-use time in memory.
+// Save writes synchronously (the daemon calls it periodically for last-use
+// times), and Close stops the writer and saves, at shutdown.
 func Open(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error) {
+	return openWith(dir, ttl, now, writeAtomic)
+}
+
+// openWith is Open with the file writer injected, for tests.
+func openWith(dir string, ttl time.Duration, now func() time.Time, write func(path string, data []byte) error) (*Resolver, error) {
 	if ttl <= 0 {
 		return nil, fmt.Errorf("sessionid: ttl must be positive, got %s", ttl)
 	}
@@ -54,18 +62,20 @@ func Open(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error
 	r.path = filepath.Join(dir, FileName)
 	r.ttl = ttl
 	r.now = now
+	r.write = write
 	raw, err := os.ReadFile(r.path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		r.startWriter()
 		return r, nil
 	case err != nil:
 		return nil, fmt.Errorf("sessionid: read %s: %w", r.path, err)
 	}
 	var m fileMap
-	if json.Unmarshal(raw, &m) != nil || m.Version != fileVersion {
-		return r, nil
+	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion {
+		r.load(m, now())
 	}
-	r.load(m, now())
+	r.startWriter()
 	return r, nil
 }
 
@@ -101,9 +111,71 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 	}
 }
 
-// Save writes the map, with current last-use times, and drops expired
+// Save writes the map now, with current last-use times, and drops expired
 // entries. It is a no-op for an in-memory Resolver.
-func (r *Resolver) Save() error { return r.persist() }
+func (r *Resolver) Save() error {
+	err := r.persist()
+	r.setWriteErr(err)
+	return err
+}
+
+// Close stops the background writer and saves the map. Later calls return
+// the first result. Changes made after Close are kept in memory only.
+func (r *Resolver) Close() error {
+	r.closeOnce.Do(func() {
+		if r.stop != nil {
+			close(r.stop)
+			<-r.done
+		}
+		r.closeErr = r.Save()
+	})
+	return r.closeErr
+}
+
+// Err returns the error of the most recent write, background or Save, or nil
+// if it succeeded. The daemon logs it; a later successful write clears it.
+func (r *Resolver) Err() error {
+	r.errMu.Lock()
+	defer r.errMu.Unlock()
+	return r.writeErr
+}
+
+func (r *Resolver) setWriteErr(err error) {
+	r.errMu.Lock()
+	r.writeErr = err
+	r.errMu.Unlock()
+}
+
+// startWriter starts the background writer. Call it once, after path, ttl
+// and write are set and before the Resolver is shared.
+func (r *Resolver) startWriter() {
+	r.wake = make(chan struct{}, 1)
+	r.stop = make(chan struct{})
+	r.done = make(chan struct{})
+	go func() {
+		defer close(r.done)
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-r.wake:
+				r.setWriteErr(r.persist())
+			}
+		}
+	}()
+}
+
+// signal asks the background writer for a write without blocking. If a
+// signal is already pending, that write will include this change.
+func (r *Resolver) signal() {
+	if r.wake == nil {
+		return
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
 
 // persist snapshots the map under mu, then encodes and writes it under
 // writeMu only, so hits are never blocked by file I/O. A snapshot older than
@@ -127,7 +199,7 @@ func (r *Resolver) persist() error {
 	if err != nil {
 		return fmt.Errorf("sessionid: encode: %w", err)
 	}
-	if err := writeAtomic(r.path, raw); err != nil {
+	if err := r.write(r.path, raw); err != nil {
 		return err
 	}
 	r.written = seq
