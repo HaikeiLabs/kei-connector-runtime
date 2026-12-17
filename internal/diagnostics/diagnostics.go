@@ -16,6 +16,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/credentials"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/outcome"
 )
 
 // Harness is a bounded identifier for a supported caller; it is not inferred
@@ -30,27 +32,25 @@ const (
 	HarnessPi         Harness = "pi"
 )
 
-// Outcome describes an observed tool-execution completion. It must not be
-// synthesized from an authorization decision or a missing completion hook.
-type Outcome string
+// Outcome and ErrorCode are the observed tool-execution vocabulary, moved to
+// the leaf package internal/outcome (HAI-1408). The aliases keep every
+// existing diagnostics caller compiling.
+type Outcome = outcome.Outcome
 
 const (
-	OutcomeSuccess Outcome = "success"
-	OutcomeError   Outcome = "error"
-	OutcomeUnknown Outcome = "unknown"
+	OutcomeSuccess = outcome.OutcomeSuccess
+	OutcomeError   = outcome.OutcomeError
+	OutcomeUnknown = outcome.OutcomeUnknown
 )
 
-// ErrorCode is a bounded execution-failure classification, never an
-// exception message. Authorization decisions are emitted through a separate
-// audit signal and are not tool outcomes.
-type ErrorCode string
+type ErrorCode = outcome.ErrorCode
 
 const (
-	ErrorTimeout         ErrorCode = "timeout"
-	ErrorCancelled       ErrorCode = "cancelled"
-	ErrorExecutionFailed ErrorCode = "execution_failed"
-	ErrorUnavailable     ErrorCode = "unavailable"
-	ErrorUnknown         ErrorCode = "unknown"
+	ErrorTimeout         = outcome.ErrorTimeout
+	ErrorCancelled       = outcome.ErrorCancelled
+	ErrorExecutionFailed = outcome.ErrorExecutionFailed
+	ErrorUnavailable     = outcome.ErrorUnavailable
+	ErrorUnknown         = outcome.ErrorUnknown
 )
 
 // ToolOutcome contains only approved, content-free lifecycle fields. It has no
