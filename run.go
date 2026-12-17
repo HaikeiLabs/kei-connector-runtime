@@ -124,19 +124,9 @@ func runHook(args []string) int {
 	cfg := configFromEnv()
 	hidePlaceholderFromChildren(cfg)
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
-	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
-	if !cfg.usesPlaceholder() {
-		localOptOut := os.Getenv(diagnostics.FirstPartyDisabledEnv)
-		firstPartyEnabled := false
-		if !strings.EqualFold(strings.TrimSpace(localOptOut), "true") {
-			policyCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-			firstPartyEnabled, _ = diagnostics.FirstPartyEnabledFromSocket(policyCtx, runtimeSocketPathFromEnv(), cfg.RuntimeToken)
-			cancel()
-		}
-		firstPartyDiagnostics = diagnostics.NewFirstParty(firstPartyEnabled, localOptOut, cfg.RuntimeToken)
-	}
-	if firstPartyDiagnostics != nil {
-		defer firstPartyDiagnostics.Shutdown(context.Background())
+	var firstPartyDiagnostics diagnostics.FirstPartyToolOutcomeRecorder
+	if !cfg.usesPlaceholder() && !strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true") {
+		firstPartyDiagnostics = diagnostics.NewFirstPartySocketReporter(runtimeSocketPathFromEnv())
 	}
 	var diagnosticExporter *diagnostics.Exporter
 	if diagnosticConfig, enabled, err := diagnostics.ConfigFromEnv(os.Getenv); err == nil && enabled {

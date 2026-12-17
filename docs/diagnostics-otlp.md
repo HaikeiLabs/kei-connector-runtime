@@ -5,19 +5,21 @@ lifecycle signals. It is deliberately separate from the decision-audit spool,
 audit collector, and policy authorization result. It emits only observed
 tool-call lifecycle callbacks (with outcomes only where supported) through
 customer OTLP/gRPC or separately opted-in first-party OTLP/HTTP JSON; it does
-not create or modify audit rows. The hook
-integration supports Claude Code, Codex, and OpenCode projections. It loads
-configuration and constructs a log-only exporter only when
-`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set for customer delivery. First-party delivery requires fresh daemon-cached control-plane eligibility and is off by default. Other harnesses and runtime commands remain unwired.
-This hook path never creates spans or trace IDs. It shuts down with a 100 ms
-caller deadline; export may be dropped when that deadline or the bounded queue
-is exhausted.
+not create or modify audit rows. The hook integration supports Claude Code,
+Codex, and OpenCode projections.
+It constructs a customer log-only exporter only when
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set. First-party delivery is handled by the
+runtime daemon and requires fresh daemon-cached control-plane eligibility; it
+is off by default. Other harnesses and runtime commands remain unwired. This
+hook path never creates spans or trace IDs. Customer export shuts down with a
+100 ms caller deadline; export may be dropped when that deadline or the bounded
+queue is exhausted.
 
 ## First-party harness diagnostics (admin-controlled eligibility)
 
 The runtime daemon refreshes effective first-party diagnostics eligibility
-from the control plane with its normal `whoami` refresh and exposes only the
-cached boolean over its owner-only Unix socket. The organization mode is
+from the control plane with its normal `whoami` refresh and serves the cached
+eligibility boolean over its owner-only Unix socket. The organization mode is
 `opt_in` by default or `enabled`; `enabled` covers all configured agents and
 installations. Under `opt_in`, an agent opt-in covers that agent's
 installations, while an installation opt-in covers only that installation;
@@ -25,16 +27,24 @@ these grants are additive. Switching from `enabled` to `opt_in` removes inherite
 preserves explicit agent and installation opt-ins. Hooks make no control-plane
 request; an absent daemon, missing snapshot, or snapshot older than ten minutes
 fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
-vetoes first-party delivery for this process, even when admin settings enable
-it. The installation token is taken only from the existing kei-proxy runtime
-configuration (`KEI_RUNTIME_TOKEN`), never hook stdin, args, or a session flag.
-Missing tokens and OpenShell placeholder credentials disable this sink.
+vetoes first-party delivery in the daemon, even when admin settings enable it.
+Hooks submit only a strict `kei.first-party-tool-outcome/v1` event over the
+owner-only mode-0600 Unix socket. They do not read runtime configuration or
+`KEI_RUNTIME_TOKEN`, and do not contact the first-party HTTPS endpoint. The
+daemon checks cached eligibility on receipt and again before delivery; missing
+or stale policy and local opt-out drop events. For this sink, the runtime token is
+used only by the daemon's first-party exporter. Missing tokens and OpenShell placeholder
+credentials disable that exporter. The socket payload is limited to this shape:
 
-Delivery is exclusively HTTPS POST to
+```json
+{"schema":"kei.first-party-tool-outcome/v1","harness":"codex","tool_name":"shell","outcome":"success"}
+```
+
+Daemon delivery is exclusively HTTPS POST to
 `https://runtime.haikeilabs.com/v1/logs`, with OTLP/HTTP JSON and
 `Authorization: Bearer <installation token>`. The URL cannot be overridden;
 redirects are refused. Customer endpoint/header and generic `OTEL_*` settings
-do not affect this sink. Its token is never copied to the customer gRPC
+do not affect this sink. The token is never copied to the customer gRPC
 exporter's headers. Both sinks can be enabled independently or together.
 
 The exact service profile is `kei-observability` commit `d078c7e`:
@@ -58,14 +68,15 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   because these callbacks do not establish a trusted measurement or runtime
   identity.
 
-The separate in-memory queue holds 64 records and drops new records when full.
-Batches contain at most 16 records, with a 500 ms total request/retry budget
-and at most two attempts. Transport failures, HTTP 429, and HTTP 5xx may retry;
-other statuses are dropped. Shutdown drains best-effort within 500 ms. There
-is no disk spool or delivery guarantee. This optional hook delivery can add up
-to 500 ms of shutdown latency, but failures never change hook exit status or
-required audit behavior. Customer delivery's existing 100 ms shutdown deadline,
-audit spool/collector, decision inference, and flush mapping remain unchanged.
+The daemon's separate in-memory queue holds 64 records and drops new records
+when full. Batches contain at most 16 records, with a 500 ms total request/retry
+budget and at most two attempts. Transport failures, HTTP 429, and HTTP 5xx may
+retry; other statuses are dropped. Shutdown drains best-effort within 500 ms.
+There is no disk spool or delivery guarantee. A hook's local socket request is
+bounded to 100 ms; failures never change hook exit status, authorization, or
+required audit behavior. Customer delivery's existing 100 ms shutdown
+deadline, audit spool/collector, decision inference, and flush mapping remain
+unchanged.
 
 ## Customer enablement and destination
 
@@ -101,9 +112,11 @@ values or use an invalid configuration to alter authorization or audit.
 
 ## Customer data and delivery contract
 
-The current typed event is `ToolOutcome`. Its accepted fields are the supported
-harness identifier, a bounded tool identifier, observed `success`, `error`, or
-`unknown` completion, a bounded error code, and (when measured) duration. The
+The current typed event is `ToolOutcome`. The local first-party wire request
+contains only its schema, supported harness identifier, bounded tool
+identifier, observed `success`, `error`, or `unknown` completion, and optional
+bounded error code. Its accepted fields otherwise include (when measured)
+duration. The
 Claude Code, Codex, and OpenCode hook projections omit `duration_ms`; duration
 is not measured by these callbacks. It has no fields for
 arguments, results, prompts, responses, commands, URLs, credentials, exception

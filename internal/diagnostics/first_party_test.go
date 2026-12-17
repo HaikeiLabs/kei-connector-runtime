@@ -24,7 +24,7 @@ func (f diagnosticTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 
 // No worker: deterministic queue/drop and transport tests without live traffic.
 func testFirstParty(transport diagnosticTransport) *FirstPartyExporter {
-	return &FirstPartyExporter{client: &http.Client{Transport: transport, Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token: "installation-secret-canary", queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{})}
+	return &FirstPartyExporter{client: &http.Client{Transport: transport, Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token: "installation-secret-canary", eligible: func() bool { return true }, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{})}
 }
 func completion() ToolOutcome {
 	return ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}
@@ -34,23 +34,27 @@ func response(status int) *http.Response {
 }
 
 func TestFirstPartyEligibilityAndLocalOptOut(t *testing.T) {
-	if NewFirstParty(false, "", "token") != nil {
-		t.Fatal("disabled control-plane policy enabled first-party diagnostics")
+	if NewFirstParty(nil, "", "token") != nil {
+		t.Fatal("missing eligibility check enabled first-party diagnostics")
 	}
 	for _, token := range []string{"", " ", "bad\r\ntoken"} {
-		if NewFirstParty(true, "", token) != nil {
+		if NewFirstParty(func() bool { return true }, "", token) != nil {
 			t.Fatal("invalid token accepted")
 		}
 	}
-	if NewFirstParty(true, "true", "token") != nil {
+	if NewFirstParty(func() bool { return true }, "true", "token") != nil {
 		t.Fatal("local opt-out did not veto first-party diagnostics")
 	}
-	if NewFirstParty(true, "false", "token") == nil {
+	if NewFirstParty(func() bool { return true }, "false", "token") == nil {
 		t.Fatal("false local opt-out disabled first-party diagnostics")
 	}
-	e := NewFirstParty(true, "", "token")
+	eligible := false
+	e := NewFirstParty(func() bool { return eligible }, "", "token")
 	if e == nil || cap(e.queue) != 64 || e.client.Timeout != 500*time.Millisecond {
 		t.Fatal("incorrect defaults")
+	}
+	if e.RecordToolOutcomeLog(completion()) {
+		t.Fatal("ineligible event was enqueued")
 	}
 	if e.client.CheckRedirect(&http.Request{}, nil) != http.ErrUseLastResponse {
 		t.Fatal("redirects permitted")
@@ -115,6 +119,24 @@ func TestFirstPartyExactProfile(t *testing.T) {
 		if !reflect.DeepEqual(body, expected) {
 			t.Fatalf("profile mismatch:\n%v\nwant %v", body, expected)
 		}
+	}
+}
+
+func TestFirstPartyExporterDropsQueuedEventsAfterEligibilityRevoked(t *testing.T) {
+	eligible := true
+	calls := 0
+	e := testFirstParty(func(*http.Request) (*http.Response, error) {
+		calls++
+		return response(200), nil
+	})
+	e.eligible = func() bool { return eligible }
+	if !e.RecordToolOutcomeLog(completion()) {
+		t.Fatal("eligible event was not queued")
+	}
+	eligible = false
+	e.sendBatch(context.Background(), <-e.queue)
+	if calls != 0 {
+		t.Fatalf("event delivered after eligibility was revoked: calls=%d", calls)
 	}
 }
 

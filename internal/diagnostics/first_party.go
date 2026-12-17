@@ -33,6 +33,7 @@ var firstPartyToolName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
 type FirstPartyExporter struct {
 	client      *http.Client
 	token       string
+	eligible    func() bool
 	queue       chan *logspb.LogRecord
 	stop        chan struct{}
 	done        chan struct{}
@@ -42,20 +43,34 @@ type FirstPartyExporter struct {
 	shutdownCtx context.Context
 }
 
-// NewFirstParty requires a fresh daemon-cached control-plane eligibility
-// decision. It neither resolves credentials nor reads hook arguments. A local
-// opt-out always wins. In particular, OpenShell placeholders must not be
-// passed here.
-func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPartyExporter {
-	if strings.EqualFold(strings.TrimSpace(localOptOut), "true") || !enabled || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
+// NewFirstParty creates the daemon-owned exporter. Eligibility is checked at
+// enqueue and again before delivery so cached-policy changes drop queued data.
+// The token must come from trusted daemon configuration; local opt-out always
+// wins. OpenShell placeholders must not be passed here.
+func NewFirstParty(eligible func() bool, localOptOut, installationToken string) *FirstPartyExporter {
+	if eligible == nil || strings.EqualFold(strings.TrimSpace(localOptOut), "true") || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
 		return nil
 	}
 	e := &FirstPartyExporter{
 		client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		token:  installationToken, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{}),
+		token:  installationToken, eligible: eligible, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	go e.run()
 	return e
+}
+
+func (e *FirstPartyExporter) eligibleNow() bool {
+	return e != nil && e.eligible != nil && e.eligible()
+}
+
+func (e *FirstPartyExporter) dropQueued() {
+	for {
+		select {
+		case <-e.queue:
+		default:
+			return
+		}
+	}
 }
 
 // RecordToolOutcomeLog accepts only bounded first-party harness completion
@@ -64,7 +79,7 @@ func NewFirstParty(enabled bool, localOptOut, installationToken string) *FirstPa
 // imply failure, and duration is omitted because these producers provide no
 // trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
-	if e == nil || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
+	if !e.eligibleNow() || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
 		return false
 	}
 	harnessName := string(event.Harness)
@@ -141,6 +156,10 @@ func (e *FirstPartyExporter) drain(ctx context.Context) {
 }
 
 func (e *FirstPartyExporter) sendBatch(ctx context.Context, first *logspb.LogRecord) {
+	if !e.eligibleNow() {
+		e.dropQueued()
+		return
+	}
 	batch := []*logspb.LogRecord{first}
 	for len(batch) < firstPartyBatchSize {
 		select {
@@ -162,7 +181,7 @@ send:
 	// A single batch has a total 500ms budget, including at most two attempts.
 	ctx, cancel := context.WithTimeout(ctx, firstPartyTimeout)
 	defer cancel()
-	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+	for attempt := 0; attempt < 2 && ctx.Err() == nil && e.eligibleNow(); attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, firstPartyURL, bytes.NewReader(body))
 		if err != nil {
 			return
