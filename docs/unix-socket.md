@@ -749,9 +749,6 @@ choice, not a Kei policy requirement. For an interactive local harness, running
 `kei-proxy serve` in its own terminal is also valid, provided it remains running
 and the harness uses the same socket path and OS user.
 
-`kei runtime service install` installs the separate runtime-heartbeat service; it
-does not install `kei-proxy serve`.
-
 After `kei upgrade` replaces the binaries, it restarts the recognized user-level
 serve agent if one is installed:
 
@@ -761,8 +758,7 @@ serve agent if one is installed:
   (`systemctl --user restart kei-proxy-serve`)
 
 Those commands restart an existing service; they do not install one. `kei`
-currently has no `kei-proxy serve install` command, and
-`kei runtime service install` is not a substitute. The macOS LaunchAgent
+currently has no `kei-proxy serve install` command. The macOS LaunchAgent
 installation procedure is
 not documented here yet. A system-level Linux unit such as the example above
 must be restarted through its own service manager.
