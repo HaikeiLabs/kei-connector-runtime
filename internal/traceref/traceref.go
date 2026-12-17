@@ -24,6 +24,12 @@ const (
 	LinkageUnknown Linkage = "unknown"
 )
 
+// Length limits from docs/contracts/trace_ref.json.
+const (
+	MaxNativeAgentID = 256
+	MaxAgentType     = 128
+)
+
 // TraceRef is the "trace" object on decision, harness_tool and credential
 // records. IDs are UUIDv7; uuid.UUID encodes them in the §1 wire form
 // (lowercase, hyphenated, 36 characters).
@@ -54,6 +60,9 @@ func (t TraceRef) Validate() error {
 		if err := checkV7("parent_agent_run_id", *t.ParentAgentRunID); err != nil {
 			return err
 		}
+	}
+	if len(t.NativeAgentID) > MaxNativeAgentID || len(t.AgentType) > MaxAgentType {
+		return fmt.Errorf("traceref: native_agent_id or agent_type is longer than %d or %d bytes", MaxNativeAgentID, MaxAgentType)
 	}
 	switch t.Linkage {
 	case LinkageNone, LinkageHook, LinkageSDK, LinkageUnknown:

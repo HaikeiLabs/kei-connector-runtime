@@ -23,6 +23,11 @@ type ToolInput struct {
 	EventName      string          `json:"hook_event_name"`
 	Phase          string          `json:"phase"`
 	NativeDecision string          `json:"native_decision"`
+	// AgentID and AgentType name the Claude Code subagent an event comes
+	// from; Claude Code sets them on every hook input inside a subagent and
+	// leaves them out for the main agent.
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
 }
 
 // Config carries the runtime data hooks need. AppendAudit writes one record
@@ -42,11 +47,11 @@ type Config struct {
 }
 
 // sesionLevelEvent reports whether eventName is a harness event that carries
-// no tool (Stop, SessionEnd, SessionStart). These events are valid hook
+// no tool (Stop, SessionEnd, SessionStart, SubagentStart, SubagentStop). These events are valid hook
 // invocations but have no tool_name, tool_input or tool_use_id.
 func sessionLevelEvent(eventName string) bool {
 	switch strings.ToLower(eventName) {
-	case "stop", "sessionend", "sessionstart", "notification":
+	case "stop", "sessionend", "sessionstart", "notification", "subagentstart", "subagentstop":
 		return true
 	}
 	return false

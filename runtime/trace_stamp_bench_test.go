@@ -59,13 +59,26 @@ func BenchmarkCollectorStampAndMap(b *testing.B) {
 	}
 }
 
+// traceHarnessClaudeSubagent is traceHarnessClaude made inside a Claude Code
+// subagent: the hook spools agent_id and agent_type.
+const traceHarnessClaudeSubagent = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_registered":true,"harness_session_id":"sess-claude-1","session_id":"ks_shared","agent_id":"a06a746ca1838f1b0","agent_type":"Explore","tool_use_id":"tu-3","phase":"pre","tool":"shell","args_digest":"sha256:abc","native_decision":"allow","observed_at":"2026-12-17T12:00:00Z"}`
+
 // BenchmarkStampOnly isolates the stamp (resolve, run lookup, raw rewrite)
 // from parsing and encoding.
 func BenchmarkStampOnly(b *testing.B) {
-	s := benchStamper(b, traceRefV1Catalog)
+	s := benchStamper(b, []string{FeatureTraceRefV1, FeatureSubagentFieldsV1})
 	b.Run("harness_tool", func(b *testing.B) {
 		raw := json.RawMessage(traceHarnessClaude)
 		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = s.stampHarness(raw, true)
+		}
+	})
+	b.Run("harness_tool_subagent", func(b *testing.B) {
+		raw := json.RawMessage(traceHarnessClaudeSubagent)
+		_ = s.stampHarness(raw, true)
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			_ = s.stampHarness(raw, true)
 		}

@@ -1,0 +1,20 @@
+{
+  "session_id": "9575cfff-9120-4fd0-930c-7cc6211a0dc8",
+  "transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8.jsonl",
+  "cwd": "/home/user/proj",
+  "prompt_id": "40fa015f-35b3-4b59-9a5d-40230e2e9996",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "/home/user/proj/a.txt"
+  },
+  "tool_use_id": "toolu_01KmHsG3J2PRwAY5XSw3SRwE"
+}

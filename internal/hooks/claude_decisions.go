@@ -27,12 +27,16 @@ type pendingCall struct {
 	// ArgsCiphertext is the args encrypted to the organization's audit keys,
 	// RecipientKeyIDs, for the record that closes the call. Plaintext args are
 	// never stored. Both are dropped once the call is decided (decide).
-	ArgsCiphertext  string    `json:"args_ciphertext,omitempty"`
-	RecipientKeyIDs []string  `json:"recipient_key_ids,omitempty"`
-	Asked           bool      `json:"asked"`
-	Executed        bool      `json:"executed"`
-	Decided         bool      `json:"decided"`
-	CreatedAt       time.Time `json:"created_at"`
+	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
+	// AgentID and AgentType name the subagent that made the call, so a
+	// record that a later main-agent event (Stop) closes still names it.
+	AgentID   string    `json:"agent_id,omitempty"`
+	AgentType string    `json:"agent_type,omitempty"`
+	Asked     bool      `json:"asked"`
+	Executed  bool      `json:"executed"`
+	Decided   bool      `json:"decided"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // decide marks the call decided. No later record is built from it, and the
@@ -365,6 +369,8 @@ type claudeEventContext struct {
 	harnessSessionID string
 	sessionID        string
 	sessionSource    string
+	agentID          string
+	agentType        string
 	tool             string
 	argv0            string
 	skill            string
@@ -382,6 +388,8 @@ func newClaudeEventContext(in ToolInput, kind string, harnessID, sessionID *stri
 		harnessID:        *harnessID,
 		harnessSessionID: in.SessionID,
 		sessionID:        *sessionID,
+		agentID:          in.AgentID,
+		agentType:        in.AgentType,
 		tool:             tool,
 		argv0:            argv0,
 		skill:            skill,
@@ -404,6 +412,8 @@ func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID 
 		HarnessSessionID:  ctx.harnessSessionID,
 		SessionID:         ctx.sessionID,
 		SessionSource:     ctx.sessionSource,
+		AgentID:           ctx.agentID,
+		AgentType:         ctx.agentType,
 		ToolUseID:         toolUseID,
 		Phase:             phase,
 		Tool:              ctx.tool,
@@ -456,6 +466,8 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 			DigestKeyID:     ctx.digestKeyID,
 			ArgsCiphertext:  ctx.argsCiphertext,
 			RecipientKeyIDs: ctx.recipientKeyIDs,
+			AgentID:         ctx.agentID,
+			AgentType:       ctx.agentType,
 			CreatedAt:       time.Now().UTC(),
 		})
 	}
@@ -597,6 +609,7 @@ func pendingCallContext(ctx claudeEventContext, pc pendingCall) claudeEventConte
 	ctx.tool = pc.ToolName
 	ctx.argsDigest = pc.ArgsDigest
 	ctx.digestKeyID = pc.DigestKeyID
+	ctx.agentID, ctx.agentType = pc.AgentID, pc.AgentType
 	ctx.argv0 = ""
 	ctx.argsCiphertext = pc.ArgsCiphertext
 	ctx.recipientKeyIDs = pc.RecipientKeyIDs

@@ -1,0 +1,33 @@
+{
+  "session_id": "9575cfff-9120-4fd0-930c-7cc6211a0dc8",
+  "transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8.jsonl",
+  "cwd": "/home/user/proj",
+  "prompt_id": "40fa015f-35b3-4b59-9a5d-40230e2e9996",
+  "permission_mode": "default",
+  "agent_id": "a06a746ca1838f1b0",
+  "agent_type": "Explore",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "/home/user/proj/a.txt"
+  },
+  "tool_response": {
+    "type": "text",
+    "file": {
+      "filePath": "/home/user/proj/a.txt",
+      "content": "hello\n",
+      "numLines": 2,
+      "startLine": 1,
+      "totalLines": 2
+    }
+  },
+  "tool_use_id": "toolu_015Po7EYmB4stCcmRVpPvgwk",
+  "duration_ms": 1
+}

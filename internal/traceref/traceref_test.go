@@ -155,6 +155,9 @@ func TestValidate(t *testing.T) {
 		{name: "nil run id", ref: TraceRef{TraceSessionID: v7(t), Linkage: LinkageNone}, wantErr: "agent_run_id"},
 		{name: "v4 parent", ref: TraceRef{TraceSessionID: v7(t), AgentRunID: v7(t), ParentAgentRunID: &parentV4, Linkage: LinkageSDK}, wantErr: "parent_agent_run_id"},
 		{name: "unknown linkage", ref: TraceRef{TraceSessionID: v7(t), AgentRunID: v7(t), Linkage: "timing"}, wantErr: "linkage"},
+		{name: "native fields at their limits", ref: TraceRef{TraceSessionID: v7(t), AgentRunID: v7(t), ParentAgentRunID: &parentV7, Linkage: LinkageHook, NativeAgentID: strings.Repeat("a", MaxNativeAgentID), AgentType: strings.Repeat("t", MaxAgentType)}},
+		{name: "native_agent_id over the schema limit", ref: TraceRef{TraceSessionID: v7(t), AgentRunID: v7(t), ParentAgentRunID: &parentV7, Linkage: LinkageHook, NativeAgentID: strings.Repeat("a", MaxNativeAgentID+1)}, wantErr: "native_agent_id"},
+		{name: "agent_type over the schema limit", ref: TraceRef{TraceSessionID: v7(t), AgentRunID: v7(t), ParentAgentRunID: &parentV7, Linkage: LinkageHook, AgentType: strings.Repeat("t", MaxAgentType+1)}, wantErr: "agent_type"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

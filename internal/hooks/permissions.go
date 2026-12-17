@@ -32,7 +32,12 @@ type permissionEvent struct {
 	// SessionSource is "pid_fallback" when HarnessSessionID is the parent
 	// pid because the harness gave no session ID. The daemon's session
 	// resolver never persists such a session (ADR-054 §2): pids are reused.
-	SessionSource    string    `json:"session_source,omitempty"`
+	SessionSource string `json:"session_source,omitempty"`
+	// AgentID and AgentType name the Claude Code subagent that made the call
+	// (empty for the main agent). The daemon's collector turns them into a
+	// child run (ADR-054 §3); the flush mappers never forward them as is.
+	AgentID          string    `json:"agent_id,omitempty"`
+	AgentType        string    `json:"agent_type,omitempty"`
 	ToolUseID        string    `json:"tool_use_id,omitempty"`
 	Phase            string    `json:"phase"`
 	Tool             string    `json:"tool"`
@@ -145,7 +150,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		return 0
 	}
 	resources := harnessResources(tool, argv0, in.CWD)
-	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
+	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
 	data, err := json.Marshal(event)
 	if err == nil {
 		WriteAudit(cfg, data)

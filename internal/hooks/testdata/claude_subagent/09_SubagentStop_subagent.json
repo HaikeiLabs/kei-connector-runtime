@@ -1,0 +1,22 @@
+{
+  "session_id": "9575cfff-9120-4fd0-930c-7cc6211a0dc8",
+  "transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8.jsonl",
+  "cwd": "/home/user/proj",
+  "prompt_id": "40fa015f-35b3-4b59-9a5d-40230e2e9996",
+  "permission_mode": "default",
+  "agent_id": "a06a746ca1838f1b0",
+  "agent_type": "Explore",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "/home/user/.claude/projects/-home-user-proj/9575cfff-9120-4fd0-930c-7cc6211a0dc8/subagents/agent-a06a746ca1838f1b0.jsonl",
+  "last_assistant_message": "The file contains two lines:\n\n```\nhello\n\n```\n\nLine 1 is `hello`. Line 2 is empty. The Read tool numbers lines but does not show whether the file ends with a newline, so I can't tell whether it is `hello\\n` or `hello\\n\\n`. I did not modify anything.",
+  "background_tasks": [],
+  "session_crons": []
+}
