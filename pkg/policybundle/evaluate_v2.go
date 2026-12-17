@@ -299,7 +299,7 @@ func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID
 			}
 		}
 	}
-	decision, winner := evaluateV2CheckWinner(set.denyOverrides(), checks, request, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
+	decision, winner := evaluateV2CheckWinner(set.denyOverrides(), checks, request, subject, groups, roles, v.agentGroups(agentID), agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
 	if winner != nil {
 		return decision, winner
 	}
@@ -385,7 +385,7 @@ func (v *Verified) EvaluateV2UnregisteredTool(toolName, agentID string, subject 
 	if subject.Source == "installation_owner" && v.Payload.Subject != nil && v.Payload.Subject.UserID == subject.UserID {
 		groups = v.Payload.Subject.Groups
 	}
-	decision := evaluateV2Check(set.denyOverrides(), set.ToolPolicies, map[string]string{"tool": toolName}, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
+	decision := evaluateV2Check(set.denyOverrides(), set.ToolPolicies, map[string]string{"tool": toolName}, subject, groups, roles, v.agentGroups(agentID), agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, false)
 	return v.v2GrantOrRule(decision, v2ToolTarget(toolName), subject, groups, now)
 }
 
@@ -422,6 +422,7 @@ func (v *Verified) EvaluateV2Plan(toolName, agentID string, subject *SessionSubj
 	}
 	covered := make(map[string]bool, len(tool.RequiredCapabilities))
 	groups, roles := v.v2Memberships(subject, now)
+	agentGroups := v.agentGroups(agentID)
 	for _, op := range ops {
 		if op.ConnectorID != connectorID || op.Capability == "" || op.Action == "" {
 			return Decision{Outcome: "deny", ReasonCode: "operation_plan_invalid", Reason: "the operation plan contains a malformed operation"}
@@ -448,7 +449,7 @@ func (v *Verified) EvaluateV2Plan(toolName, agentID string, subject *SessionSubj
 		if op.ResourceParent != "" {
 			request["resource_parent"] = op.ResourceParent
 		}
-		decision := evaluateV2Check(set.denyOverrides(), set.Checks, request, subject, groups, roles, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, true)
+		decision := evaluateV2Check(set.denyOverrides(), set.Checks, request, subject, groups, roles, agentGroups, agentID, v.Payload.Audience.OrgID, v.Payload.Audience.WorkspaceID, true)
 		// A rule that matched decided the operation. Where no rule matched, a
 		// live access grant may still open the operation: by the tool target
 		// first, then by the operation's capability target (M1/O1 — a grant
@@ -525,14 +526,18 @@ func (v *Verified) operationResourceRegistered(tool *V2Tool, op Operation) bool 
 // deny_overrides any matching deny wins over every matching permit, priority is
 // not read, and policy id ascending breaks ties (contracts policy.Precedence);
 // otherwise the highest priority decides, then deny before permit, then id.
-func evaluateV2Check(denyOverrides bool, checks []v2Check, request map[string]string, subject *SessionSubject, groups, roles []string, agentID, orgID, workspaceID string, capabilityPermits bool) Decision {
-	decision, _ := evaluateV2CheckWinner(denyOverrides, checks, request, subject, groups, roles, agentID, orgID, workspaceID, capabilityPermits)
+// groups and roles are the session user's and match every check. agentGroups
+// are the calling agent's groups from the bundle and match deny checks only: a
+// deny that names one of them denies, but they never satisfy a permit
+// (HAI-1273, the same rule as the contracts evaluator).
+func evaluateV2Check(denyOverrides bool, checks []v2Check, request map[string]string, subject *SessionSubject, groups, roles, agentGroups []string, agentID, orgID, workspaceID string, capabilityPermits bool) Decision {
+	decision, _ := evaluateV2CheckWinner(denyOverrides, checks, request, subject, groups, roles, agentGroups, agentID, orgID, workspaceID, capabilityPermits)
 	return decision
 }
 
 // evaluateV2CheckWinner is evaluateV2Check that also returns the winning
 // check, or nil when no check matched.
-func evaluateV2CheckWinner(denyOverrides bool, checks []v2Check, request map[string]string, subject *SessionSubject, groups, roles []string, agentID, orgID, workspaceID string, capabilityPermits bool) (Decision, *v2Check) {
+func evaluateV2CheckWinner(denyOverrides bool, checks []v2Check, request map[string]string, subject *SessionSubject, groups, roles, agentGroups []string, agentID, orgID, workspaceID string, capabilityPermits bool) (Decision, *v2Check) {
 	matching := make([]v2Check, 0, len(checks))
 	call := Call{AgentID: agentID, UserID: subject.UserID, Email: subject.Email}
 	for _, check := range checks {
@@ -548,7 +553,9 @@ func evaluateV2CheckWinner(denyOverrides bool, checks []v2Check, request map[str
 		if check.Effect != policyPermitAction && check.Effect != "deny" || !v2ScopeMatches(check.Scope, agentID, orgID, workspaceID) {
 			continue
 		}
-		if !srcMatch(check.Selector["source_principal"], call, groups, roles) || !v2SelectorMatches(check.Selector, request) {
+		principal := check.Selector["source_principal"]
+		principalMatches := srcMatch(principal, call, groups, roles) || check.Effect == "deny" && agentGroupMatches(principal, agentGroups)
+		if !principalMatches || !v2SelectorMatches(check.Selector, request) {
 			continue
 		}
 		matching = append(matching, check)
@@ -627,6 +634,31 @@ func (v *Verified) v2Memberships(subject *SessionSubject, now time.Time) (groups
 		groups = append(groups, v.Payload.Subject.Groups...)
 	}
 	return groups, roles
+}
+
+// agentGroups returns the effective groups the bundle lists for agentID. It is
+// nil when the bundle carries no agent_group_memberships, when agentID is
+// empty, or when the agent has no entry. The catalog has already flattened
+// nested groups, so the list is used as given.
+func (v *Verified) agentGroups(agentID string) []string {
+	if v == nil || agentID == "" {
+		return nil
+	}
+	var groups []string
+	for _, membership := range v.Payload.AgentGroupMemberships {
+		if membership.AgentID == agentID {
+			groups = append(groups, membership.Groups...)
+		}
+	}
+	return groups
+}
+
+// agentGroupMatches reports whether a group source principal ("group:<name>")
+// names one of the agent's groups. Only the group form matches: an agent group
+// never stands in for a user, email, role or bare principal.
+func agentGroupMatches(principal string, agentGroups []string) bool {
+	name, ok := strings.CutPrefix(principal, "group:")
+	return ok && name != "" && containsExact(agentGroups, name)
 }
 
 func membershipValues(identities []Identity, userID string, now time.Time) (groups, roles []string) {

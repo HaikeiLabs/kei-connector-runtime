@@ -1,6 +1,9 @@
 package connectorruntime
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,4 +53,65 @@ func mustParseTime(s string) time.Time {
 
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
+}
+
+// The embedded v2 schema accepts the optional agent_group_memberships field
+// (HAI-1273) in the catalog's shape, accepts a bundle without it, and keeps the
+// entries closed.
+func TestV2SchemaAgentGroupMemberships(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("pkg", "policybundle", "testdata", "catalog-v2-bundle.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(t *testing.T, memberships any) []byte {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if memberships == nil {
+			delete(doc, "agent_group_memberships")
+		} else {
+			doc["agent_group_memberships"] = memberships
+		}
+		out, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	valid := []struct {
+		name        string
+		memberships any
+	}{
+		{"field absent", nil},
+		{"empty list", []any{}},
+		{"agent with groups", []any{map[string]any{"agent_id": "agent-fixture-0001", "groups": []string{"quarantine", "contractors"}}}},
+		{"agent with no groups", []any{map[string]any{"agent_id": "agent-fixture-0001", "groups": []string{}}}},
+	}
+	for _, tc := range valid {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			if err := validatePolicyBundleV2Schema(with(t, tc.memberships)); err != nil {
+				t.Fatalf("schema rejected %s: %v", tc.name, err)
+			}
+		})
+	}
+	invalid := []struct {
+		name        string
+		memberships any
+	}{
+		{"missing agent_id", []any{map[string]any{"groups": []string{"quarantine"}}}},
+		{"missing groups", []any{map[string]any{"agent_id": "agent-fixture-0001"}}},
+		{"empty group name", []any{map[string]any{"agent_id": "agent-fixture-0001", "groups": []string{""}}}},
+		{"duplicate group", []any{map[string]any{"agent_id": "agent-fixture-0001", "groups": []string{"quarantine", "quarantine"}}}},
+		{"unknown entry field", []any{map[string]any{"agent_id": "agent-fixture-0001", "groups": []string{"quarantine"}, "roles": []string{"admin"}}}},
+		{"not a list", map[string]any{"agent_id": "agent-fixture-0001"}},
+	}
+	for _, tc := range invalid {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			if err := validatePolicyBundleV2Schema(with(t, tc.memberships)); err == nil {
+				t.Fatalf("schema accepted %s", tc.name)
+			}
+		})
+	}
 }
