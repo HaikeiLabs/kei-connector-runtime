@@ -86,6 +86,9 @@ func TestFirstPartyExactProfile(t *testing.T) {
 		{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
 		{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess},
 		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeUnknown},
+		{Harness: HarnessPi, ToolName: "shell", Outcome: OutcomeSuccess},
+		{Harness: HarnessPi, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
+		{Harness: HarnessPi, ToolName: "shell", Outcome: OutcomeUnknown},
 	}
 	for _, event := range cases {
 		event.Duration = time.Second

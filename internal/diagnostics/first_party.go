@@ -75,9 +75,9 @@ func (e *FirstPartyExporter) dropQueued() {
 
 // RecordToolOutcomeLog accepts only bounded first-party harness completion
 // callbacks. Codex exposes success-only callbacks; OpenCode's after callback
-// has no result signal and is recorded as unknown. Missing callbacks never
-// imply failure, and duration is omitted because these producers provide no
-// trusted measurement.
+// has no result signal and is recorded as unknown. Pi reports only its
+// observed tool-completion outcome. Missing callbacks never imply failure,
+// and duration is omitted because these producers provide no trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 	if !e.eligibleNow() || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
 		return false
@@ -115,6 +115,11 @@ func validFirstPartyOutcome(event ToolOutcome) bool {
 		return event.Outcome == OutcomeSuccess
 	case HarnessOpenCode:
 		return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
+	case HarnessPi:
+		if event.Outcome == OutcomeError {
+			return event.ErrorCode == ErrorExecutionFailed
+		}
+		return (event.Outcome == OutcomeSuccess || event.Outcome == OutcomeUnknown) && event.ErrorCode == ""
 	default:
 		return false
 	}
