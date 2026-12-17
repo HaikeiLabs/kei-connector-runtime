@@ -77,15 +77,16 @@ func TestFirstPartyExactProfile(t *testing.T) {
 		bodies = append(bodies, decoded)
 		return response(200), nil
 	})
-	for _, outcome := range []Outcome{OutcomeSuccess, OutcomeError} {
-		event := completion()
-		event.Outcome = outcome
+	cases := []ToolOutcome{
+		{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess},
+		{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
+		{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess},
+		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeUnknown},
+	}
+	for _, event := range cases {
 		event.Duration = time.Second
-		if outcome == OutcomeError {
-			event.ErrorCode = ErrorExecutionFailed
-		}
 		if !e.RecordToolOutcomeLog(event) {
-			t.Fatal("rejected completion")
+			t.Fatalf("rejected completion: %+v", event)
 		}
 		e.sendBatch(context.Background(), <-e.queue)
 	}
@@ -99,16 +100,17 @@ func TestFirstPartyExactProfile(t *testing.T) {
 		}
 		delete(record, "timeUnixNano")
 		attr := func(k, v string) any { return map[string]any{"key": k, "value": map[string]any{"stringValue": v}} }
-		attrs := []any{attr("event.name", "tool_execution_end"), attr("kei.harness.name", "claude-code"), attr("kei.tool.name", "shell"), attr("operation.outcome", "success")}
+		event := cases[i]
+		harness := string(event.Harness)
+		attrs := []any{attr("event.name", "tool_execution_end"), attr("kei.harness.name", harness), attr("kei.tool.name", "shell"), attr("operation.outcome", string(event.Outcome))}
 		severity, text := float64(9), "INFO"
-		if i == 1 {
-			attrs[3] = attr("operation.outcome", "error")
+		if event.Outcome == OutcomeError {
 			attrs = append(attrs, attr("error.category", "tool_execution"), attr("error.code", "execution_failed"))
 			severity, text = 17, "ERROR"
 		}
 		expected := map[string]any{"resourceLogs": []any{map[string]any{
 			"resource":  map[string]any{"attributes": []any{attr("service.name", "kei-connector-runtime"), attr("service.namespace", "kei")}},
-			"scopeLogs": []any{map[string]any{"scope": map[string]any{"name": logScopeName}, "logRecords": []any{map[string]any{"severityNumber": severity, "severityText": text, "body": map[string]any{"stringValue": "claude-code.tool_execution_end"}, "attributes": attrs}}}},
+			"scopeLogs": []any{map[string]any{"scope": map[string]any{"name": logScopeName}, "logRecords": []any{map[string]any{"severityNumber": severity, "severityText": text, "body": map[string]any{"stringValue": harness + ".tool_execution_end"}, "attributes": attrs}}}},
 		}}}
 		if !reflect.DeepEqual(body, expected) {
 			t.Fatalf("profile mismatch:\n%v\nwant %v", body, expected)
@@ -158,7 +160,7 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 	if batches != 8 || len(e.queue) != 0 {
 		t.Fatalf("retry/drop batches=%d queue=%d", batches, len(e.queue))
 	}
-	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
+	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, {Harness: HarnessCursor, ToolName: "read", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
 		if e.RecordToolOutcomeLog(event) {
 			t.Fatal("accepted prohibited event")
 		}

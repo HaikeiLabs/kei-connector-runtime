@@ -15,7 +15,7 @@ where explicitly noted.
 | Pi | **Unpinned / unavailable**: no Pi tool-hook payload/version fixture in this checkout. | Repo test accepts a synthetic session-level `pi.session` record; this is not a paired tool-call lifecycle or result. No Pi pre/post correlation is demonstrated. | No Pi permission/rejection payload or flow is demonstrated. | `internal/hooks/permissions_test.go` (`TestHookPiSessionEventReportsHarnessTool`, synthetic input); `internal/hooks/permissions.go` accepts kind `pi`. These show the generic reporter accepts a session event only, **not a Pi adapter/product integration**. No paired fixture, version pin, or live validation. |
 | Cursor | **Unpinned**: fixture has no product version metadata. | A pre-phase fixture has session and tool-use IDs, but there is no paired result/post fixture or result/error field. | Fixture has `native_decision: deny`, showing the reporter records a pre-call deny value; no live rejection or terminal outcome is validated. | `internal/hooks/testdata/hooks/cursor.json`; `internal/hooks/permissions_test.go` fixtures/reporter tests. Fixture-level input/output evidence only; **no version-pinned live validation**. |
 
-## Opt-in content-free lifecycle log coverage (TSK-273)
+## Opt-in content-free lifecycle log coverage (HAI-1445)
 
 Claude Code, Codex, and OpenCode completion callbacks are projected using only
 the outcome certainty each callback provides. Customer OTLP remains controlled
@@ -32,19 +32,19 @@ commands, paths, permissions, or callback payloads.
 | --- | --- | --- |
 | Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
 | Codex | `PostToolUse` → `success` (success-only signal). | Failure is not inferred from a missing post callback. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
-| OpenCode | `tool.execute.after` → `unknown` (completion without a result field). | No success/failure is claimed. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
+| OpenCode | `tool.execute.after` (`phase=post`) → `unknown` (completion without a result field). | No success/failure is claimed. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
 
-The log-only exporter method applies the existing sample ratio, emits no span or
-trace/span context, omits unsupported duration, and uses the separate bounded
-queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
-configuration, enqueue, and shutdown failures are ignored by hook execution.
-The existing complete audit spool/flush path remains unchanged. The independent
-first-party HTTP JSON sink matches the `69358dd` service profile at the fixed
-`https://runtime.haikeilabs.com/v1/logs` route, with installation-token auth,
-queue 64, batches 16, a 500 ms budget, and at most two attempts. It does not
-apply customer sampling settings. See [diagnostics-otlp.md](diagnostics-otlp.md)
-for the exact profile, privacy exclusions, and credential routing. No service
-API is changed here, and TSK-271's fixture-backed status is unchanged.
+The log-only exporter method applies customer sampling where configured, emits
+no span or trace/span context, omits unsupported duration, and uses the separate
+bounded queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped.
+Exporter configuration, enqueue, and shutdown failures are ignored by hook
+execution. The existing complete audit spool/flush path remains unchanged. The
+independent first-party HTTP JSON sink matches the `d078c7e` service profile at
+the fixed `https://runtime.haikeilabs.com/v1/logs` route, with installation-token
+auth, queue 64, batches 16, a 500 ms budget, and at most two attempts. It does
+not apply customer sampling settings. See
+[diagnostics-otlp.md](diagnostics-otlp.md) for the exact profile, privacy
+exclusions, and credential routing. No service API is changed here.
 
 ## Interpretation and boundaries
 
