@@ -89,6 +89,9 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		in.SessionID = strconv.Itoa(os.Getppid())
 	}
 	recordDiagnosticOutcome(kind, in, cfg.Diagnostics)
+	if event, ok := diagnosticOutcome(kind, in); ok && cfg.FirstPartyDiagnostics != nil {
+		cfg.FirstPartyDiagnostics.RecordToolOutcomeLog(event)
+	}
 	canonical := CanonicalJSON(in.ToolInput)
 	var argsDigest, digestKeyID string
 	var argsCiphertext string

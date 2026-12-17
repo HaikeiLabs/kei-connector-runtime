@@ -124,6 +124,13 @@ func runHook(args []string) int {
 	cfg := configFromEnv()
 	hidePlaceholderFromChildren(cfg)
 	auditProv := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
+	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
+	if !cfg.usesPlaceholder() {
+		firstPartyDiagnostics = diagnostics.NewFirstParty(os.Getenv(diagnostics.FirstPartyEnv), cfg.RuntimeToken)
+	}
+	if firstPartyDiagnostics != nil {
+		defer firstPartyDiagnostics.Shutdown(context.Background())
+	}
 	var diagnosticExporter *diagnostics.Exporter
 	if diagnosticConfig, enabled, err := diagnostics.ConfigFromEnv(os.Getenv); err == nil && enabled {
 		// Diagnostics are optional. Configuration/exporter failures must not
@@ -138,12 +145,13 @@ func runHook(args []string) int {
 		}()
 	}
 	return hooks.Run(args, os.Stdin, os.Stdout, os.Stderr, hooks.Config{
-		RuntimeStateDir:     cfg.RuntimeStateDir,
-		AuditCrypto:         auditProv,
-		AppendAudit:         hooks.SpoolAppender(cfg.AuditPath, cfg.RuntimeStateDir, cfg.AuditMaxBytes),
-		SubjectSource:       session.NewSocketSubjectSource(runtimeSocketPathFromEnv(), cfg.RuntimeToken),
-		CodexDecisionSource: hooks.CodexNativeDecision,
-		Diagnostics:         diagnosticExporter,
+		RuntimeStateDir:       cfg.RuntimeStateDir,
+		AuditCrypto:           auditProv,
+		AppendAudit:           hooks.SpoolAppender(cfg.AuditPath, cfg.RuntimeStateDir, cfg.AuditMaxBytes),
+		SubjectSource:         session.NewSocketSubjectSource(runtimeSocketPathFromEnv(), cfg.RuntimeToken),
+		CodexDecisionSource:   hooks.CodexNativeDecision,
+		Diagnostics:           diagnosticExporter,
+		FirstPartyDiagnostics: firstPartyDiagnostics,
 	})
 }
 

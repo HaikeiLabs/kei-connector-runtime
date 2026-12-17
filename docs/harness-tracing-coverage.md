@@ -17,9 +17,10 @@ where explicitly noted.
 
 ## Opt-in content-free lifecycle log coverage (TSK-273)
 
-For this PR, only Claude Code callbacks are projected when
-`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set. They enter the separate,
-bounded, best-effort OTLP log queue. Codex and OpenCode are deferred to
+Only Claude Code callbacks are projected when either the customer
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set or the independent first-party
+`KEI_DIAGNOSTICS_FIRST_PARTY=1` flag is enabled. They enter separate,
+bounded, best-effort log queues. Codex and OpenCode are deferred to
 separate per-harness changes; Pi, Cursor, and other harnesses remain unwired.
 This implementation does not emit spans or trace IDs from harness hooks, does
 not change audit spool/flush behavior, and does not export arguments, results,
@@ -33,11 +34,13 @@ The log-only exporter method applies the existing sample ratio, emits no span or
 trace/span context, omits unsupported duration, and uses the separate bounded
 queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
 configuration, enqueue, and shutdown failures are ignored by hook execution.
-The existing complete audit spool/flush path remains unchanged. These logs use
-an explicitly configured OTLP endpoint; this work does not establish an
-ADR-045 tenant-scoped Kei ingestion/query surface (TSK-272 planning is active,
-but its API and auth contract remain unapproved), wire a new API, or alter
-TSK-271's fixture-backed status.
+The existing complete audit spool/flush path remains unchanged. The independent
+first-party HTTP JSON sink matches the `69358dd` service profile at the fixed
+`https://runtime.haikeilabs.com/v1/logs` route, with installation-token auth,
+queue 64, batches 16, a 500 ms budget, and at most two attempts. It does not
+apply customer sampling settings. See [diagnostics-otlp.md](diagnostics-otlp.md)
+for the exact profile, privacy exclusions, and credential routing. No service
+API is changed here, and TSK-271's fixture-backed status is unchanged.
 
 ## Interpretation and boundaries
 
