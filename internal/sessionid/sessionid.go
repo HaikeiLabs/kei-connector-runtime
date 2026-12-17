@@ -169,7 +169,7 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 			e.lastUsed = now
 			return e.session, false, nil
 		}
-		e := r.mint(Session{Kind: kindCustom, HarnessSessionID: "ks:" + hex.EncodeToString(kk[:16]), Source: SourceKS}, now)
+		e := r.mint(Session{Kind: kindCustom, HarnessSessionID: ksRef(kk), Source: SourceKS}, now)
 		r.ks[kk] = e.session.TraceSessionID
 		return e.session, true, nil
 	}
@@ -261,3 +261,14 @@ func newV7() uuid.UUID {
 	}
 	return id
 }
+
+// KSRef is the catalog-safe reference to a ks_ token: "ks:" and the first 16
+// bytes of its sha256, hex. It is the harness_session_id of a ks-only
+// session and the session_ref on flushed records. The raw token never leaves
+// the runtime.
+func KSRef(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return ksRef(sum)
+}
+
+func ksRef(k ksKey) string { return "ks:" + hex.EncodeToString(k[:16]) }

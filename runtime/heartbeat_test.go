@@ -28,12 +28,14 @@ type scriptedHeartbeatClient struct {
 	reports []HeartbeatReport
 }
 
-func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report HeartbeatReport) error {
+func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report HeartbeatReport) (*HeartbeatResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reports = append(c.reports, report)
-	result := c.results[min(len(c.reports), len(c.results))-1]
-	return result
+	if result := c.results[min(len(c.reports), len(c.results))-1]; result != nil {
+		return nil, result
+	}
+	return &HeartbeatResponse{}, nil
 }
 
 func (c *scriptedHeartbeatClient) calls() int {

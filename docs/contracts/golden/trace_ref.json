@@ -1,0 +1,9 @@
+{
+  "trace_session_id": "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e",
+  "agent_run_id": "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70",
+  "parent_agent_run_id": "0193f6a2-7c1e-7f00-8a00-000000000001",
+  "linkage": "hook",
+  "native_agent_id": "agent-7f3c",
+  "agent_type": "Explore",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+}

@@ -287,7 +287,10 @@ type HeartbeatLoop struct {
 	lastLatency   time.Duration
 
 	AppendLifecycle func(LifecycleEvent) error
-	PolicyBundle    func() *policybundlehealth.Health
+	// OnResponse, if set, receives each successful heartbeat's response
+	// (the catalog's contract features).
+	OnResponse   func(*HeartbeatResponse)
+	PolicyBundle func() *policybundlehealth.Health
 }
 
 func (l *HeartbeatLoop) retryDelay() time.Duration {
@@ -351,8 +354,12 @@ func (l *HeartbeatLoop) send(ctx context.Context) *HeartbeatFailure {
 		report.Seq = l.seq
 		report.Counters = &HeartbeatCounter{BeatsFailedSinceOK: l.failedSinceOK}
 	}
-	if err := l.Client.Heartbeat(ctx, l.Token, report); err != nil {
+	resp, err := l.Client.Heartbeat(ctx, l.Token, report)
+	if err != nil {
 		return ClassifyHeartbeatError(err)
+	}
+	if l.OnResponse != nil && resp != nil {
+		l.OnResponse(resp)
 	}
 	return nil
 }

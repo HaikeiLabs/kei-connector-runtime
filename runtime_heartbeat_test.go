@@ -31,12 +31,14 @@ func (c *scriptedHeartbeatClient) WhoAmI(_ context.Context, _ string) (*RuntimeI
 	return &RuntimeIdentity{ID: "installation-1", OrgID: "org-1", WorkspaceID: strPtr("workspace-1"), AgentID: "agent-1", Platform: "discord", Status: "active", BindingStatus: "verified"}, nil
 }
 
-func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report HeartbeatReport) error {
+func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report HeartbeatReport) (*keiruntime.HeartbeatResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reports = append(c.reports, report)
-	result := c.results[min(len(c.reports), len(c.results))-1]
-	return result
+	if result := c.results[min(len(c.reports), len(c.results))-1]; result != nil {
+		return nil, result
+	}
+	return &keiruntime.HeartbeatResponse{}, nil
 }
 
 // syncBuffer lets a test read stdout while the loop is still writing it.

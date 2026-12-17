@@ -1,0 +1,20 @@
+{
+  "event_class": "harness_tool",
+  "harness_agent_id": "agent-7",
+  "harness_kind": "claude",
+  "tool": "shell",
+  "phase": "pre",
+  "native_decision": "allow",
+  "args_digest": "sha256:abc",
+  "harness_session_id": "sess-claude-1",
+  "tool_use_id": "tu-1",
+  "observed_at": "2026-12-17T12:00:00Z",
+  "caller_harness": "claude_code",
+  "caller_session_ref": "session:c7db22ab2ba63fe8f7dcb86996358fa4",
+  "trace": {
+    "trace_session_id": "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e",
+    "agent_run_id": "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70",
+    "linkage": "none"
+  },
+  "session_ref": "ks:b5b9f39345c893ff2682c6496c8b3c01"
+}

@@ -357,7 +357,7 @@ func bootstrapRuntimeWithClient(ctx context.Context, cfg Config, timeout time.Du
 	if identity == nil {
 		return nil, errors.New("runtime identity response is incomplete")
 	}
-	if err := client.Heartbeat(ctx, cfg.RuntimeToken, HeartbeatReport{RuntimeVersion: version}); err != nil {
+	if _, err := client.Heartbeat(ctx, cfg.RuntimeToken, HeartbeatReport{RuntimeVersion: version}); err != nil {
 		return nil, fmt.Errorf("report runtime heartbeat: %w", err)
 	}
 	if err := registerCredentialSyncKey(ctx, client, cfg, warn); err != nil {

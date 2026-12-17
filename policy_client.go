@@ -47,6 +47,8 @@ func identityFromRoot(id *RuntimeIdentity) *keiruntime.Identity {
 		AgentID:                      id.DefaultAgentID(),
 		FirstPartyDiagnosticsEnabled: id.FirstPartyDiagnosticsEnabled,
 		DiagnosticsPolicyFetchedAt:   time.Now().UTC(),
+		// The catalog's advertised contract features gate new audit fields.
+		ContractFeatures: id.ContractFeatures,
 	}
 	for _, agent := range id.Agents {
 		if agent.InstallationID == id.ID && agent.AgentID != "" {
