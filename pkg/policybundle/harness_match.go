@@ -95,6 +95,8 @@ func (v *Verified) EvaluateV2HarnessPath(resourcePath, agentID string, subject *
 		return invalidDecision()
 	}
 	call := harnessmatch.Call{Kind: "pi", AgentID: agentID, Path: resourcePath}
+	// The agent's groups match deny policies only; see evaluateV2Check.
+	agentGroups := v.agentGroups(agentID)
 	matching := make([]v2HarnessPolicy, 0)
 	for _, policy := range set.HarnessPolicies {
 		if !strings.HasPrefix(policy.Dst, "path:") || (policy.Action != policyPermitAction && policy.Action != "deny") {
@@ -106,7 +108,7 @@ func (v *Verified) EvaluateV2HarnessPath(resourcePath, agentID string, subject *
 		if matched, renderable := harnessmatch.MatchDst(policy.Dst, call); !matched || !renderable {
 			continue
 		}
-		if !harnessPolicySourceMatches(policy.Src, call, subject, groups, roles) {
+		if !harnessPolicySourceMatches(policy.Src, call, subject, groups, roles) && (policy.Action != "deny" || !agentGroupMatches(policy.Src, agentGroups)) {
 			continue
 		}
 		matching = append(matching, policy)

@@ -34,8 +34,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1 h1:WJ
 github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1/go.mod h1:tCcJZ0uHAmvjsVYzEFivsRTN00oz5BEsRgQHu5JZ9WE=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.10.1 h1:0O6j18nQDoIff6/mtosT5LNU2WehEwp+LqfX6699oqY=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.10.1/go.mod h1:xdYAf5bjkOpsd3auA8riiJW4vneBubt9caavL7626jQ=
-github.com/HaikeiLabs/kei-connector-contracts v0.22.0 h1:UEJvRjtgC1AvTr7Ut8bEdMrdwtCYj9We4te5tEoN2pg=
-github.com/HaikeiLabs/kei-connector-contracts v0.22.0/go.mod h1:Y3GI1O5wqRFogqDGPiXcE20wQyEHX8rTGXw2U2VCKQw=
+github.com/HaikeiLabs/kei-connector-contracts v0.24.0 h1:yZmERVdtSsLBVgw16AdZn2I8TlOX16s/UcmerkG/m2A=
+github.com/HaikeiLabs/kei-connector-contracts v0.24.0/go.mod h1:Y3GI1O5wqRFogqDGPiXcE20wQyEHX8rTGXw2U2VCKQw=
 github.com/aws/aws-sdk-go-v2 v1.49.1 h1:JzGbKNAFBhJKsO0zT6XjHwOGtKpWU2WoQBA9frs/8Qg=
 github.com/aws/aws-sdk-go-v2 v1.49.1/go.mod h1:Lv3znSd2Ifs7tuw9jT40tYvtFTH72fG6nnxdDzf+RZQ=
 github.com/aws/aws-sdk-go-v2/config v1.33.30 h1:7a/WHrM6V1o+0VtuIfbXk7CxynbEfCwiuNp9R/mQAuk=
