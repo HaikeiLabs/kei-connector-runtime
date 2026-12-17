@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
@@ -28,10 +29,12 @@ type ToolInput struct {
 // to the runtime's audit spool. SubjectSource resolves the authenticated
 // subject for the session and is used by the login nudge.
 type Config struct {
-	RuntimeStateDir string
-	AppendAudit     func([]byte) error
-	AuditCrypto     *auditcrypto.Provider
-	SubjectSource   session.SubjectSource
+	RuntimeStateDir       string
+	AppendAudit           func([]byte) error
+	AuditCrypto           *auditcrypto.Provider
+	Diagnostics           *diagnostics.Exporter
+	FirstPartyDiagnostics *diagnostics.FirstPartyExporter
+	SubjectSource         session.SubjectSource
 	// CodexDecisionSource queries the native Codex rule evaluator for a
 	// pre-tool event. It is optional so report-hook unit tests and other
 	// harnesses never depend on a locally installed Codex binary.

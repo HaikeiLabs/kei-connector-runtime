@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -126,6 +127,25 @@ func New(ctx context.Context, cfg Config) (*Exporter, error) {
 	}, nil
 }
 
+// NewLogsOnly creates a bounded OTLP logs exporter without constructing any
+// trace exporter or tracer provider. It is used by hook producers that have no
+// verified trace context and must not emit spans.
+func NewLogsOnly(_ context.Context, cfg Config) (*Exporter, error) {
+	if cfg.Endpoint == "" {
+		return &Exporter{}, nil
+	}
+	target, insecureEndpoint, err := validateConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	logs, err := newLogExporter(target, insecureEndpoint, normalizedHeaders(cfg.Headers), cfg)
+	if err != nil {
+		return nil, errors.New("create OTLP log exporter")
+	}
+	logs.resource = resourceAttributes(cfg.ServiceName)
+	return &Exporter{logs: logs, config: cfg}, nil
+}
+
 // ContextWithTraceParent extracts only W3C trace context for correlation. A
 // parent trace never provides identity or authorization context.
 func ContextWithTraceParent(ctx context.Context, traceparent string) context.Context {
@@ -137,14 +157,14 @@ func ContextWithTraceParent(ctx context.Context, traceparent string) context.Con
 
 // Enabled reports whether this instance has an explicit configured endpoint.
 func (e *Exporter) Enabled() bool {
-	return e != nil && e.tracer != nil && e.logs != nil
+	return e != nil && e.logs != nil
 }
 
 // RecordToolOutcome records one observed completion. False means disabled,
 // invalid, or sampled out; exporter outages are handled asynchronously by the
 // bounded processors and never returned to the caller.
 func (e *Exporter) RecordToolOutcome(ctx context.Context, event ToolOutcome) bool {
-	if !e.Enabled() || !event.valid() {
+	if e == nil || e.tracer == nil || e.logs == nil || !event.valid() {
 		return false
 	}
 	if ctx == nil {
@@ -159,7 +179,18 @@ func (e *Exporter) RecordToolOutcome(ctx context.Context, event ToolOutcome) boo
 	if event.Outcome == OutcomeError {
 		span.SetStatus(codes.Error, string(event.ErrorCode))
 	}
-	e.logs.Enqueue(event, span.SpanContext())
+	e.logs.Enqueue(event, span.SpanContext(), true)
+	return true
+}
+
+// RecordToolOutcomeLog records a sampled lifecycle log without creating a span
+// or attaching trace context. It is intended for harness callbacks whose
+// verified contract exposes no trace context or duration.
+func (e *Exporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+	if e == nil || e.logs == nil || !event.valid() || e.config.SampleRatio == 0 || rand.Float64() >= e.config.SampleRatio {
+		return false
+	}
+	e.logs.Enqueue(event, trace.SpanContext{}, false)
 	return true
 }
 
@@ -189,7 +220,7 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 }
 
 func (event ToolOutcome) valid() bool {
-	if !validHarness(event.Harness) || !validIdentifier(event.ToolName) || event.Duration < 0 || event.Duration > 24*time.Hour {
+	if !validHarness(event.Harness) || len(event.ToolName) > 64 || !validIdentifier(event.ToolName) || event.Duration < 0 || event.Duration > 24*time.Hour {
 		return false
 	}
 	switch event.Outcome {

@@ -1,0 +1,187 @@
+package diagnostics
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	collectlogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+const (
+	FirstPartyEnv       = "KEI_DIAGNOSTICS_FIRST_PARTY"
+	firstPartyURL       = "https://runtime.haikeilabs.com/v1/logs"
+	firstPartyTimeout   = 500 * time.Millisecond
+	firstPartyQueueSize = 64
+	firstPartyBatchSize = 16
+)
+
+var firstPartyToolName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
+
+// FirstPartyExporter is an independent, content-free HTTP JSON log sink. Its
+// credential and destination are never shared with the customer OTLP sink.
+// Callers must supply the installation token from trusted runtime config only.
+type FirstPartyExporter struct {
+	client      *http.Client
+	token       string
+	queue       chan *logspb.LogRecord
+	stop        chan struct{}
+	done        chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	once        sync.Once
+	shutdownCtx context.Context
+}
+
+// NewFirstParty is strictly opt-in; it neither resolves credentials nor reads
+// hook arguments. In particular, OpenShell placeholders must not be passed here.
+func NewFirstParty(optIn, installationToken string) *FirstPartyExporter {
+	if optIn != "1" || strings.TrimSpace(installationToken) == "" || strings.ContainsAny(installationToken, "\r\n") {
+		return nil
+	}
+	e := &FirstPartyExporter{
+		client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		token:  installationToken, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	go e.run()
+	return e
+}
+
+// RecordToolOutcomeLog accepts only observed Claude execution completions. It
+// deliberately ignores duration: this producer has no trusted measurement.
+func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+	if e == nil || event.Harness != HarnessClaudeCode || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() || (event.Outcome != OutcomeSuccess && event.Outcome != OutcomeError) {
+		return false
+	}
+	record := &logspb.LogRecord{
+		TimeUnixNano:   uint64(time.Now().UnixNano()),
+		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_INFO, SeverityText: "INFO",
+		Body:       stringValue("claude-code.tool_execution_end"),
+		Attributes: []*commonpb.KeyValue{stringKeyValue("event.name", "tool_execution_end"), stringKeyValue("kei.harness.name", "claude-code"), stringKeyValue("kei.tool.name", event.ToolName), stringKeyValue("operation.outcome", string(event.Outcome))},
+	}
+	if event.Outcome == OutcomeError {
+		record.SeverityNumber = logspb.SeverityNumber_SEVERITY_NUMBER_ERROR
+		record.SeverityText = "ERROR"
+		record.Attributes = append(record.Attributes, stringKeyValue("error.category", "tool_execution"), stringKeyValue("error.code", string(event.ErrorCode)))
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return false
+	}
+	select {
+	case e.queue <- record:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *FirstPartyExporter) run() {
+	defer close(e.done)
+	for {
+		select {
+		case <-e.stop:
+			e.mu.Lock()
+			ctx := e.shutdownCtx
+			e.mu.Unlock()
+			e.drain(ctx)
+			return
+		case record := <-e.queue:
+			e.mu.Lock()
+			closed, shutdownCtx := e.closed, e.shutdownCtx
+			e.mu.Unlock()
+			if closed {
+				e.sendBatch(shutdownCtx, record)
+				e.drain(shutdownCtx)
+				return
+			}
+			e.sendBatch(context.Background(), record)
+		}
+	}
+}
+
+func (e *FirstPartyExporter) drain(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case record := <-e.queue:
+			e.sendBatch(ctx, record)
+		default:
+			return
+		}
+	}
+}
+
+func (e *FirstPartyExporter) sendBatch(ctx context.Context, first *logspb.LogRecord) {
+	batch := []*logspb.LogRecord{first}
+	for len(batch) < firstPartyBatchSize {
+		select {
+		case record := <-e.queue:
+			batch = append(batch, record)
+		default:
+			goto send
+		}
+	}
+send:
+	request := &collectlogs.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{
+		Resource:  &resourcepb.Resource{Attributes: []*commonpb.KeyValue{stringKeyValue("service.name", "kei-connector-runtime"), stringKeyValue("service.namespace", "kei")}},
+		ScopeLogs: []*logspb.ScopeLogs{{Scope: &commonpb.InstrumentationScope{Name: logScopeName}, LogRecords: batch}},
+	}}}
+	body, err := (protojson.MarshalOptions{UseEnumNumbers: true}).Marshal(request)
+	if err != nil {
+		return
+	}
+	// A single batch has a total 500ms budget, including at most two attempts.
+	ctx, cancel := context.WithTimeout(ctx, firstPartyTimeout)
+	defer cancel()
+	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, firstPartyURL, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+e.token)
+		response, err := e.client.Do(req)
+		if err != nil {
+			continue
+		}
+		// Bound response handling and never surface response content or raw errors.
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		_ = response.Body.Close()
+		if response.StatusCode != 429 && response.StatusCode < 500 {
+			return
+		}
+	}
+}
+
+// Shutdown bounds best-effort draining; errors never affect required audit.
+func (e *FirstPartyExporter) Shutdown(ctx context.Context) {
+	if e == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, firstPartyTimeout)
+	defer cancel()
+	e.once.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		e.shutdownCtx = ctx
+		e.mu.Unlock()
+		close(e.stop)
+	})
+	select {
+	case <-e.done:
+	case <-ctx.Done():
+	}
+}

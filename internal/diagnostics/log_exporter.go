@@ -76,7 +76,7 @@ func resourceAttributes(serviceName string) *resourcepb.Resource {
 	}}
 }
 
-func (e *logExporter) Enqueue(event ToolOutcome, spanContext trace.SpanContext) {
+func (e *logExporter) Enqueue(event ToolOutcome, spanContext trace.SpanContext, includeDuration bool) {
 	if e == nil {
 		return
 	}
@@ -94,11 +94,15 @@ func (e *logExporter) Enqueue(event ToolOutcome, spanContext trace.SpanContext) 
 			stringKeyValue("tool.name", event.ToolName),
 			stringKeyValue("tool.operation", "execute"),
 			stringKeyValue("operation.outcome", string(event.Outcome)),
-			intKeyValue("duration_ms", event.Duration.Milliseconds()),
 		},
-		TraceId: traceID[:],
-		SpanId:  spanID[:],
-		Flags:   uint32(spanContext.TraceFlags()),
+	}
+	if includeDuration {
+		record.Attributes = append(record.Attributes, intKeyValue("duration_ms", event.Duration.Milliseconds()))
+	}
+	if spanContext.IsValid() {
+		record.TraceId = traceID[:]
+		record.SpanId = spanID[:]
+		record.Flags = uint32(spanContext.TraceFlags())
 	}
 	if event.Outcome == OutcomeError {
 		record.SeverityNumber = logspb.SeverityNumber_SEVERITY_NUMBER_ERROR

@@ -15,6 +15,33 @@ where explicitly noted.
 | Pi | **Unpinned / unavailable**: no Pi tool-hook payload/version fixture in this checkout. | Repo test accepts a synthetic session-level `pi.session` record; this is not a paired tool-call lifecycle or result. No Pi pre/post correlation is demonstrated. | No Pi permission/rejection payload or flow is demonstrated. | `internal/hooks/permissions_test.go` (`TestHookPiSessionEventReportsHarnessTool`, synthetic input); `internal/hooks/permissions.go` accepts kind `pi`. These show the generic reporter accepts a session event only, **not a Pi adapter/product integration**. No paired fixture, version pin, or live validation. |
 | Cursor | **Unpinned**: fixture has no product version metadata. | A pre-phase fixture has session and tool-use IDs, but there is no paired result/post fixture or result/error field. | Fixture has `native_decision: deny`, showing the reporter records a pre-call deny value; no live rejection or terminal outcome is validated. | `internal/hooks/testdata/hooks/cursor.json`; `internal/hooks/permissions_test.go` fixtures/reporter tests. Fixture-level input/output evidence only; **no version-pinned live validation**. |
 
+## Opt-in content-free lifecycle log coverage (TSK-273)
+
+Only Claude Code callbacks are projected when either the customer
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is explicitly set or the independent first-party
+`KEI_DIAGNOSTICS_FIRST_PARTY=1` flag is enabled. They enter separate,
+bounded, best-effort log queues. Codex and OpenCode are deferred to
+separate per-harness changes; Pi, Cursor, and other harnesses remain unwired.
+This implementation does not emit spans or trace IDs from harness hooks, does
+not change audit spool/flush behavior, and does not export arguments, results,
+commands, paths, permissions, or callback payloads.
+
+| Harness | Diagnostic log projection | Fields intentionally omitted / unsupported |
+| --- | --- | --- |
+| Claude Code | `PostToolUse` → `success`; `PostToolUseFailure` → `error` with bounded `execution_failed`. | Permission outcomes are not execution outcomes. Duration is not measured; callback text, args/results, IDs, paths, and trace context are not exported. |
+
+The log-only exporter method applies the existing sample ratio, emits no span or
+trace/span context, omits unsupported duration, and uses the separate bounded
+queue. Hook shutdown is deadline-bound (100 ms); logs may be dropped. Exporter
+configuration, enqueue, and shutdown failures are ignored by hook execution.
+The existing complete audit spool/flush path remains unchanged. The independent
+first-party HTTP JSON sink matches the `69358dd` service profile at the fixed
+`https://runtime.haikeilabs.com/v1/logs` route, with installation-token auth,
+queue 64, batches 16, a 500 ms budget, and at most two attempts. It does not
+apply customer sampling settings. See [diagnostics-otlp.md](diagnostics-otlp.md)
+for the exact profile, privacy exclusions, and credential routing. No service
+API is changed here, and TSK-271's fixture-backed status is unchanged.
+
 ## Interpretation and boundaries
 
 - **Correlation is not universal.** A lifecycle/result label is only as reliable

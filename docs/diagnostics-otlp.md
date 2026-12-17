@@ -3,14 +3,57 @@
 `internal/diagnostics` is an opt-in diagnostic exporter primitive for runtime
 lifecycle signals. It is deliberately separate from the decision-audit spool,
 audit collector, and policy authorization result. It emits only completed
-tool-call lifecycle records through OTLP/gRPC; it does not create or modify
-audit rows. This change does not wire the exporter into `serve` or a harness:
-setting environment variables alone has no effect until a caller explicitly
-loads the config and constructs it.
+tool-call lifecycle records through customer OTLP/gRPC or separately opted-in
+first-party OTLP/HTTP JSON; it does not create or modify audit rows. The current hook integration is scoped to Claude Code. It loads
+configuration and constructs a log-only exporter only when
+`KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set for customer delivery. First-party delivery
+has its own independent flag; both destinations are off by default. Other harnesses and runtime commands remain unwired.
+This hook path never creates spans or trace IDs. It shuts down with a 100 ms
+caller deadline; export may be dropped when that deadline or the bounded queue
+is exhausted.
 
-## Enablement and destination
+## First-party Claude diagnostics (independent opt-in)
 
-No endpoint means no exporter setup and no network connection. The exporter
+Set `KEI_DIAGNOSTICS_FIRST_PARTY=1` in the trusted runtime environment to enable
+Claude Code completion delivery. Unset, `0`, and other values remain disabled.
+The installation token is taken only from the existing kei-proxy runtime
+configuration (`KEI_RUNTIME_TOKEN`), never hook stdin, args, or a session flag.
+Missing tokens and OpenShell placeholder credentials disable this sink.
+
+Delivery is exclusively HTTPS POST to
+`https://runtime.haikeilabs.com/v1/logs`, with OTLP/HTTP JSON and
+`Authorization: Bearer <installation token>`. The URL cannot be overridden;
+redirects are refused. Customer endpoint/header and generic `OTEL_*` settings
+do not affect this sink. Its token is never copied to the customer gRPC
+exporter's headers. Both sinks can be enabled independently or together.
+
+The exact service profile is `kei-observability` commit `69358dd`:
+
+- Resource: `service.name=kei-connector-runtime`, `service.namespace=kei`.
+- Scope: `kei-connector-runtime/diagnostics`.
+- Body: `claude-code.tool_execution_end`.
+- Attributes: `event.name=tool_execution_end`, `kei.harness.name=claude-code`,
+  bounded `kei.tool.name`, and `operation.outcome`.
+- Only observed `PostToolUse` maps to success (INFO/9); only observed
+  `PostToolUseFailure` maps to error (ERROR/17), with
+  `error.category=tool_execution` and `error.code=execution_failed`.
+- Missing/unknown events and permission callbacks emit nothing. No synthetic
+  policy decisions, prompts, args, results, paths, raw errors, spans, or OTel
+  trace IDs are sent. Duration and runtime session identity are omitted because
+  these callbacks do not establish either measurement or trusted runtime identity.
+
+The separate in-memory queue holds 64 records and drops new records when full.
+Batches contain at most 16 records, with a 500 ms total request/retry budget
+and at most two attempts. Transport failures, HTTP 429, and HTTP 5xx may retry;
+other statuses are dropped. Shutdown drains best-effort within 500 ms. There
+is no disk spool or delivery guarantee. This optional hook delivery can add up
+to 500 ms of shutdown latency, but failures never change hook exit status or
+required audit behavior. Customer delivery's existing 100 ms shutdown deadline,
+audit spool/collector, decision inference, and flush mapping remain unchanged.
+
+## Customer enablement and destination
+
+No customer endpoint means no customer exporter setup or connection. The exporter
 reads only Kei-specific variables when its caller explicitly invokes
 `ConfigFromEnv`; generic `OTEL_*` variables do not enable it.
 
@@ -40,11 +83,13 @@ construct the exporter explicitly and shut it down with a deadline. Invalid
 configuration is returned as a bounded error; callers must not log raw header
 values or use an invalid configuration to alter authorization or audit.
 
-## Data and delivery contract
+## Customer data and delivery contract
 
 The current typed event is `ToolOutcome`. Its accepted fields are the supported
 harness identifier, a bounded tool identifier, observed `success`, `error`, or
-`unknown` completion, a bounded error code, and duration. It has no fields for
+`unknown` completion, a bounded error code, and (when measured) duration. The
+Claude Code hook projection in this PR omits `duration_ms`; duration is not
+measured by this change. It has no fields for
 arguments, results, prompts, responses, commands, URLs, credentials, exception
 text, or arbitrary attributes. An authorization decision or missing completion
 hook must not be converted into a tool outcome. A W3C `traceparent` can be
@@ -61,9 +106,13 @@ change the tool result, policy decision, or required audit delivery. Shutdown
 is best-effort and deadline-bound. Diagnostics may be sampled; audit remains
 complete and unsampled.
 
-The exporter currently emits `tool.execution` spans and structured OTLP logs
-with only `harness.name`, `tool.name`, `tool.operation`, `operation.outcome`,
-`duration_ms`, bounded `error.code`, and trace/span context. Resource identity
+`RecordToolOutcome` emits `tool.execution` spans and structured OTLP logs for
+callers that explicitly use the span API. The Claude Code hook uses the
+separate `RecordToolOutcomeLog` method, which emits sampled structured OTLP
+logs only, with `harness.name`, `tool.name`, `tool.operation`,
+`operation.outcome`, and bounded `error.code` where observed. It omits duration
+and trace/span context.
+Resource identity
 contains only `service.name`; tenant scope must not be asserted by event
 attributes. This package does not configure retention: the collector/backend
 owner must apply the approved short retention and access policy.
