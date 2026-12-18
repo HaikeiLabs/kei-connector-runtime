@@ -1,6 +1,43 @@
 # Changelog
 
-## Unreleased
+## proxy-v0.21.0
+
+### Fixed: credential release failures report their cause
+
+Unknown credential release failures no longer report that the account is not
+connected. Owner sessions without linked credentials explain how to enable
+owner connections or link an identity.
+
+### Added: local opt-out for first-party diagnostics
+
+First-party eligibility now comes from the daemon's cached control-plane policy. Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable first-party diagnostics for a runtime process, even when admin settings enable it.
+
+### Security: a deny on an agent's group now denies that agent
+
+Policy bundles may carry the optional `agent_group_memberships` field, the
+effective groups of each agent assigned to the installation. A deny policy
+whose source is `group:<name>` now also denies a call made by an agent in that
+group, on every local path: harness tools, connector plans, unregistered tools,
+Pi paths, shell commands and MCP tools. An agent's groups never satisfy a
+permit. Bundles without the field decide exactly as before. Requires
+kei-connector-contracts v0.24.0.
+
+### Added: Pi first-party diagnostics relay
+
+The first-party daemon socket now accepts Pi tool-completion outcomes only: bounded tool name and observed success, error, or unknown outcome. Pi error outcomes use a fixed execution-failed code. Eligibility, freshness, and the unconditional local opt-out remain enforced by the daemon.
+
+### Added: trace session IDs on audit records
+
+`kei-proxy serve` now keeps a trace session map in `<state>/sessions.json`
+(mode 0600) and stamps decision and harness tool records with a `trace`
+object (trace session ID and root agent run ID, UUIDv7) and a hashed
+`session_ref`, so a conversation's records can be joined across resumes and
+restarts. Entries expire after `KEI_SESSION_MAP_TTL` without use (default
+`720h`). The fields are sent only to a catalog that advertises
+`trace_ref_v1`; older catalogs get the same records as before. The raw
+`KEI_SESSION_ID` token is never written to the map or sent.
+
+## Earlier changes
 
 ### Changed: shell syntax hints name the construct and one allowed rewrite
 
