@@ -272,3 +272,86 @@ func KSRef(token string) string {
 }
 
 func ksRef(k ksKey) string { return "ks:" + hex.EncodeToString(k[:16]) }
+
+// AdoptSession replaces the trace session submitted with canonical, the ID
+// the catalog kept for the same conversation (first wins, ADR-054 §2), for
+// example after the state file was lost. Every key that resolved to submitted
+// resolves to canonical afterwards, and the session's runs move with it. If
+// canonical is already in the map, the two entries merge: canonical's runs
+// win, runs it lacks are kept. It reports whether anything changed.
+func (r *Resolver) AdoptSession(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	changed := r.adoptSession(submitted, canonical)
+	if changed {
+		r.signal()
+	}
+	return changed
+}
+
+func (r *Resolver) adoptSession(submitted, canonical uuid.UUID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.sessions[submitted]
+	if !ok {
+		return false
+	}
+	delete(r.sessions, submitted)
+	if into, ok := r.sessions[canonical]; ok {
+		for k, v := range e.runs {
+			if _, has := into.runs[k]; !has {
+				if into.runs == nil {
+					into.runs = make(map[string]uuid.UUID, len(e.runs))
+				}
+				into.runs[k] = v
+			}
+		}
+		if e.lastUsed.After(into.lastUsed) {
+			into.lastUsed = e.lastUsed
+		}
+	} else {
+		e.session.TraceSessionID = canonical
+		r.sessions[canonical] = e
+	}
+	for k, id := range r.harness {
+		if id == submitted {
+			r.harness[k] = canonical
+		}
+	}
+	for k, id := range r.ks {
+		if id == submitted {
+			r.ks[k] = canonical
+		}
+	}
+	return true
+}
+
+// AdoptRun replaces the agent run submitted with canonical, the run the
+// catalog kept for the same (trace session, run key). It reports whether
+// anything changed.
+func (r *Resolver) AdoptRun(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	changed := r.adoptRun(submitted, canonical)
+	if changed {
+		r.signal()
+	}
+	return changed
+}
+
+func (r *Resolver) adoptRun(submitted, canonical uuid.UUID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, e := range r.sessions {
+		for k, id := range e.runs {
+			if id == submitted {
+				e.runs[k] = canonical
+				changed = true
+			}
+		}
+	}
+	return changed
+}

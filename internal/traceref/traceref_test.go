@@ -192,3 +192,30 @@ func TestSchemaFileIsTheContractsCopy(t *testing.T) {
 		t.Fatalf("schema copies inside internal/traceref: %v", matches)
 	}
 }
+
+// ParseID applies the §1 wire rule to an ID received from the catalog
+// (canonical_sessions, canonical_runs).
+func TestParseID(t *testing.T) {
+	good := v7(t).String()
+	for _, tc := range []struct {
+		in string
+		ok bool
+	}{
+		{good, true},
+		{strings.ToUpper(good), false},
+		{"{" + good + "}", false},
+		{"urn:uuid:" + good, false},
+		{strings.ReplaceAll(good, "-", ""), false},
+		{uuid.NewString(), false},
+		{"", false},
+		{"not-a-uuid", false},
+	} {
+		id, err := ParseID(tc.in)
+		if tc.ok && (err != nil || id.String() != tc.in) {
+			t.Errorf("ParseID(%q) = %v, %v; want it accepted", tc.in, id, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("ParseID(%q) accepted an ID that breaks the wire rule", tc.in)
+		}
+	}
+}

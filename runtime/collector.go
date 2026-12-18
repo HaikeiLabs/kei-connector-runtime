@@ -36,6 +36,9 @@ type DecisionFlushResult struct {
 	// CatalogRejection is the catalog's error for the last rejected record
 	// (status, reason, message). It never carries record contents.
 	CatalogRejection string
+	// Canonical lists the trace sessions and agent runs the catalog kept in
+	// place of the ones submitted (first wins, ADR-054 §2).
+	Canonical CanonicalIDs
 }
 
 func (r *DecisionFlushResult) quarantine(reason string, n int) {
@@ -144,9 +147,10 @@ func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (D
 // contents, bisects them until each rejected record stands alone and is
 // quarantined. Errors that are not record rejections are returned unchanged.
 func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []DecisionEvent, res *DecisionFlushResult) error {
-	n, err := c.flushChunk(ctx, records)
+	n, canonical, err := c.flushChunk(ctx, records)
 	if err == nil {
 		res.Upserted += n
+		res.Canonical.add(canonical)
 		return nil
 	}
 	var httpErr *decisionFlushHTTPError
@@ -165,14 +169,14 @@ func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []D
 	return c.flushIsolatingRejects(ctx, records[mid:], res)
 }
 
-func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEvent) (int, error) {
+func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEvent) (int, CanonicalIDs, error) {
 	body, err := json.Marshal(map[string][]DecisionEvent{"records": records})
 	if err != nil {
-		return 0, fmt.Errorf("marshal flush: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("marshal flush: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+c.path, bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("build flush request: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("build flush request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range c.headers {
@@ -181,35 +185,36 @@ func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEven
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("flush request failed: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("flush request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return 0, decisionFlushResponseError(resp)
+		return 0, CanonicalIDs{}, decisionFlushResponseError(resp)
 	}
 	var out struct {
 		Upserted *int `json:"upserted"`
 		Received *int `json:"received"`
 		Skipped  *int `json:"skipped"`
+		CanonicalIDs
 	}
 	dec := json.NewDecoder(resp.Body)
 	if err := dec.Decode(&out); err != nil {
-		return 0, fmt.Errorf("decode flush response: %w", err)
+		return 0, CanonicalIDs{}, fmt.Errorf("decode flush response: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return 0, errors.New("decode flush response: trailing data")
+		return 0, CanonicalIDs{}, errors.New("decode flush response: trailing data")
 	}
 	if out.Upserted == nil || out.Received == nil || out.Skipped == nil {
-		return 0, errors.New("decode flush response: missing audit flush counts")
+		return 0, CanonicalIDs{}, errors.New("decode flush response: missing audit flush counts")
 	}
 	if *out.Upserted < 0 || *out.Skipped < 0 || *out.Received < 0 || *out.Upserted+*out.Skipped != *out.Received {
-		return 0, fmt.Errorf("flush counts mismatch: upserted=%d skipped=%d received=%d", *out.Upserted, *out.Skipped, *out.Received)
+		return 0, CanonicalIDs{}, fmt.Errorf("flush counts mismatch: upserted=%d skipped=%d received=%d", *out.Upserted, *out.Skipped, *out.Received)
 	}
 	if *out.Skipped != 0 {
 		slog.Warn("audit collector skipped records acknowledged by catalog", "skipped", *out.Skipped)
 	}
-	return *out.Upserted, nil
+	return *out.Upserted, out.CanonicalIDs, nil
 }
 
 type LifecycleFlushClient interface {
@@ -1052,6 +1057,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 				"path", c.jsonlPath, "reason", reason, "records", res.Quarantined[reason], "catalog_error", res.CatalogRejection)
 		}
 		skipped.addDecisionQuarantined(res.Quarantined)
+		c.trace.adopt(res.Canonical)
 	}
 	if len(b.lifecycle) > 0 && c.LifecycleClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.lifecycle})
@@ -1074,11 +1080,12 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		skipped.addQuarantined(res.Quarantined)
 	}
 	if len(b.harnessTool) > 0 && c.HarnessAuditClient != nil {
-		n, err := c.HarnessAuditClient.FlushHarnessAudit(ctx, b.harnessTool)
+		res, err := c.HarnessAuditClient.FlushHarnessAudit(ctx, b.harnessTool)
 		if err != nil {
 			return len(b.decisions), err
 		}
-		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", n)
+		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		c.trace.adopt(res.Canonical)
 	}
 	if len(b.credential) > 0 && c.CredentialClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.credential})
