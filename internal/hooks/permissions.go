@@ -16,6 +16,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/shellword"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
@@ -259,9 +260,7 @@ func reportedTool(name string, raw json.RawMessage) (string, string) {
 		if command == "" {
 			command = args.Cmd
 		}
-		if fields := strings.Fields(command); len(fields) > 0 {
-			argv0 = fields[0]
-		}
+		argv0 = shellword.Executable(command)
 		tool = "shell"
 	}
 	return tool, argv0
