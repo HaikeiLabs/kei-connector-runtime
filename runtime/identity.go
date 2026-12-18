@@ -174,6 +174,9 @@ func (c *runtimeClient) Heartbeat(ctx context.Context, token string, report Hear
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	// The catalog answers 200 with its contract features only to a request
+	// that accepts JSON, and 204 otherwise. A 204 advertises nothing.
+	req.Header.Set("Accept", "application/json")
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, &HeartbeatFailure{Outcome: ClassifyHeartbeatTransportError(err), Wrapped: fmt.Errorf("runtime heartbeat request failed: %w", err)}

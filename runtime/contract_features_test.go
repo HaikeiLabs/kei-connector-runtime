@@ -99,6 +99,27 @@ func TestHeartbeatDecodesResponse(t *testing.T) {
 	}
 }
 
+// The catalog answers 200 with contract_features only to a request that
+// accepts JSON; any other gets the 204 released runtimes expect, which
+// advertises nothing.
+func TestHeartbeatAsksForContractFeatures(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != "application/json" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = io.WriteString(w, `{"contract_features":["trace_ref_v1"]}`)
+	}))
+	defer srv.Close()
+	resp, err := NewRuntimeClient(srv.URL, 0).Heartbeat(context.Background(), "token", HeartbeatReport{})
+	if err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if len(resp.ContractFeatures) != 1 || resp.ContractFeatures[0] != FeatureTraceRefV1 {
+		t.Fatalf("ContractFeatures = %v, want [trace_ref_v1]: the request did not ask for JSON", resp.ContractFeatures)
+	}
+}
+
 func TestHeartbeatLoopReportsResponse(t *testing.T) {
 	client := &featureHeartbeatClient{resp: &HeartbeatResponse{ContractFeatures: []string{FeatureTraceRefV1}}}
 	loop := testLoop(client, io.Discard)

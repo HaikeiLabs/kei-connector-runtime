@@ -731,8 +731,8 @@ type Collector struct {
 	HarnessAuditClient HarnessAuditFlushClient
 	CredentialClient   CredentialFlushClient
 	// trace stamps decision and harness_tool records with their trace
-	// session (ADR-054). Nil in every collector but the serve daemon's;
-	// see EnableTraceStamping.
+	// session (ADR-054). Nil in the standalone `kei-proxy collector`, which
+	// does not own the state directory; see EnableTraceStamping.
 	trace     *TraceStamper
 	batchSize int
 	logger    *slog.Logger
@@ -1327,7 +1327,8 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 type CollectorOption func(*Collector)
 
 // WithTraceStamping stamps trace on shipped records (see TraceStamper). Only
-// the serve daemon passes it: it is the single writer of the session map.
+// the process that claimed the state directory passes it, so the directory's
+// session map has a single writer.
 func WithTraceStamping(s *TraceStamper) CollectorOption {
 	return func(c *Collector) { c.EnableTraceStamping(s) }
 }
