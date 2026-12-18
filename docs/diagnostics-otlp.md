@@ -6,7 +6,8 @@ audit collector, and policy authorization result. It emits only observed
 tool-call lifecycle callbacks (with outcomes only where supported) through
 customer OTLP/gRPC or separately opted-in first-party OTLP/HTTP JSON; it does
 not create or modify audit rows. The hook integration supports Claude Code,
-Codex, and OpenCode projections.
+Codex, and OpenCode projections; the local socket relay additionally accepts
+Pi's bounded tool-completion projection.
 It constructs a customer log-only exporter only when
 `KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set. First-party delivery is handled by the
 runtime daemon and requires fresh daemon-cached control-plane eligibility; it
@@ -52,7 +53,7 @@ The exact service profile is `kei-observability` commit `d078c7e`:
 - Resource: `service.name=kei-connector-runtime`, `service.namespace=kei`.
 - Scope: `kei-connector-runtime/diagnostics`.
 - Body: `<harness>.tool_execution_end`, where `harness` is exactly
-  `claude-code`, `codex`, or `opencode`.
+  `claude-code`, `codex`, `opencode`, or `pi`.
 - Attributes: `event.name=tool_execution_end`, `kei.harness.name`, bounded
   `kei.tool.name`, and `operation.outcome`.
 - Claude Code: observed `PostToolUse` maps to success (INFO/9); observed
@@ -62,6 +63,12 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   success-only; a missing post is not failure or denial.
 - OpenCode: observed `tool.execute.after` (`phase=post`) maps to unknown
   (INFO/9); the callback does not establish success or failure.
+- Pi: observed `tool_execution_end` maps its explicit `isError` boolean to
+  success or error; absent/unknown `isError` maps to unknown. Error outcomes
+  use only `error.category=tool_execution` and
+  `error.code=execution_failed`. The Pi relay accepts no start events, policy
+  events, duration, session identifiers, result-derived fields, or arbitrary
+  attributes.
 - Unsupported/missing events and permission callbacks emit nothing. No
   synthetic policy decisions, prompts, args, results, paths, raw errors, spans,
   or OTel trace IDs are sent. Duration and hook session identity are omitted
