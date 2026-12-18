@@ -19,6 +19,7 @@ import (
 type nativeOAuthBridge struct {
 	mu        sync.Mutex
 	provider  string
+	failure   string
 	expires   []time.Time // of each answer; the last one repeats
 	answers   int
 	connector int
@@ -34,6 +35,10 @@ func (b *nativeOAuthBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("X-Kei-Subject-Token") != "owner-subject-token" {
 		http.Error(w, "unauthenticated", http.StatusUnauthorized)
+		return
+	}
+	if b.failure != "" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{map[string]any{"provider": b.provider, "reason": b.failure}}})
 		return
 	}
 	i := min(b.answers, len(b.expires)-1)
@@ -57,6 +62,9 @@ func TestTokenlessOwnerReleasesANativePerUserCredential(t *testing.T) {
 		permitConnector  string
 		noIdentity       bool
 		bridgeProvider   string
+		failure          string
+		reasonContains   []string
+		reasonOmit       string
 		expires          []time.Time
 		decision, reason string
 		token            string
@@ -64,10 +72,13 @@ func TestTokenlessOwnerReleasesANativePerUserCredential(t *testing.T) {
 		{name: "held token", expires: []time.Time{valid}, decision: "allow", token: "gmail-token-1"},
 		{name: "expired token is renewed", expires: []time.Time{past, valid}, decision: "allow", token: "gmail-token-2"},
 		{name: "expired token that is not renewed", expires: []time.Time{past}, decision: "deny", reason: "credential_provider_unavailable"},
+		{name: "unknown failure", failure: "NEW_FAILURE", expires: []time.Time{valid}, decision: "deny", reason: "credential_release_failed", reasonContains: []string{"NEW_FAILURE"}},
+		{name: "untrusted failure text", failure: "secret response body", expires: []time.Time{valid}, decision: "deny", reason: "credential_release_failed", reasonOmit: "secret response body"},
+		{name: "not connected", failure: "NOT_CONNECTED", expires: []time.Time{valid}, decision: "deny", reason: "credential_not_connected"},
 		{name: "another provider's token", bridgeProvider: "google_drive", expires: []time.Time{valid}, decision: "deny", reason: "credential_not_connected"},
 		{name: "permit without the connector", permitConnector: "-", expires: []time.Time{valid}, decision: "deny", reason: "connector_not_named"},
 		{name: "permit for another connector", permitConnector: "conn-other", expires: []time.Time{valid}, decision: "deny", reason: "no_matching_policy"},
-		{name: "owner without a linked identity", noIdentity: true, expires: []time.Time{valid}, decision: "deny", reason: "no_session"},
+		{name: "owner without a linked identity", noIdentity: true, expires: []time.Time{valid}, decision: "deny", reason: "no_session", reasonContains: []string{"owner connections", "linked", "kei bot connections enable"}},
 		{name: "shared connector never gets the user's token", accountModel: "shared", expires: []time.Time{valid}, decision: "deny", reason: "credential_not_connected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +115,7 @@ func TestTokenlessOwnerReleasesANativePerUserCredential(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			bridge := &nativeOAuthBridge{provider: "gmail", expires: tc.expires}
+			bridge := &nativeOAuthBridge{provider: "gmail", expires: tc.expires, failure: tc.failure}
 			if tc.bridgeProvider != "" {
 				bridge.provider = tc.bridgeProvider
 			}
@@ -136,6 +147,14 @@ func TestTokenlessOwnerReleasesANativePerUserCredential(t *testing.T) {
 			}
 			if got.Decision != tc.decision || got.ReasonCode != tc.reason {
 				t.Fatalf("release = %s/%s, want %s/%s", got.Decision, got.ReasonCode, tc.decision, tc.reason)
+			}
+			for _, want := range tc.reasonContains {
+				if !strings.Contains(got.Reason, want) || !strings.Contains(audit.String(), want) {
+					t.Errorf("reason = %q, audit = %s; want both to contain %q", got.Reason, audit.String(), want)
+				}
+			}
+			if tc.reasonOmit != "" && (strings.Contains(got.Reason, tc.reasonOmit) || strings.Contains(audit.String(), tc.reasonOmit)) {
+				t.Error("untrusted failure text leaked into the response or audit")
 			}
 			if strings.Contains(audit.String(), "gmail-token") {
 				t.Error("the audit record carries the token")

@@ -528,7 +528,13 @@ for audit attribution and never affects authorization. The request is
 `kei.credential-release-request/v1` (the session in `X-Kei-Session`); the answer is
 `kei.credential-release-response/v1` — `decision`, the `credential` value
 with its `expires_at`, or a typed `reason_code` and no credential, never a
-fallback. On an allow, `credential.resource` is the credential's actual
+fallback. An unrecognized credential-service failure returns
+`credential_release_failed`; its structured reason identifier appears in the
+deny reason and audit record. Unstructured failure text is omitted. For an
+owner session with no linked subject token, `no_session` indicates that the
+owner identity may be unlinked or owner connections may be off. Link the owner
+identity or run `kei bot connections enable` to enable owner connections.
+On an allow, `credential.resource` is the credential's actual
 connector audience (as returned by the credential service), not the policy
 target supplied in the request. Audit events use
 `invoking_subject=user:<id>` (or the typed session principal) and may carry the
