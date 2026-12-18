@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -498,7 +499,77 @@ func TestClaudeDecisionsCloseCarriesPendingTool(t *testing.T) {
 	if closing.ArgsDigest != pre.ArgsDigest {
 		t.Fatalf("closing args_digest = %q, want the pending call's %q", closing.ArgsDigest, pre.ArgsDigest)
 	}
-	if closing.ArgsCiphertext != "" || closing.Argv0 != "" {
-		t.Fatalf("closing record carries the Stop event's args: ciphertext=%q argv0=%q", closing.ArgsCiphertext, closing.Argv0)
+	if closing.ArgsCiphertext != "" {
+		t.Fatalf("closing record carries the Stop event's args: ciphertext=%q", closing.ArgsCiphertext)
+	}
+}
+
+// TestClaudeClosingDenyNamesTheCommand reproduces E2E E1b (2026-12-18): a
+// settings permissions.deny rule refused a subagent's shell call. Claude Code
+// sends no PermissionDenied, PostToolUse or PostToolUseFailure for it, so a
+// later event that has no tool_input closes the call. The deny must still name
+// the command's executable and directory, as the pre record does, and not the
+// closing event's.
+func TestClaudeClosingDenyNamesTheCommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	event := func(fields map[string]any) string {
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	shell := func(name string) string {
+		return event(map[string]any{"hook_event_name": name, "session_id": "s1", "tool_use_id": "tu1", "cwd": filepath.Join(home, "work"),
+			"tool_name": "Bash", "tool_input": map[string]any{"command": "echo private-marker"}, "agent_id": "sub-1", "agent_type": "general-purpose"})
+	}
+	closer := func(name string) string {
+		return event(map[string]any{"hook_event_name": name, "session_id": "s1", "cwd": filepath.Join(home, "elsewhere")})
+	}
+	for name, tc := range map[string]struct {
+		events          []string
+		phase, decision string
+	}{
+		"closed by Stop":              {[]string{shell("PreToolUse"), closer("Stop")}, "decision", "deny"},
+		"closed by SessionEnd":        {[]string{shell("PreToolUse"), closer("SessionEnd")}, "decision", "deny"},
+		"asked, closed by SessionEnd": {[]string{shell("PreToolUse"), shell("PermissionRequest"), closer("SessionEnd")}, "permission_reply", "denied"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var records []permissionEvent
+			stateDir := t.TempDir()
+			cfg := Config{RuntimeStateDir: stateDir, AppendAudit: func(record []byte) error {
+				var ev permissionEvent
+				if err := json.Unmarshal(record, &ev); err != nil {
+					return err
+				}
+				records = append(records, ev)
+				return nil
+			}}
+			for i, ev := range tc.events {
+				if code := ReportPermissions([]string{"claude", "--harness", "h-test"}, strings.NewReader(ev), &bytes.Buffer{}, cfg); code != 0 {
+					t.Fatalf("exit = %d for %s", code, ev)
+				}
+				if i == 0 {
+					state, err := os.ReadFile(filepath.Join(stateDir, claudeDecisionFile))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(state, []byte("private-marker")) {
+						t.Fatalf("state file holds the command's arguments: %s", state)
+					}
+				}
+			}
+			closing := records[len(records)-1]
+			if closing.Phase != tc.phase || closing.NativeDecision != tc.decision || closing.ToolUseID != "tu1" || closing.AgentID != "sub-1" {
+				t.Fatalf("closing record = %+v", closing)
+			}
+			if closing.Argv0 != "echo" {
+				t.Errorf("closing argv0 = %q, want echo", closing.Argv0)
+			}
+			if want := []string{"shell:echo", "cwd:~/work"}; !slices.Equal(closing.ResourcesTouched, want) {
+				t.Errorf("closing resources_touched = %v, want %v", closing.ResourcesTouched, want)
+			}
+		})
 	}
 }
