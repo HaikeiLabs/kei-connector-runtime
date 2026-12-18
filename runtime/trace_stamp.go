@@ -96,15 +96,17 @@ func (s *TraceStamper) stampBatch(b *parsedBatch) {
 			continue
 		}
 		e := &b.decisions[ref.i]
+		sdkRun := e.Trace // the SDK's run from the socket, without a trace session
 		e.Trace, e.SessionRef = nil, ""
 		if !active {
 			continue
 		}
 		// A decision record comes from the socket: an SDK or custom session
-		// known by its ks_ token, at its root run.
+		// known by its ks_ token, at the run the SDK reported or else at its
+		// root run.
 		if ks := b.decisionKS[ref.i]; ks != "" {
 			if tr, sessionRef, ok := s.stamp(sessionid.Request{KSToken: ks}, traceref.LinkageNone, subagentRun{}); ok {
-				e.Trace, e.SessionRef = tr, sessionRef
+				e.Trace, e.SessionRef = withSDKRun(tr, sdkRun), sessionRef
 			}
 		}
 	}

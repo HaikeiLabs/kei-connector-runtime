@@ -86,6 +86,21 @@ Pi's built-in filesystem tools open paths by name, this is not an atomic
 check-and-open guarantee against a concurrent process that can mutate those
 directories; use OS-level isolation when that threat is in scope.
 
+A request may carry the SDK's own agent run in `trace`, so a delegated
+subagent's calls join its parent in the audit trail (ADR-054):
+
+```json
+{"trace": {"agent_run_id": "<uuidv7>", "parent_agent_run_id": "<uuidv7>", "linkage": "sdk"}}
+```
+
+A root run sends `agent_run_id` with `linkage` `none` and no parent. IDs are
+lowercase UUIDv7; anything else answers `400 invalid_request` naming the field.
+The runtime adds the trace session itself, so a `trace_session_id` in the
+request is refused. `trace` is optional, is never a policy input, and is sent
+only to a catalog that advertises `trace_ref_v1`. A request without it is
+recorded at the session's root run. `POST /v1/credentials:release` accepts the
+same object.
+
 A trusted `harness_executor` may instead request an exact-target decision by
 including `connector: {connector_id, capability}` and a non-empty `resource`
 alongside `tool`. The runtime verifies the connector and capability against
