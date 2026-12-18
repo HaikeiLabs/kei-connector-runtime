@@ -29,6 +29,11 @@ type pendingCall struct {
 	// never stored. Both are dropped once the call is decided (decide).
 	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
+	// Argv0 and ResourcesTouched are the pre record's: the shell executable
+	// and home-relative directory, never arguments. The closing record
+	// repeats them; dropped once the call is decided.
+	Argv0            string   `json:"argv0,omitempty"`
+	ResourcesTouched []string `json:"resources_touched,omitempty"`
 	// AgentID and AgentType name the subagent that made the call, so a
 	// record that a later main-agent event (Stop) closes still names it.
 	AgentID   string    `json:"agent_id,omitempty"`
@@ -40,10 +45,12 @@ type pendingCall struct {
 }
 
 // decide marks the call decided. No later record is built from it, and the
-// state file is rewritten on every hook call, so its ciphertext goes.
+// state file is rewritten on every hook call, so its ciphertext and command
+// description go.
 func (pc *pendingCall) decide() {
 	pc.Decided = true
 	pc.ArgsCiphertext, pc.RecipientKeyIDs = "", nil
+	pc.Argv0, pc.ResourcesTouched = "", nil
 }
 
 type claudeSessionCalls struct {
@@ -467,15 +474,17 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 	if store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir); err == nil {
 		closeStaleSessions(store, ctx, cfg)
 		_ = store.Add(in.SessionID, pendingCall{
-			ToolUseID:       in.ToolUseID,
-			ToolName:        ctx.tool,
-			ArgsDigest:      ctx.argsDigest,
-			DigestKeyID:     ctx.digestKeyID,
-			ArgsCiphertext:  ctx.argsCiphertext,
-			RecipientKeyIDs: ctx.recipientKeyIDs,
-			AgentID:         ctx.agentID,
-			AgentType:       ctx.agentType,
-			CreatedAt:       time.Now().UTC(),
+			ToolUseID:        in.ToolUseID,
+			ToolName:         ctx.tool,
+			ArgsDigest:       ctx.argsDigest,
+			DigestKeyID:      ctx.digestKeyID,
+			ArgsCiphertext:   ctx.argsCiphertext,
+			RecipientKeyIDs:  ctx.recipientKeyIDs,
+			Argv0:            ctx.argv0,
+			ResourcesTouched: ctx.resourcesTouched,
+			AgentID:          ctx.agentID,
+			AgentType:        ctx.agentType,
+			CreatedAt:        time.Now().UTC(),
 		})
 	}
 	writeEvent(ctx, "pre", "unknown", in.ToolUseID, false, cfg)
@@ -611,14 +620,14 @@ func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claud
 
 // pendingCallContext describes a call closed by a later event (Stop,
 // SessionEnd, or a stale-session sweep). That event carries no tool_name or
-// tool_input of its own, so the tool, args digest and ciphertext come from the
-// stored call; the closing event's argv0 describes nothing and is dropped.
+// tool_input of its own, so the tool, args digest, ciphertext, argv0 and
+// resources come from the stored call.
 func pendingCallContext(ctx claudeEventContext, pc pendingCall) claudeEventContext {
 	ctx.tool = pc.ToolName
 	ctx.argsDigest = pc.ArgsDigest
 	ctx.digestKeyID = pc.DigestKeyID
 	ctx.agentID, ctx.agentType = pc.AgentID, pc.AgentType
-	ctx.argv0 = ""
+	ctx.argv0, ctx.resourcesTouched = pc.Argv0, pc.ResourcesTouched
 	ctx.argsCiphertext = pc.ArgsCiphertext
 	ctx.recipientKeyIDs = pc.RecipientKeyIDs
 	return ctx
