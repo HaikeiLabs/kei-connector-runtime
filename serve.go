@@ -95,6 +95,9 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		return 1
 	}
 	defer local.Close()
+	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
+	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
+	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)
 	var firstPartyDiagnostics *diagnostics.FirstPartyExporter
 	if !cfg.usesPlaceholder() {
 		firstPartyDiagnostics = diagnostics.NewFirstParty(local.FirstPartyDiagnosticsEnabled, os.Getenv(diagnostics.FirstPartyDisabledEnv), cfg.RuntimeToken)

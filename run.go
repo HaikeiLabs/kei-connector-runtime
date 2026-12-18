@@ -73,7 +73,7 @@ func Main(buildVersion string, args []string) int {
 	// by bare flags) does, with its own exit codes.
 	switch {
 	case os.Getenv(runtimetoken.SourceEnv) == "", strings.HasPrefix(args[0], "-"),
-		args[0] == "authorize", args[0] == "status", args[0] == "version", args[0] == "help":
+		args[0] == "authorize", args[0] == "status", args[0] == "telemetry", args[0] == "version", args[0] == "help":
 	default:
 		if err := configFromEnv().Validate(); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: invalid configuration with %s set: %v\n", runtimetoken.SourceEnv, err)
@@ -104,6 +104,8 @@ func Main(buildVersion string, args []string) int {
 		code = runServe(args[1:])
 	} else if args[0] == "status" {
 		code = daemonstatus.Run(args[1:], os.Stdout, os.Stderr)
+	} else if args[0] == "telemetry" {
+		code = daemonstatus.RunTelemetry(args[1:], os.Stdout, os.Stderr)
 	} else if args[0] == "policy" {
 		code = runPolicy(args[1:])
 	} else if args[0] == "version" || args[0] == "-v" || args[0] == "--version" {
@@ -247,6 +249,7 @@ Usage:
 Commands:
   serve        run the local daemon: sessions, policy decisions, model profiles, audit
   status       report local daemon availability and readiness (read-only)
+  telemetry    report first-party diagnostics eligibility and delivery (read-only)
   runtime      check the installation credential (bootstrap) or report liveness (heartbeat)
   policy sync [--force]  fetch, validate and persist the installation's policy bundle; --force requests fresh issuance
   policy show  print the persisted policy bundle's version and enforcement state

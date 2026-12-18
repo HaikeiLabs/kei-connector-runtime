@@ -85,6 +85,23 @@ required audit behavior. Customer delivery's existing 100 ms shutdown
 deadline, audit spool/collector, decision inference, and flush mapping remain
 unchanged.
 
+## Local delivery status
+
+Run `kei-proxy telemetry` (or `kei-proxy telemetry --json`) to read the daemon's
+first-party eligibility and delivery state. The command uses only the owner-only
+Unix socket; it does not read the runtime credential, contact the control plane,
+or generate an event. The response contains the cached eligibility state and
+refresh time, local opt-out and credential-availability flags, valid callbacks
+received by the daemon, and bounded queue/attempt/accept/failure counters and
+timestamps since daemon startup. It never includes event attributes, event
+names, credentials, raw errors, or response bodies. A successful HTTP response
+is counted as accepted only after the ingest service's Loki write succeeds.
+
+A zero `records_received` count means no valid callback reached the daemon since
+startup. It cannot distinguish no observed tool completions from a producer that
+failed to reach the socket; the CLI does not synthesize a probe event. Counters
+are process-local and reset when the daemon restarts.
+
 ## Customer enablement and destination
 
 No customer endpoint means no customer exporter setup or connection. The exporter

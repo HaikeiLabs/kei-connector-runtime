@@ -105,6 +105,12 @@ from the session (--session, default $KEI_SESSION_ID) and starts the child.
 Discover tools from every installed harness kind and sync their metadata to
 Kei.
 `,
+	"telemetry": `Usage: kei-proxy telemetry [--json]
+
+Read the daemon's first-party event eligibility and delivery status over the
+owner-only Unix socket. This command sends no event and does not read the
+runtime credential.
+`,
 }
 
 // flagUsage gives a flag set a usage line in the same shape as commandHelp.

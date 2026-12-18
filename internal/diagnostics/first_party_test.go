@@ -24,13 +24,44 @@ func (f diagnosticTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 
 // No worker: deterministic queue/drop and transport tests without live traffic.
 func testFirstParty(transport diagnosticTransport) *FirstPartyExporter {
-	return &FirstPartyExporter{client: &http.Client{Transport: transport, Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token: "installation-secret-canary", eligible: func() bool { return true }, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{})}
+	return &FirstPartyExporter{client: &http.Client{Transport: transport, Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token: "installation-secret-canary", eligible: func() bool { return true }, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{}), delivery: newFirstPartyDeliveryStats()}
 }
 func completion() ToolOutcome {
 	return ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}
 }
 func response(status int) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("raw-error-canary"))}
+}
+
+func TestFirstPartyDeliveryStatusIsBoundedAndContentFree(t *testing.T) {
+	e := testFirstParty(func(*http.Request) (*http.Response, error) { return response(http.StatusCreated), nil })
+	if !e.RecordToolOutcomeLog(completion()) {
+		t.Fatal("completion was not queued")
+	}
+	e.sendBatch(context.Background(), <-e.queue)
+	status := e.DeliveryStatus()
+	if status.RecordsQueued != 1 || status.RecordsAccepted != 1 || status.Attempts != 1 || status.LastResult != "accepted" || status.LastHTTPStatus != http.StatusCreated || status.LastSuccessAt == nil {
+		t.Fatalf("delivery status = %+v", status)
+	}
+	encoded, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"installation-secret-canary", "raw-error-canary", "shell", "args", "path"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("status leaked %q: %s", forbidden, encoded)
+		}
+	}
+
+	failed := testFirstParty(func(*http.Request) (*http.Response, error) { return response(http.StatusServiceUnavailable), nil })
+	if !failed.RecordToolOutcomeLog(completion()) {
+		t.Fatal("completion was not queued for failed delivery")
+	}
+	failed.sendBatch(context.Background(), <-failed.queue)
+	failureStatus := failed.DeliveryStatus()
+	if failureStatus.RecordsFailed != 1 || failureStatus.LastResult != "http_error" || failureStatus.LastHTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("failed delivery status = %+v", failureStatus)
+	}
 }
 
 func TestFirstPartyEligibilityAndLocalOptOut(t *testing.T) {
