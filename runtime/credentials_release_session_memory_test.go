@@ -26,18 +26,16 @@ func TestCredentialsReleaseSharedOpaqueRefFromSessionMemory(t *testing.T) {
 	rig.store.mu.Unlock()
 
 	body := fmt.Sprintf(`{"schema":"kei.credential-release-request/v1","tool":"pg_query","connector":{"connector_id":"%s","capability":"query.run"},"resource":"%s"}`, pgConnectorID, pgResource)
+	// The store counts a read before it sleeps, so the count alone shows that no
+	// release waited on the store. A time limit here fails on a busy CI runner.
 	for i := range 5 {
-		start := time.Now()
 		rec := sessionRequest(rig.h, http.MethodPost, "/v1/credentials:release", session, body)
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-			t.Fatalf("release %d took %s, want under 50ms from memory", i, elapsed)
+		if got := rig.store.readCount(); got != 1 {
+			t.Fatalf("release %d read the store: %d reads, want only the prefetch", i, got)
 		}
 		if rec.Code != http.StatusOK || !containsAll(rec.Body.String(), `"decision":"allow"`, pgDSN) {
 			t.Fatalf("release %d: status %d, allow with the DSN: %v", i, rec.Code, containsAll(rec.Body.String(), `"decision":"allow"`, pgDSN))
 		}
-	}
-	if got := rig.store.readCount(); got != 1 {
-		t.Fatalf("steady-state releases read the store: %d reads after the prefetch", got-1)
 	}
 	if !containsAll(rig.auditText(), `"decision":"allow"`, `"credential_kind":"secret_store"`) {
 		t.Fatal("the release audit row changed: want an allow with credential_kind secret_store")
