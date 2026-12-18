@@ -1066,7 +1066,9 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		l.prefetchSharedSecrets(r.Context(), id)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, ServicePrincipalID: principal.ServicePrincipalID, SubjectType: "service_principal", CredentialStatus: credentialStatus, IdleTTLSeconds: l.idleTTLSeconds()})
+		resp := l.newSessionResponse(id, selectedAgentID)
+		resp.ServicePrincipalID, resp.SubjectType, resp.CredentialStatus = principal.ServicePrincipalID, "service_principal", credentialStatus
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 	if req.UserID != "" || req.Email != "" || req.Status != "" || len(req.Enrollment) > 0 {
@@ -1118,10 +1120,9 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 	l.prefetchSharedSecrets(r.Context(), id)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(socketSessionResponse{
-		Schema: sessionSchemaV2, SessionID: id, AgentID: selectedAgentID, UserID: sub.UserID, Status: string(sub.Status),
-		IdleTTLSeconds: l.idleTTLSeconds(), CredentialStatus: credentialStatus,
-	})
+	resp := l.newSessionResponse(id, selectedAgentID)
+	resp.UserID, resp.Status, resp.CredentialStatus = sub.UserID, string(sub.Status), credentialStatus
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (l *LocalPDP) resolveSessionAgent(requested string) (string, bool) {
@@ -1163,6 +1164,22 @@ type socketSessionResponse struct {
 	Status             string `json:"status,omitempty"`
 	IdleTTLSeconds     int64  `json:"idle_ttl_seconds,omitempty"`
 	CredentialStatus   string `json:"credential_status,omitempty"`
+	// Features names what this runtime's socket accepts beyond the base
+	// request schemas. Socket requests are decoded strictly, so an SDK sends
+	// an optional field only when its feature is listed here.
+	Features []string `json:"features"`
+}
+
+// sessionFeatureTraceV1: POST /v1/authorize and /v1/credentials:release
+// accept the optional trace object (socketTrace).
+const sessionFeatureTraceV1 = "trace_v1"
+
+// newSessionResponse is the part every response with a session object shares.
+func (l *LocalPDP) newSessionResponse(id, agentID string) socketSessionResponse {
+	return socketSessionResponse{
+		Schema: sessionSchemaV2, SessionID: id, AgentID: agentID, IdleTTLSeconds: l.idleTTLSeconds(),
+		Features: []string{sessionFeatureTraceV1},
+	}
 }
 
 func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
@@ -1172,7 +1189,7 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		writeRuntimeError(w, http.StatusNotFound, string(pdp.ReasonSessionNotFound), "the session does not exist or has ended")
 		return
 	}
-	resp := socketSessionResponse{Schema: sessionSchemaV2, SessionID: id, AgentID: subject.AgentID, IdleTTLSeconds: l.idleTTLSeconds()}
+	resp := l.newSessionResponse(id, subject.AgentID)
 	if status, ok := l.sessionCredentialStatuses.Load(id); ok {
 		resp.CredentialStatus = status.(string)
 	}

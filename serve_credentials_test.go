@@ -293,7 +293,7 @@ func TestServeNoSocketRouteReturnsCredential(t *testing.T) {
 		t.Fatalf("GET /v1/session body %q: %v", body, err)
 	}
 	for key := range session {
-		if key != "schema" && key != "user_id" && key != "status" && key != "session_id" && key != "idle_ttl_seconds" && key != "credential_status" {
+		if key != "schema" && key != "user_id" && key != "status" && key != "session_id" && key != "idle_ttl_seconds" && key != "credential_status" && key != "features" {
 			t.Errorf("GET /v1/session has field %q", key)
 		}
 	}

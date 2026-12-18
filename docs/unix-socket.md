@@ -99,7 +99,8 @@ The runtime adds the trace session itself, so a `trace_session_id` in the
 request is refused. `trace` is optional, is never a policy input, and is sent
 only to a catalog that advertises `trace_ref_v1`. A request without it is
 recorded at the session's root run. `POST /v1/credentials:release` accepts the
-same object.
+same object. Send `trace` only when the session response lists `trace_v1` in
+`features`; older runtimes refuse the request.
 
 A trusted `harness_executor` may instead request an exact-target decision by
 including `connector: {connector_id, capability}` and a non-empty `resource`
@@ -339,11 +340,16 @@ its own connector credentials, and nothing it holds is visible to another.
   Both forms answer `201`:
 
   ```json
-  {"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800}
+  {"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","user_id":"u-…","status":"linked","idle_ttl_seconds":1800,"features":["trace_v1"]}
   ```
 
   A principal session response identifies the typed subject without labeling it
-  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800}`.
+  as a user: `{"schema":"kei.session/v2","session_id":"ks_…","agent_id":"agent-…","subject_type":"service_principal","service_principal_id":"<id>","idle_ttl_seconds":1800,"features":["trace_v1"]}`.
+  `features` lists optional request fields this runtime accepts; `GET /v1/session`
+  returns it too. `trace_v1` means `POST /v1/authorize` and
+  `POST /v1/credentials:release` accept `trace`. Requests are decoded strictly,
+  so send an optional field only when its feature is listed: a runtime without
+  `features` answers `400` to a request with `trace`. Ignore unknown features.
   `session_id` is opaque and unguessable (`ks_` + 32 random bytes,
   base64url), held in daemon memory only.
 - **Use:** send `X-Kei-Session: <session_id>` on `POST /v1/authorize`,
