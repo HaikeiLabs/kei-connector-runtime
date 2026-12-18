@@ -146,7 +146,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// features are the catalog's advertised contract features, from whoami
 	// and every heartbeat; new audit fields are sent only when advertised.
 	var features keiruntime.CatalogFeatures
-	sessions := openServeSessionMap(cfg)
+	sessions := openSessionMap(cfg)
 	if sessions != nil {
 		// Deferred before the supervisor waits, so it runs after the
 		// collector's final flush.
@@ -283,10 +283,12 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 // last-use times; mints are written as they happen.
 const sessionMapSaveInterval = 5 * time.Minute
 
-// openServeSessionMap opens the daemon's trace session map,
-// <state>/sessions.json (ADR-054 §2). Without a state directory, or if the
-// map cannot be opened, the daemon runs without trace stamping.
-func openServeSessionMap(cfg Config) *sessionid.Resolver {
+// openSessionMap opens the trace session map of the state directory,
+// <state>/sessions.json (ADR-054 §2). Only the process that claimed the
+// directory (serve or runtime heartbeat) may open it. Without a state
+// directory, or if the map cannot be opened, the process runs without trace
+// stamping.
+func openSessionMap(cfg Config) *sessionid.Resolver {
 	if cfg.RuntimeStateDir == "" {
 		return nil
 	}

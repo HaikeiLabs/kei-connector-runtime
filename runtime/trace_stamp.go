@@ -10,7 +10,8 @@ import (
 
 // TraceStamper stamps "trace" (a TraceRef) and "session_ref" on decision and
 // harness_tool records as the collector ships them (ADR-054 §2, §4). The
-// daemon's sessionid.Resolver is the single writer of trace_session_id;
+// sessionid.Resolver of the process that owns the state directory (serve or
+// runtime heartbeat) is the directory's single writer of trace_session_id;
 // hooks and the socket only spool native IDs and the ks_ session.
 //
 // Nothing is stamped unless the catalog advertises trace_ref_v1, and the
@@ -29,7 +30,7 @@ func NewTraceStamper(sessions *sessionid.Resolver, features FeatureSource) *Trac
 }
 
 // EnableTraceStamping makes c stamp trace on the records it ships. Only the
-// serve daemon calls it: it owns the session map.
+// process that claimed the state directory calls it: it owns the session map.
 func (c *Collector) EnableTraceStamping(s *TraceStamper) { c.trace = s }
 
 func (s *TraceStamper) active() bool {

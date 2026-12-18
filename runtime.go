@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/crypto"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/synckey"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
@@ -151,7 +153,7 @@ func runRuntimeHeartbeat(ctx context.Context, args []string, stdin io.Reader, st
 	loop.Report = HeartbeatReport{RuntimeVersion: version}
 	loop.Warn = stderr
 	loop.PolicyBundle = func() *policybundlehealth.Health { return currentPolicyBundleHealth(cfg, identity) }
-	stopCollector := keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout)
+	stopCollector := startHeartbeatCollector(ctx, cfg, stateDir, identity, loop)
 	defer stopCollector()
 	whoami := func() (*keiruntime.Identity, error) {
 		return identityFromRoot(identity), nil
@@ -224,7 +226,7 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 	loop.PolicyBundle = func() *policybundlehealth.Health { return currentPolicyBundleHealth(cfg, identity) }
 	events.Identity(toHeartbeatIdentity(identity), version)
 	// The first beat is sent at once and stands in for bootstrap's heartbeat.
-	stopCollector := keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout)
+	stopCollector := startHeartbeatCollector(ctx, cfg, stateDir, identity, loop)
 	defer stopCollector()
 	whoami := func() (*keiruntime.Identity, error) {
 		return identityFromRoot(identity), nil
@@ -285,6 +287,44 @@ func (d heartbeatStateDir) refresherOptions() []keiruntime.RefresherOption {
 		return nil
 	}
 	return []keiruntime.RefresherOption{keiruntime.WithClaimedStateDir()}
+}
+
+// startHeartbeatCollector starts the audit collector of `runtime heartbeat`,
+// which stamps trace on the records it ships (ADR-054). Claude Code hooks
+// spool into this process's state directory, so no serve daemon ever sees
+// them. The session map lives in the same directory and is opened only when
+// this process claimed it, so each state directory has one writer of trace
+// session IDs. loop's responses keep the catalog's contract features current.
+// stop makes the final flush, then saves the map; call it before the state
+// directory is released.
+func startHeartbeatCollector(ctx context.Context, cfg Config, stateDir heartbeatStateDir, identity *RuntimeIdentity, loop *keiruntime.HeartbeatLoop) (stop func()) {
+	features := &keiruntime.CatalogFeatures{}
+	features.Set(identity.ContractFeatures)
+	loop.OnResponse = func(r *keiruntime.HeartbeatResponse) { features.Set(r.ContractFeatures) }
+
+	var sessions *sessionid.Resolver
+	if stateDir.claimed {
+		sessions = openSessionMap(cfg)
+	}
+	stopCollector := keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout,
+		keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, features)))
+	if sessions == nil {
+		return stopCollector
+	}
+	saveCtx, stopSaving := context.WithCancel(ctx)
+	saved := make(chan struct{})
+	go func() {
+		defer close(saved)
+		_ = saveSessionMap(sessions, sessionMapSaveInterval)(saveCtx)
+	}()
+	return func() {
+		stopCollector()
+		stopSaving()
+		<-saved
+		if err := sessions.Close(); err != nil {
+			slog.Warn("runtime_session_map_save_failed", "error", err)
+		}
+	}
 }
 
 // claimHeartbeatStateDir claims the state directory before `runtime

@@ -44,12 +44,12 @@ func TestServeHeartbeatRecordsContractFeatures(t *testing.T) {
 	<-done
 }
 
-func TestOpenServeSessionMap(t *testing.T) {
-	if r := openServeSessionMap(Config{SessionMapTTL: time.Hour}); r != nil {
-		t.Fatal("a daemon without a state directory opened a session map")
+func TestOpenSessionMap(t *testing.T) {
+	if r := openSessionMap(Config{SessionMapTTL: time.Hour}); r != nil {
+		t.Fatal("a process without a state directory opened a session map")
 	}
 	dir := t.TempDir()
-	r := openServeSessionMap(Config{RuntimeStateDir: dir, SessionMapTTL: time.Hour})
+	r := openSessionMap(Config{RuntimeStateDir: dir, SessionMapTTL: time.Hour})
 	if r == nil {
 		t.Fatal("no session map with a state directory")
 	}
