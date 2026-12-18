@@ -10,18 +10,23 @@ import (
 )
 
 // BenchmarkClaudeHookReport is the work a `kei-proxy hook claude` process
-// does for one PreToolUse event: decode, digest, record the pending call,
-// and append to the private spool. It reports the per-call p50 and p99, since
+// does for one event: decode, digest, record (PreToolUse) or look up (post)
+// the pending call, and append to the private spool. It reports the per-call p50 and p99, since
 // the hook must never hold up the harness.
 func BenchmarkClaudeHookReport(b *testing.B) {
-	for _, tc := range []struct{ name, fixture string }{
-		{"root_pre", "05_PreToolUse_read.json"},
-		{"subagent_pre", "07_PreToolUse_read_subagent.json"},
+	for _, tc := range []struct{ name, fixture, payload string }{
+		{name: "root_pre", fixture: "05_PreToolUse_read.json"},
+		{name: "subagent_pre", fixture: "07_PreToolUse_read_subagent.json"},
+		{name: "root_post", fixture: "06_PostToolUse_read.json"},
+		{name: "root_post_failure", payload: `{"session_id":"s-bench","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"npm test"},"tool_use_id":"toolu_bench","error":"Exit code 1\nError: Cannot find module 'express'","is_interrupt":false,"duration_ms":4187}`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			payload, err := os.ReadFile(filepath.Join("testdata", "claude_subagent", tc.fixture))
-			if err != nil {
-				b.Fatal(err)
+			payload := []byte(tc.payload)
+			if tc.fixture != "" {
+				var err error
+				if payload, err = os.ReadFile(filepath.Join("testdata", "claude_subagent", tc.fixture)); err != nil {
+					b.Fatal(err)
+				}
 			}
 			stateDir := b.TempDir()
 			cfg := Config{RuntimeStateDir: stateDir, AppendAudit: SpoolAppender("", stateDir, 0)}

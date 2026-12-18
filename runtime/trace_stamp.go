@@ -85,7 +85,10 @@ func (s *TraceStamper) stamp(req sessionid.Request, linkage traceref.Linkage, su
 
 // stampBatch stamps b's decision and harness_tool records in spool order,
 // or, when stamping is off, clears any trace fields so they are never sent.
+// It stamps the outcome fields first, gated on outcome_v1 on its own
+// (stampOutcomes).
 func (s *TraceStamper) stampBatch(b *parsedBatch) {
+	s.stampOutcomes(b)
 	active := s.active()
 	for _, ref := range b.order {
 		if ref.harness {

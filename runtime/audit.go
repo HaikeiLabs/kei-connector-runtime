@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/outcome"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
 
@@ -95,6 +96,15 @@ type DecisionEvent struct {
 	// session (sessionid.KSRef), never the raw token.
 	Trace      *traceref.TraceRef `json:"trace,omitempty"`
 	SessionRef string             `json:"session_ref,omitempty"`
+	// Outcome, ErrorCategory, ErrorCode and DurationMs (ADR-054 I3) are set
+	// by the collector at flush time and sent only to a catalog that
+	// advertises outcome_v1; the collector clears them otherwise. A socket
+	// decision observes no completion, so only a deny gets an outcome
+	// (denied, policy).
+	Outcome       outcome.Outcome       `json:"outcome,omitempty"`
+	ErrorCategory outcome.ErrorCategory `json:"error_category,omitempty"`
+	ErrorCode     outcome.ErrorCode     `json:"error_code,omitempty"`
+	DurationMs    *int64                `json:"duration_ms,omitempty"`
 }
 
 func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
