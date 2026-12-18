@@ -74,6 +74,9 @@ type socketAuthorizeRequest struct {
 	// the plan denies with binding_stale when the pinned version is not the
 	// bundle's. Agentware runners send it from the tool manifest.
 	BindingVersion string `json:"binding_version,omitempty"`
+	// Trace is the SDK's agent run for the audit trail (ADR-054 I8). It is
+	// never a policy input.
+	Trace *socketTrace `json:"trace,omitempty"`
 }
 
 type socketAuthorizeConnector struct {
@@ -197,6 +200,9 @@ type socketDecisionEvent struct {
 	// ArgsCiphertext and RecipientKeyIDs: see DecisionEvent.
 	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
+	// Trace is the SDK's run, spooled for the collector, which adds the trace
+	// session or, for a catalog without trace_ref_v1, removes it.
+	Trace *socketTrace `json:"trace,omitempty"`
 }
 
 // ArgsEncrypter encrypts canonical args JSON to the organization's audit keys.
@@ -1227,6 +1233,10 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", "caller must be harness, origin (interactive or automation) and session_ref as short tokens")
 		return
 	}
+	if err := req.Trace.validate(); err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	sessionID := session.FromRequest(r)
 	d, auditTrustedAgent, unmatched, err := l.decideAuthorize(r.Context(), sessionID, req)
 	if err != nil {
@@ -1262,6 +1272,10 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 	var req socketAuthorizeRequest
 	if err := decodeSocketJSONLimit(w, r, &req, maxSocketPlanRequest); err != nil || req.Schema != credentialReleaseRequestSchema {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", "request must be a "+credentialReleaseRequestSchema+" object with no unknown fields")
+		return
+	}
+	if err := req.Trace.validate(); err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	derived := false
@@ -1640,6 +1654,7 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 	if c := req.Caller; c != nil {
 		e.CallerHarness, e.CallerOrigin, e.CallerSessionRef = c.Harness, c.Origin, c.SessionRef
 	}
+	e.Trace = req.Trace
 	if d.PolicyID != "" {
 		e.PolicyID = &d.PolicyID
 	}

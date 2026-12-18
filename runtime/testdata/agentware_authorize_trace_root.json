@@ -1,0 +1,11 @@
+{
+  "action": "execute",
+  "resource": "web_search",
+  "schema": "kei.authorize-request/v1",
+  "tool": "web_search",
+  "tool_args_digest": "42aab17b3472697e8d632ad3d281ffef28cd62195b660d7bd52d93acbbd23c9d",
+  "trace": {
+    "agent_run_id": "01a28a6d-3c65-704a-b8aa-639b7cdb5619",
+    "linkage": "none"
+  }
+}
