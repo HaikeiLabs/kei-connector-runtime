@@ -31,7 +31,21 @@ const (
 	traceDecisionNoSession = `{"span_id":"span-cli","invoked_at":"2026-12-17T12:00:04Z","invoking_subject":"user:u-1","delegation_depth":0,"agent_id":"agent-7","framework":"cli","tool_name":"web_search","resources_touched":[],"decision":"allow","bundle_state":"fresh"}`
 )
 
-var traceSpoolLines = []string{traceHarnessClaude, traceHarnessCodex, traceDecisionShare, traceDecisionSDK, traceDecisionNoSession}
+// Post-call hook records (ADR-054 I3): one per outcome row. The failed
+// record also carries a stray raw error field, which the hook never writes,
+// to prove the flush mappers cannot forward error text.
+const (
+	outcomeHarnessDeny    = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-deny","tool_use_id":"tu-o1","phase":"decision","tool":"shell","args_digest":"sha256:o1","native_decision":"deny","observed_at":"2026-12-17T12:00:05Z"}`
+	outcomeHarnessOK      = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-ok","tool_use_id":"tu-o2","phase":"post","tool":"shell","args_digest":"sha256:o2","native_decision":"executed","result":{"duration_ms":12},"observed_at":"2026-12-17T12:00:06Z"}`
+	outcomeHarnessExit    = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-exit","tool_use_id":"tu-o3","phase":"post","tool":"shell","args_digest":"sha256:o3","native_decision":"executed","failed":true,"error":"Exit code 2\nsecret-raw-error","result":{"exit_code":2,"duration_ms":40},"observed_at":"2026-12-17T12:00:07Z"}`
+	outcomeHarnessTimeout = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-timeout","tool_use_id":"tu-o4","phase":"post","tool":"shell","args_digest":"sha256:o4","native_decision":"executed","failed":true,"result":{"exit_code":143,"timed_out":true,"duration_ms":120000},"observed_at":"2026-12-17T12:00:08Z"}`
+	outcomeHarnessCancel  = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-cancel","tool_use_id":"tu-o5","phase":"post","tool":"shell","args_digest":"sha256:o5","native_decision":"executed","failed":true,"result":{"interrupted":true},"observed_at":"2026-12-17T12:00:09Z"}`
+	outcomeHarnessUnknown = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_session_id":"sess-out-unknown","tool_use_id":"tu-o6","phase":"post","tool":"shell","args_digest":"sha256:o6","native_decision":"executed","failed":true,"result":{},"observed_at":"2026-12-17T12:00:10Z"}`
+	outcomeHarnessOpen    = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"opencode","harness_session_id":"sess-out-open","tool_use_id":"tu-o7","phase":"post","tool":"shell","args_digest":"sha256:o7","native_decision":"executed","observed_at":"2026-12-17T12:00:11Z"}`
+)
+
+var traceSpoolLines = []string{traceHarnessClaude, traceHarnessCodex, traceDecisionShare, traceDecisionSDK, traceDecisionNoSession,
+	outcomeHarnessDeny, outcomeHarnessOK, outcomeHarnessExit, outcomeHarnessTimeout, outcomeHarnessCancel, outcomeHarnessUnknown, outcomeHarnessOpen}
 
 // Field sets an older catalog accepts (DisallowUnknownFields in its flush
 // handlers): the decision and harness audit records as they were before
@@ -48,6 +62,7 @@ var (
 		"harness_session_id", "tool_use_id", "observed_at", "caller_harness", "caller_session_ref")
 	ingestFields      = fieldSet("tool", "skill", "harness_kind", "observed_at")
 	traceRefV1Fields  = fieldSet("trace", "session_ref")
+	outcomeV1Fields   = fieldSet("outcome", "error_code", "error_category", "duration_ms")
 	ksRefPattern      = "ks:"
 	auditFlushPath    = "/api/v1/runtime/audit:flush"
 	ingestPath        = "/api/v1/runtime/harness-tool-events:batchCreate"
@@ -74,16 +89,15 @@ type strictCatalog struct {
 	bodies   [][]byte
 }
 
-func (c *strictCatalog) allowed(extra map[string]bool, base map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(base)+len(extra))
+func (c *strictCatalog) allowed(base map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(base)+len(traceRefV1Fields)+len(outcomeV1Fields))
 	for k := range base {
 		out[k] = true
 	}
 	for _, f := range c.features {
-		if f == FeatureTraceRefV1 {
-			for k := range extra {
-				out[k] = true
-			}
+		extra := map[string]map[string]bool{FeatureTraceRefV1: traceRefV1Fields, FeatureOutcomeV1: outcomeV1Fields}[f]
+		for k := range extra {
+			out[k] = true
 		}
 	}
 	return out
@@ -98,9 +112,9 @@ func (c *strictCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key, allowedFor := "records", func(rec map[string]json.RawMessage) map[string]bool {
 		if string(rec["event_class"]) == `"harness_tool"` {
-			return c.allowed(traceRefV1Fields, oldHarnessAuditFields)
+			return c.allowed(oldHarnessAuditFields)
 		}
-		return c.allowed(traceRefV1Fields, oldDecisionFields)
+		return c.allowed(oldDecisionFields)
 	}
 	if r.URL.Path == ingestPath {
 		key, allowedFor = "events", func(map[string]json.RawMessage) map[string]bool { return ingestFields }
@@ -212,7 +226,8 @@ func TestOldCatalogGetsNoNewFields(t *testing.T) {
 		t.Fatalf("old catalog stored %d audit records, want %d", len(catalog.audit), len(traceSpoolLines))
 	}
 	for _, body := range catalog.bodies {
-		for _, forbidden := range []string{`"trace"`, `"session_ref"`, "ks_", ksRefPattern} {
+		for _, forbidden := range []string{`"trace"`, `"session_ref"`, "ks_", ksRefPattern,
+			`"outcome"`, `"error_code"`, `"error_category"`, `"duration_ms"`, `"result"`, "secret-raw-error"} {
 			if bytes.Contains(body, []byte(forbidden)) {
 				t.Fatalf("old catalog request carries %s: %s", forbidden, body)
 			}

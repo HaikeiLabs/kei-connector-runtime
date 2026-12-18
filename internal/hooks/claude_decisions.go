@@ -403,6 +403,12 @@ func newClaudeEventContext(in ToolInput, kind string, harnessID, sessionID *stri
 }
 
 func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, cfg Config) {
+	writeEventResult(ctx, phase, nativeDecision, toolUseID, failed, nil, cfg)
+}
+
+// writeEventResult is writeEvent for a post record that carries the call's
+// result.
+func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, result *postResult, cfg Config) {
 	ev := permissionEvent{
 		Schema:            "kei.harness-tool-event/v1",
 		EventClass:        "harness_tool",
@@ -430,6 +436,7 @@ func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID 
 	if failed {
 		ev.Failed = true
 	}
+	ev.Result = result
 	data, err := json.Marshal(ev)
 	if err == nil {
 		WriteAudit(cfg, data)
@@ -489,16 +496,17 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 
 func handleClaudePostToolUse(in ToolInput, ctx claudeEventContext, cfg Config) int {
 	failed := strings.EqualFold(in.EventName, "PostToolUseFailure")
+	result := claudePostResult(in)
 	store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir)
 	if err != nil {
-		writeEvent(ctx, "post", "executed", in.ToolUseID, failed, cfg)
+		writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
 		return 0
 	}
 	closeStaleSessions(store, ctx, cfg)
 
 	idx, pc, findErr := store.FindByToolUseID(in.SessionID, in.ToolUseID)
 	if findErr != nil || pc == nil {
-		writeEvent(ctx, "post", "executed", in.ToolUseID, failed, cfg)
+		writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
 		return 0
 	}
 	if !pc.Decided {
@@ -510,7 +518,7 @@ func handleClaudePostToolUse(in ToolInput, ctx claudeEventContext, cfg Config) i
 		_ = store.MarkDecided(in.SessionID, idx)
 	}
 	_ = store.MarkExecuted(in.SessionID, idx)
-	writeEvent(ctx, "post", "executed", in.ToolUseID, failed, cfg)
+	writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
 	return 0
 }
 

@@ -28,6 +28,12 @@ type ToolInput struct {
 	// leaves them out for the main agent.
 	AgentID   string `json:"agent_id"`
 	AgentType string `json:"agent_type"`
+	// Error, IsInterrupt and DurationMs are Claude Code's post-call fields.
+	// Error is read only for its documented markers (postResult) and is
+	// never written anywhere.
+	Error       string `json:"error"`
+	IsInterrupt bool   `json:"is_interrupt"`
+	DurationMs  *int64 `json:"duration_ms"`
 }
 
 // Config carries the runtime data hooks need. AppendAudit writes one record

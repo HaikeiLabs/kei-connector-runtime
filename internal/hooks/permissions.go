@@ -36,21 +36,24 @@ type permissionEvent struct {
 	// AgentID and AgentType name the Claude Code subagent that made the call
 	// (empty for the main agent). The daemon's collector turns them into a
 	// child run (ADR-054 §3); the flush mappers never forward them as is.
-	AgentID          string    `json:"agent_id,omitempty"`
-	AgentType        string    `json:"agent_type,omitempty"`
-	ToolUseID        string    `json:"tool_use_id,omitempty"`
-	Phase            string    `json:"phase"`
-	Tool             string    `json:"tool"`
-	Skill            string    `json:"skill,omitempty"`
-	ArgsDigest       string    `json:"args_digest"`
-	DigestKeyID      string    `json:"digest_key_id,omitempty"`
-	ArgsCiphertext   string    `json:"args_ciphertext,omitempty"`
-	RecipientKeyIDs  []string  `json:"recipient_key_ids,omitempty"`
-	NativeDecision   string    `json:"native_decision"`
-	Argv0            string    `json:"argv0,omitempty"`
-	ResourcesTouched []string  `json:"resources_touched,omitempty"`
-	Failed           bool      `json:"failed,omitempty"`
-	ObservedAt       time.Time `json:"observed_at"`
+	AgentID          string   `json:"agent_id,omitempty"`
+	AgentType        string   `json:"agent_type,omitempty"`
+	ToolUseID        string   `json:"tool_use_id,omitempty"`
+	Phase            string   `json:"phase"`
+	Tool             string   `json:"tool"`
+	Skill            string   `json:"skill,omitempty"`
+	ArgsDigest       string   `json:"args_digest"`
+	DigestKeyID      string   `json:"digest_key_id,omitempty"`
+	ArgsCiphertext   string   `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs  []string `json:"recipient_key_ids,omitempty"`
+	NativeDecision   string   `json:"native_decision"`
+	Argv0            string   `json:"argv0,omitempty"`
+	ResourcesTouched []string `json:"resources_touched,omitempty"`
+	Failed           bool     `json:"failed,omitempty"`
+	// Result is how the call ended, on a post record whose callback says
+	// so (postResult). The flush mappers never forward it as is.
+	Result     *postResult `json:"result,omitempty"`
+	ObservedAt time.Time   `json:"observed_at"`
 }
 
 // pidFallbackSource is session_source for a session keyed by the parent pid
@@ -151,6 +154,10 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	}
 	resources := harnessResources(tool, argv0, in.CWD)
 	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
+	if kind == "codex" && phase == "post" {
+		// Codex fires PostToolUse only after a successful call.
+		event.Result = &postResult{DurationMs: validDuration(in.DurationMs)}
+	}
 	data, err := json.Marshal(event)
 	if err == nil {
 		WriteAudit(cfg, data)

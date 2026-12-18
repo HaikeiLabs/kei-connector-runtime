@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/outcome"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
@@ -79,6 +80,13 @@ type harnessAuditRecord struct {
 	// stamp, which sets them only for a trace_ref_v1 catalog.
 	Trace      *traceref.TraceRef `json:"trace,omitempty"`
 	SessionRef string             `json:"session_ref,omitempty"`
+	// Outcome, ErrorCategory, ErrorCode and DurationMs (ADR-054 I3) come
+	// from the collector's outcome stamp, which sets them only for an
+	// outcome_v1 catalog.
+	Outcome       outcome.Outcome       `json:"outcome,omitempty"`
+	ErrorCategory outcome.ErrorCategory `json:"error_category,omitempty"`
+	ErrorCode     outcome.ErrorCode     `json:"error_code,omitempty"`
+	DurationMs    *int64                `json:"duration_ms,omitempty"`
 }
 
 // hookCallerSessionRef is an opaque, stable reference to a harness session.
@@ -114,6 +122,11 @@ type spoolHarnessToolRecord struct {
 	// not hook output.
 	Trace      *traceref.TraceRef `json:"trace"`
 	SessionRef string             `json:"session_ref"`
+	// The outcome fields are the collector's outcome stamp, not hook output.
+	Outcome       outcome.Outcome       `json:"outcome"`
+	ErrorCategory outcome.ErrorCategory `json:"error_category"`
+	ErrorCode     outcome.ErrorCode     `json:"error_code"`
+	DurationMs    *int64                `json:"duration_ms"`
 }
 
 // harnessAuditRecordFrom maps one spool record to the contract. Records that
@@ -132,7 +145,7 @@ func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 	if rec.Tool == "" || rec.Phase == "" || rec.NativeDecision == "" || rec.ArgsDigest == "" || rec.ObservedAt == "" {
 		return harnessAuditRecord{}, false
 	}
-	return harnessAuditRecord{
+	out := harnessAuditRecord{
 		EventClass:       EventClassHarnessTool,
 		HarnessAgentID:   rec.HarnessID,
 		HarnessKind:      rec.HarnessKind,
@@ -152,7 +165,9 @@ func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 		CallerSessionRef: hookCallerSessionRef(rec.HarnessSessionID),
 		Trace:            rec.Trace,
 		SessionRef:       rec.SessionRef,
-	}, true
+	}
+	out.Outcome, out.ErrorCategory, out.ErrorCode, out.DurationMs = sendableOutcome(rec.Outcome, rec.ErrorCategory, rec.ErrorCode, rec.DurationMs)
+	return out, true
 }
 
 type harnessAuditFlushClient struct {
