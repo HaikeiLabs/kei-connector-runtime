@@ -234,23 +234,29 @@ type LocalPDP struct {
 	sessionCredentialStatuses sync.Map
 	// secrets holds shared opaque_ref connector credentials in memory
 	// (HAI-1071); see connector_secrets.go.
-	secretsMu             sync.Mutex
-	secrets               *invoke.SecretCache
-	stopSecrets           context.CancelFunc
-	secretsDigest         string
-	sessionCreds          sync.Map
-	runner                http.Handler
-	toolRegistrar         ToolRegistrar
-	mcpManifestRegistrar  mcpManifestSubmitter
-	modelConfigHandler    http.Handler
-	firstPartyDiagnostics diagnostics.FirstPartyToolOutcomeRecorder
-	stopSweep             chan struct{}
-	closeOnce             sync.Once
-	ownerMu               sync.RWMutex
-	ownerID               string
-	ownerBundleDigest     string
-	tokenlessOwnerSession bool
-	ownerUnavailable      bool
+	secretsMu                      sync.Mutex
+	secrets                        *invoke.SecretCache
+	stopSecrets                    context.CancelFunc
+	secretsDigest                  string
+	sessionCreds                   sync.Map
+	runner                         http.Handler
+	toolRegistrar                  ToolRegistrar
+	mcpManifestRegistrar           mcpManifestSubmitter
+	modelConfigHandler             http.Handler
+	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
+	firstPartyStatusMu             sync.Mutex
+	firstPartyStartedAt            time.Time
+	firstPartyReceived             atomic.Uint64
+	firstPartyLastReceive          atomic.Int64
+	firstPartyLocalOptOut          bool
+	firstPartyCredentialConfigured bool
+	stopSweep                      chan struct{}
+	closeOnce                      sync.Once
+	ownerMu                        sync.RWMutex
+	ownerID                        string
+	ownerBundleDigest              string
+	tokenlessOwnerSession          bool
+	ownerUnavailable               bool
 	// endHooks run after a named session detaches from the shared credential cache.
 	endHooksMu sync.Mutex
 	endHooks   []func(id string)
@@ -260,7 +266,7 @@ type LocalPDP struct {
 }
 
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
-	l := &LocalPDP{cfg: cfg, Sessions: pdp.NewSessions(), emit: emit, stopSweep: make(chan struct{})}
+	l := &LocalPDP{cfg: cfg, Sessions: pdp.NewSessions(), emit: emit, stopSweep: make(chan struct{}), firstPartyStartedAt: time.Now().UTC()}
 	if cfg != nil && cfg.ControlPlaneURL() != "" {
 		client := &runtimeClient{baseURL: strings.TrimRight(cfg.ControlPlaneURL(), "/"), client: runtimetoken.NewHTTPClient(15 * time.Second)}
 		l.toolRegistrar = runtimeToolRegistrar{client: client}
@@ -827,9 +833,9 @@ func (l *LocalPDP) NewHandler(next http.Handler, checkConfig func() error, check
 }
 
 // NewSocketHandler is for the owner-only Unix socket listener only. It allows
-// unauthenticated POST /v1/authorize and the content-free diagnostics relay,
-// but never exposes enrollment claim URLs to callers that did not authenticate
-// with the runtime token.
+// unauthenticated POST /v1/authorize, the content-free diagnostics relay, and
+// a bounded telemetry status read, but never exposes enrollment claim URLs to
+// callers that did not authenticate with the runtime token.
 func (l *LocalPDP) NewSocketHandler(next http.Handler, checkConfig func() error, checkAuth func(*http.Request) bool) http.Handler {
 	return l.newHandler(next, checkConfig, checkAuth, true)
 }
@@ -848,6 +854,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		// Owner-only Unix socket only, token-authenticated, read-only.
 		case r.URL.Path == agentConfigPath && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
 		case r.URL.Path == "/v1/diagnostics/config" && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.FirstPartyTelemetryStatusPath && r.Method == http.MethodGet && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only; this content-free reporter is tokenless
 		// because the mode-0600 socket is the local caller boundary.
 		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -870,7 +877,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		unauthenticatedOwner := allowUnauthenticatedAuthorize && routeAllowsOwner && ownerEnabled && ownerID != "" && !authenticated && session.FromRequest(r) == pdp.DefaultSession
 		localManifestSync := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == mcpManifestSyncPath && !authenticated
 		localDiagnostics := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == diagnostics.FirstPartyToolOutcomePath && !authenticated
-		if !authenticated && !unauthenticatedOwner && !localManifestSync && !localDiagnostics && !(allowUnauthenticatedAuthorize && ownerEnabled && routeAllowsOwner && !authenticated && ownerUnavailable) {
+		localTelemetryStatus := allowUnauthenticatedAuthorize && r.Method == http.MethodGet && r.URL.Path == diagnostics.FirstPartyTelemetryStatusPath && !authenticated
+		if !authenticated && !unauthenticatedOwner && !localManifestSync && !localDiagnostics && !localTelemetryStatus && !(allowUnauthenticatedAuthorize && ownerEnabled && routeAllowsOwner && !authenticated && ownerUnavailable) {
 			writeRuntimeError(w, http.StatusUnauthorized, "invalid_runtime_token", "runtime authentication failed")
 			return
 		}
@@ -878,7 +886,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			r = r.Clone(r.Context())
 			r.Header = r.Header.Clone()
 			session.SetHeader(r, ownerID)
-		} else if !authenticated && ownerUnavailable && !localDiagnostics {
+		} else if !authenticated && ownerUnavailable && !localDiagnostics && !localTelemetryStatus {
 			writeRuntimeError(w, http.StatusForbidden, "owner_subject_unavailable", "the installation owner subject is unavailable in the current v2 bundle")
 			return
 		}
@@ -905,6 +913,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.handleAgentConfig(w)
 		case r.URL.Path == "/v1/diagnostics/config":
 			l.handleDiagnosticsConfig(w)
+		case r.URL.Path == diagnostics.FirstPartyTelemetryStatusPath && allowUnauthenticatedAuthorize:
+			l.handleTelemetryStatus(w)
 		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath:
 			l.handleFirstPartyToolOutcome(w, r)
 		case r.URL.Path == subjectTokenPath:
@@ -934,6 +944,8 @@ func (l *LocalPDP) handleFirstPartyToolOutcome(w http.ResponseWriter, r *http.Re
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
 		return
 	}
+	l.firstPartyReceived.Add(1)
+	l.firstPartyLastReceive.Store(time.Now().UTC().UnixNano())
 	if l.FirstPartyDiagnosticsEnabled() && l.firstPartyDiagnostics != nil {
 		l.firstPartyDiagnostics.RecordToolOutcomeLog(event)
 	}

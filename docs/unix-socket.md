@@ -156,8 +156,8 @@ This daemon-socket model brings three benefits:
 ### API surface
 
 The socket serves `GET /healthz`, `GET /readyz`, `GET /v1/model-config`,
-`GET /v1/agent-config` and `GET /v1/diagnostics/config` (Unix socket only),
-`POST /v1/authorize`, `POST /v1/credentials:release`,
+`GET /v1/agent-config`, `GET /v1/diagnostics/config` and
+`GET /v1/telemetry/status` (Unix socket only), `POST /v1/authorize`, `POST /v1/credentials:release`,
 `POST /v1/mcp-manifests:sync` and `POST /v1/diagnostics/tool-outcome` (Unix
 socket only), `PUT/DELETE/GET /v1/session`, and the opt-in
 `POST /v1/session:subjectToken` (see below). Session creation accepts only `kei.session/v2`;
@@ -177,8 +177,12 @@ provider directly. Governed tool authorization — the PEP — uses the local PD
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize` is the only authorization route that does not require a
 bearer token on the Unix socket; mode `0600` limits access to processes running
 as the proxy's OS user. The diagnostics event route is a separate tokenless,
-content-free local relay and never returns a policy decision.
-Unauthenticated responses never include enrollment claim URLs. This exception
+content-free local relay and never returns a policy decision. The tokenless
+`GET /v1/telemetry/status` reports only cached eligibility, local veto and
+credential-availability flags, and bounded receive/delivery counts and times
+since daemon startup. It returns no event fields, credentials, or raw errors,
+and makes no upstream request. Unauthenticated responses never include
+enrollment claim URLs. This exception
 is not enabled on TCP. The legacy `kei-proxy authorize` CLI
 subprocess is deprecated; it delegates PDP to the remote catalog and is
 retained for harnesses that have not yet migrated.

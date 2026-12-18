@@ -41,6 +41,7 @@ type FirstPartyExporter struct {
 	closed      bool
 	once        sync.Once
 	shutdownCtx context.Context
+	delivery    *firstPartyDeliveryStats
 }
 
 // NewFirstParty creates the daemon-owned exporter. Eligibility is checked at
@@ -52,8 +53,13 @@ func NewFirstParty(eligible func() bool, localOptOut, installationToken string) 
 		return nil
 	}
 	e := &FirstPartyExporter{
-		client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		token:  installationToken, eligible: eligible, queue: make(chan *logspb.LogRecord, firstPartyQueueSize), stop: make(chan struct{}), done: make(chan struct{}),
+		client:   &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		token:    installationToken,
+		eligible: eligible,
+		queue:    make(chan *logspb.LogRecord, firstPartyQueueSize),
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+		delivery: newFirstPartyDeliveryStats(),
 	}
 	go e.run()
 	return e
@@ -63,14 +69,24 @@ func (e *FirstPartyExporter) eligibleNow() bool {
 	return e != nil && e.eligible != nil && e.eligible()
 }
 
-func (e *FirstPartyExporter) dropQueued() {
+func (e *FirstPartyExporter) dropQueued() int {
+	dropped := 0
 	for {
 		select {
 		case <-e.queue:
+			dropped++
 		default:
-			return
+			return dropped
 		}
 	}
+}
+
+// DeliveryStatus returns only bounded process-local delivery metadata.
+func (e *FirstPartyExporter) DeliveryStatus() FirstPartyDeliveryStatus {
+	if e == nil {
+		return FirstPartyDeliveryStatus{LastResult: "unavailable"}
+	}
+	return e.delivery.snapshot(len(e.queue))
 }
 
 // RecordToolOutcomeLog accepts only bounded first-party harness completion
@@ -79,7 +95,15 @@ func (e *FirstPartyExporter) dropQueued() {
 // observed tool-completion outcome. Missing callbacks never imply failure,
 // and duration is omitted because these producers provide no trusted measurement.
 func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
-	if !e.eligibleNow() || !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
+	if e == nil {
+		return false
+	}
+	if !validFirstPartyOutcome(event) || !firstPartyToolName.MatchString(event.ToolName) || !event.valid() {
+		e.delivery.eventDropped("invalid_event")
+		return false
+	}
+	if !e.eligibleNow() {
+		e.delivery.eventDropped("ineligible")
 		return false
 	}
 	harnessName := string(event.Harness)
@@ -97,12 +121,16 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
+		e.delivery.eventDropped("closed")
 		return false
 	}
+	enqueuedAt := time.Now().UTC()
 	select {
 	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
 		return true
 	default:
+		e.delivery.eventDropped("queue_full")
 		return false
 	}
 }
@@ -162,7 +190,7 @@ func (e *FirstPartyExporter) drain(ctx context.Context) {
 
 func (e *FirstPartyExporter) sendBatch(ctx context.Context, first *logspb.LogRecord) {
 	if !e.eligibleNow() {
-		e.dropQueued()
+		e.delivery.batchDropped(1+e.dropQueued(), "ineligible")
 		return
 	}
 	batch := []*logspb.LogRecord{first}
@@ -181,29 +209,42 @@ send:
 	}}}
 	body, err := (protojson.MarshalOptions{UseEnumNumbers: true}).Marshal(request)
 	if err != nil {
+		e.delivery.failed(len(batch), "encode_error", 0)
 		return
 	}
 	// A single batch has a total 500ms budget, including at most two attempts.
 	ctx, cancel := context.WithTimeout(ctx, firstPartyTimeout)
 	defer cancel()
+	lastResult, lastStatus := "transport_error", 0
 	for attempt := 0; attempt < 2 && ctx.Err() == nil && e.eligibleNow(); attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, firstPartyURL, bytes.NewReader(body))
 		if err != nil {
-			return
+			lastResult = "request_error"
+			break
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+e.token)
+		e.delivery.attempt()
 		response, err := e.client.Do(req)
 		if err != nil {
+			lastResult = "transport_error"
+			lastStatus = 0
 			continue
 		}
 		// Bound response handling and never surface response content or raw errors.
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		_ = response.Body.Close()
-		if response.StatusCode != 429 && response.StatusCode < 500 {
+		lastStatus = response.StatusCode
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			e.delivery.accepted(len(batch), response.StatusCode)
 			return
 		}
+		lastResult = "http_error"
+		if response.StatusCode != http.StatusTooManyRequests && response.StatusCode < 500 {
+			break
+		}
 	}
+	e.delivery.failed(len(batch), lastResult, lastStatus)
 }
 
 // Shutdown bounds best-effort draining; errors never affect required audit.
