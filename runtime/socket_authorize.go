@@ -1370,6 +1370,17 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 				resp.ReasonCode = "credential_provider_unavailable"
 			}
 			resp.Reason = "the session credential could not be released"
+			if errors.As(releaseErr, &denied) {
+				if resp.ReasonCode == "credential_release_failed" {
+					if reason := safeCredentialReleaseReason(denied.Reason); reason != "" {
+						resp.Reason += ": " + reason
+					}
+				} else if denied.Reason == credrelease.ReasonNoSession {
+					if sub, ok := l.Sessions.Get(sessionID); ok && sub.Source == "installation_owner" && sub.Token == "" {
+						resp.Reason = "the owner has no linked identity or owner connections are off; link the owner identity or enable owner connections with kei bot connections enable"
+					}
+				}
+			}
 		} else {
 			resp.Decision = "allow"
 			resp.Credential = cred
@@ -1478,8 +1489,8 @@ func (l *LocalPDP) connectorCredentialResource(connectorID string) string {
 }
 
 // credentialReleaseReason maps an internal credrelease deny reason to the
-// HAI-722 contract's typed reason_code. An unknown I11 failure reason is
-// reported as not connected.
+// contract's typed reason_code. Unknown reasons remain distinct from a
+// disconnected credential.
 func credentialReleaseReason(reason string) string {
 	switch reason {
 	case credrelease.ReasonNotConnected:
@@ -1497,8 +1508,22 @@ func credentialReleaseReason(reason string) string {
 	case credrelease.ReasonNoSession:
 		return "no_session"
 	default:
-		return "credential_not_connected"
+		return "credential_release_failed"
 	}
+}
+
+// Only structured reason identifiers may enter the response and audit. I11
+// responses are untrusted and may otherwise contain secrets or body text.
+func safeCredentialReleaseReason(reason string) string {
+	if len(reason) == 0 || len(reason) > 64 {
+		return ""
+	}
+	for _, c := range reason {
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return ""
+		}
+	}
+	return reason
 }
 
 func authorizeSyntaxCode(d pdp.Decision) string {
