@@ -673,10 +673,6 @@ func (c *harnessToolFlushClient) flushHarnessToolChunk(ctx context.Context, even
 	return out.Upserted, nil
 }
 
-func NewCredentialFlushClientFromConfig(CollectorConfig, time.Duration) CredentialFlushClient {
-	return nil
-}
-
 func (c *lifecycleFlushClient) FlushLifecycle(ctx context.Context, records []json.RawMessage) (int, error) {
 	body, err := json.Marshal(map[string][]json.RawMessage{"records": records})
 	if err != nil {
@@ -1034,7 +1030,7 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 		logger.Warn("audit collector skipped harness_tool records; no harness_tool flush route is configured", "path", path, "records", s.harnessTool)
 	}
 	if s.credential > 0 {
-		logger.Warn("audit collector skipped credential records; no credential flush route is configured", "path", path, "records", s.credential)
+		logger.Warn("audit collector skipped credential records; no credential flush route is configured or the catalog has none", "path", path, "records", s.credential)
 	}
 	if s.unknown > 0 {
 		logger.Warn("audit collector skipped records with an unknown event_class", "path", path, "records", s.unknown)
@@ -1087,14 +1083,22 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
 		c.trace.adopt(res.Canonical)
 	}
+	credentialShipped := c.CredentialClient != nil
 	if len(b.credential) > 0 && c.CredentialClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.credential})
-		if _, err := c.CredentialClient.FlushCredential(ctx, b.credential); err != nil {
+		n, err := c.CredentialClient.FlushCredential(ctx, b.credential)
+		switch {
+		case errors.Is(err, ErrCredentialRouteUnavailable):
+			// An older catalog without the route: drop the records as when
+			// no route is configured, rather than stall the spool.
+			credentialShipped = false
+		case err != nil:
 			return len(b.decisions), err
+		default:
+			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", n, "payload_bytes", len(payload))
 		}
-		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "payload_bytes", len(payload))
 	}
-	skipped.add(b, c.LifecycleClient != nil, c.HarnessToolClient != nil || c.HarnessAuditClient != nil, c.CredentialClient != nil)
+	skipped.add(b, c.LifecycleClient != nil, c.HarnessToolClient != nil || c.HarnessAuditClient != nil, credentialShipped)
 	return len(b.decisions), nil
 }
 
@@ -1336,6 +1340,7 @@ func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, 
 	audit.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, finalFlushTimeout)
 	audit.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, finalFlushTimeout)
 	audit.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, finalFlushTimeout)
+	audit.CredentialClient = NewCredentialFlushClientFromConfig(cfg, finalFlushTimeout)
 	for _, opt := range opts {
 		opt(audit)
 	}
