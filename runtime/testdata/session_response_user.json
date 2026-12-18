@@ -1,0 +1,10 @@
+{
+  "schema": "kei.session/v2",
+  "session_id": "ks_<session>",
+  "agent_id": "agent-fixture-0001",
+  "user_id": "u-alice",
+  "status": "linked",
+  "idle_ttl_seconds": 1800,
+  "credential_status": "ready",
+  "features": ["trace_v1"]
+}
