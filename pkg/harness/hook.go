@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/shellword"
 )
 
 const maxHookInput = 64 << 10
@@ -76,10 +78,7 @@ func reportHook(ctx context.Context, rec Recorder, h Harness, stdin io.Reader, s
 		var input map[string]any
 		if json.Unmarshal(args, &input) == nil {
 			if command, ok := input["command"].(string); ok {
-				fields := strings.Fields(command)
-				if len(fields) > 0 {
-					event.Argv0 = fields[0]
-				}
+				event.Argv0 = shellword.Executable(command)
 			}
 		}
 	}
