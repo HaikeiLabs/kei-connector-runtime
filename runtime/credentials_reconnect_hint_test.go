@@ -15,12 +15,14 @@ import (
 func TestReconnectHintSocketRelease(t *testing.T) {
 	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
 	now := time.Now().UTC()
+	const connectorID = "11111111-1111-4111-8111-111111111111"
+	const workspaceID = "22222222-2222-4222-8222-222222222222"
 	for _, tc := range []struct{ hint, failure, contains string }{
-		{"refresh_unavailable", "RECONNECT_REQUIRED", "refresh is unavailable"},
-		{"refresh_rejected", "RECONNECT_REQUIRED", "rejected"},
-		{"scope_migration_required", "RECONNECT_REQUIRED", "permissions"},
-		{"resource_changed", "RECONNECT_REQUIRED", "server changed"},
-		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "lifetime"},
+		{"refresh_unavailable", "RECONNECT_REQUIRED", "Your access expired, and Kei has no permission to renew it."},
+		{"refresh_rejected", "RECONNECT_REQUIRED", "The provider refused to renew your access."},
+		{"scope_migration_required", "RECONNECT_REQUIRED", "This connector now needs different permissions."},
+		{"resource_changed", "RECONNECT_REQUIRED", "This connector now points to a different server."},
+		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "This connection reached its time limit."},
 		{"person@example.com token-value", "RECONNECT_REQUIRED", ""},
 		{"", "RECONNECT_REQUIRED", ""},
 	} {
@@ -40,6 +42,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			bundle = []byte(strings.ReplaceAll(strings.ReplaceAll(string(bundle), "conn-fixture-0001", connectorID), "ws-fixture-0001", workspaceID))
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{map[string]string{"provider": "gmail", "reason": tc.failure, "reconnect_hint": tc.hint}}})
 			}))
@@ -50,7 +53,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 			defer local.Close()
 			local.SetTokenlessOwnerSession(true)
 			local.SetCredentialStore(credrelease.NewStore(credrelease.NewClient(srv.URL, "runtime-token", time.Second)))
-			identity := &Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"), AgentID: "agent-fixture-0001"}
+			identity := &Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr(workspaceID), AgentID: "agent-fixture-0001"}
 			local.SetIdentity(identity)
 			store, err := policybundle.OpenStore(cfg.PolicyStateDir())
 			if err != nil {
@@ -62,7 +65,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 			local.AfterSync(nil)
 			h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/credentials:release", strings.NewReader(`{"schema":"kei.credential-release-request/v1","tool":"github.read_repo","connector":{"connector_id":"conn-fixture-0001","capability":"gmail.messages.list"},"resource":"users/me"}`)))
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/credentials:release", strings.NewReader(strings.ReplaceAll(`{"schema":"kei.credential-release-request/v1","tool":"github.read_repo","connector":{"connector_id":"conn-fixture-0001","capability":"gmail.messages.list"},"resource":"users/me"}`, "conn-fixture-0001", connectorID))))
 			var got socketCredentialReleaseResponse
 			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
@@ -78,7 +81,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 				if got.Reason != "the session credential could not be released" {
 					t.Fatalf("reason = %q", got.Reason)
 				}
-			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect CONNECTOR_ID --workspace WORKSPACE") {
+			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect "+connectorID+" --workspace "+workspaceID) {
 				t.Fatalf("reason = %q", got.Reason)
 			}
 			for _, forbidden := range []string{"person@example.com", "token-value", "owner-subject-token"} {

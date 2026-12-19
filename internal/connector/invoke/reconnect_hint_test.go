@@ -14,11 +14,11 @@ import (
 
 func TestReconnectHintFromCredentialRelease(t *testing.T) {
 	for _, tc := range []struct{ hint, failure, contains string }{
-		{"refresh_unavailable", "RECONNECT_REQUIRED", "refresh"},
-		{"refresh_rejected", "RECONNECT_REQUIRED", "rejected"},
-		{"scope_migration_required", "RECONNECT_REQUIRED", "permissions"},
-		{"resource_changed", "RECONNECT_REQUIRED", "server"},
-		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "lifetime"},
+		{"refresh_unavailable", "RECONNECT_REQUIRED", "Your access expired, and Kei has no permission to renew it."},
+		{"refresh_rejected", "RECONNECT_REQUIRED", "The provider refused to renew your access."},
+		{"scope_migration_required", "RECONNECT_REQUIRED", "This connector now needs different permissions."},
+		{"resource_changed", "RECONNECT_REQUIRED", "This connector now points to a different server."},
+		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "This connection reached its time limit."},
 		{"secret@example.com token-value", "RECONNECT_REQUIRED", ""},
 		{"", "RECONNECT_REQUIRED", ""},
 	} {

@@ -34,6 +34,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
@@ -193,10 +194,11 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // session's OAuth credential for provider, or the tenant-stored secret of an
 // opaque_ref descriptor.
 type resolvedRef struct {
-	key      string
-	ref      connectorCredentialRef
-	provider string
-	secret   *policybundle.Connector
+	key         string
+	ref         connectorCredentialRef
+	provider    string
+	workspaceID string
+	secret      *policybundle.Connector
 }
 
 func (d *Daemon) run(ctx context.Context, sessionID string, req daemonRunRequest, frames *frameWriter) runDone {
@@ -271,7 +273,7 @@ func (d *Daemon) run(ctx context.Context, sessionID string, req daemonRunRequest
 				return deny("unresolved_reference", "a session credential provides only the token field", 1, connectorIDs, fields)
 			}
 		}
-		subject, refs[i].provider = grant.Subject, grant.Provider
+		subject, refs[i].provider, refs[i].workspaceID = grant.Subject, grant.Provider, grant.WorkspaceID
 	}
 
 	// The route key is minted last, after every reference is authorized, and
@@ -336,7 +338,18 @@ func (d *Daemon) withCredentials(ctx context.Context, sessionID, subject string,
 		if refs[i].secret != nil {
 			return invoke.UseSecret(ctx, d.Secrets, *refs[i].secret, use)
 		}
-		return d.UseCredential(ctx, sessionID, subject, refs[i].provider, use)
+		callbackCalled := false
+		err := d.UseCredential(ctx, sessionID, subject, refs[i].provider, func(token string) error {
+			callbackCalled = true
+			return use(token)
+		})
+		var denied *credrelease.DeniedError
+		if !callbackCalled && errors.As(err, &denied) {
+			copy := *denied
+			copy.ConnectorID, copy.WorkspaceID = refs[i].ref.connectorID, refs[i].workspaceID
+			return &copy
+		}
+		return err
 	}
 	return enter(0, append([]string(nil), env...), nil)
 }

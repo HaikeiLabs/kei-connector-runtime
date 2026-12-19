@@ -19,8 +19,9 @@ import (
 	"net/http"
 	"os"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
@@ -120,7 +121,7 @@ func finishRun(done runDone, stderr io.Writer) int {
 	case "no_session":
 		fmt.Fprintln(stderr, "Error: no active kei-proxy session; the harness must start one with PUT /v1/session (fail closed)")
 	case "connector_not_connected", "connector_reconnect_required":
-		if credrelease.IsReconnectMessage(done.Reason) {
+		if safeRunReason(done.Reason) {
 			fmt.Fprintf(stderr, "Error: run denied (%s): %s\n", done.ReasonCode, done.Reason)
 		} else {
 			fmt.Fprintf(stderr, "Error: run denied (%s): the session subject must (re)connect this provider\n", done.ReasonCode)
@@ -132,4 +133,18 @@ func finishRun(done runDone, stderr io.Writer) int {
 		return 1
 	}
 	return done.ExitCode
+}
+
+// safeRunReason keeps terminal control sequences and unbounded daemon output
+// out of the client while allowing newer daemons to explain denials.
+func safeRunReason(reason string) bool {
+	if len(reason) == 0 || len(reason) > 1024 || !utf8.ValidString(reason) {
+		return false
+	}
+	for _, r := range reason {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }

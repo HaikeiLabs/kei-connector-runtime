@@ -1,5 +1,11 @@
 package credrelease
 
+import (
+	"strings"
+
+	"github.com/google/uuid"
+)
+
 // safeReconnectHint accepts only known bridge identifiers. Unknown values may
 // contain sensitive server data and must not be retained or displayed.
 func safeReconnectHint(hint string) string {
@@ -12,34 +18,36 @@ func safeReconnectHint(hint string) string {
 }
 
 // ReconnectMessage returns a fixed, safe explanation for a recognized failure.
-func ReconnectMessage(reason, hint string) string {
+func ReconnectMessage(reason, hint, connectorID, workspaceID string) string {
 	if reason != ReasonReconnectRequired && reason != ReasonMaxLifetimeExceeded {
 		return ""
 	}
 	var explanation string
 	switch safeReconnectHint(hint) {
 	case "refresh_unavailable":
-		explanation = "The credential expired and refresh is unavailable"
+		explanation = "Your access expired, and Kei has no permission to renew it."
 	case "refresh_rejected":
-		explanation = "The provider rejected the credential refresh"
+		explanation = "The provider refused to renew your access."
 	case "scope_migration_required":
-		explanation = "The requested permissions changed"
+		explanation = "This connector now needs different permissions."
 	case "resource_changed":
-		explanation = "The connector server changed"
+		explanation = "This connector now points to a different server."
 	case "max_lifetime_exceeded":
-		explanation = "The connection exceeded its maximum lifetime"
+		explanation = "This connection reached its time limit."
 	default:
 		return ""
 	}
-	return explanation + "; reconnect with kei connectors connect CONNECTOR_ID --workspace WORKSPACE."
+	connector, workspace := "<id>", "<workspace>"
+	if validID(connectorID) {
+		connector = connectorID
+	}
+	if validID(workspaceID) {
+		workspace = workspaceID
+	}
+	return explanation + " To reconnect, run: kei connectors connect " + connector + " --workspace " + workspace
 }
 
-// IsReconnectMessage recognizes only the fixed messages generated above.
-func IsReconnectMessage(message string) bool {
-	for _, hint := range []string{"refresh_unavailable", "refresh_rejected", "scope_migration_required", "resource_changed", "max_lifetime_exceeded"} {
-		if message == ReconnectMessage(ReasonReconnectRequired, hint) {
-			return true
-		}
-	}
-	return false
+func validID(value string) bool {
+	id, err := uuid.Parse(value)
+	return err == nil && strings.EqualFold(value, id.String())
 }
