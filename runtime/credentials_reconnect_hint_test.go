@@ -1,0 +1,91 @@
+package runtime
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
+	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
+)
+
+func TestReconnectHintSocketRelease(t *testing.T) {
+	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
+	now := time.Now().UTC()
+	for _, tc := range []struct{ hint, failure, contains string }{
+		{"refresh_unavailable", "RECONNECT_REQUIRED", "refresh is unavailable"},
+		{"refresh_rejected", "RECONNECT_REQUIRED", "rejected"},
+		{"scope_migration_required", "RECONNECT_REQUIRED", "permissions"},
+		{"resource_changed", "RECONNECT_REQUIRED", "server changed"},
+		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "lifetime"},
+		{"person@example.com token-value", "RECONNECT_REQUIRED", ""},
+		{"", "RECONNECT_REQUIRED", ""},
+	} {
+		t.Run(tc.hint, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(v2SharedCredentialReleaseBundle(t, now, "users/me"), &doc); err != nil {
+				t.Fatal(err)
+			}
+			doc["subject"] = map[string]any{"user_id": "user-alice", "groups": []string{"mail"}}
+			doc["identities"] = []any{map[string]any{"source": "discord", "external_id": "discord-user-1", "user_id": "user-alice", "status": "linked", "groups": []string{"mail"}, "subject_token": "owner-subject-token", "expire_time": now.Add(time.Hour).Format(time.RFC3339Nano)}}
+			set := doc["policy_set"].(map[string]any)
+			connector := set["connectors"].([]any)[0].(map[string]any)
+			connector["provider"], connector["kind"], connector["account_model"] = "gmail", "native", "per_user"
+			connector["capabilities"] = []any{map[string]any{"name": "gmail.messages.list", "mutating": false}}
+			set["tool_policies"].([]any)[0].(map[string]any)["selector"] = map[string]any{"source_principal": "group:mail", "tool": "github.read_repo", "connector_id": "conn-fixture-0001"}
+			bundle, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{map[string]string{"provider": "gmail", "reason": tc.failure, "reconnect_hint": tc.hint}}})
+			}))
+			defer srv.Close()
+			var audit strings.Builder
+			cfg := testPolicyConfig{policyStateDir: t.TempDir(), token: "runtime-token"}
+			local := NewLocalPDP(cfg, func(e json.RawMessage) { audit.Write(e) })
+			defer local.Close()
+			local.SetTokenlessOwnerSession(true)
+			local.SetCredentialStore(credrelease.NewStore(credrelease.NewClient(srv.URL, "runtime-token", time.Second)))
+			identity := &Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"), AgentID: "agent-fixture-0001"}
+			local.SetIdentity(identity)
+			store, err := policybundle.OpenStore(cfg.PolicyStateDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Activate(bundle, identity.ID, identity.OrgID, *identity.WorkspaceID, now); err != nil {
+				t.Fatal(err)
+			}
+			local.AfterSync(nil)
+			h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/credentials:release", strings.NewReader(`{"schema":"kei.credential-release-request/v1","tool":"github.read_repo","connector":{"connector_id":"conn-fixture-0001","capability":"gmail.messages.list"},"resource":"users/me"}`)))
+			var got socketCredentialReleaseResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			expectedCode := "credential_reconnect_required"
+			if tc.failure == "MAX_LIFETIME_EXCEEDED" {
+				expectedCode = "credential_max_lifetime_exceeded"
+			}
+			if got.Decision != "deny" || got.ReasonCode != expectedCode {
+				t.Fatalf("decision/code = %s/%s", got.Decision, got.ReasonCode)
+			}
+			if tc.contains == "" {
+				if got.Reason != "the session credential could not be released" {
+					t.Fatalf("reason = %q", got.Reason)
+				}
+			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect CONNECTOR_ID --workspace WORKSPACE") {
+				t.Fatalf("reason = %q", got.Reason)
+			}
+			for _, forbidden := range []string{"person@example.com", "token-value", "owner-subject-token"} {
+				if strings.Contains(got.Reason, forbidden) || strings.Contains(audit.String(), forbidden) {
+					t.Fatal("sensitive value leaked")
+				}
+			}
+		})
+	}
+}

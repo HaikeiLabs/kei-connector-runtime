@@ -48,7 +48,8 @@ type connectorResolveResponse struct {
 		ExpireTime  string `json:"expire_time"`
 	} `json:"credential"`
 	Failure *struct {
-		Reason string `json:"reason"`
+		Reason        string `json:"reason"`
+		ReconnectHint string `json:"reconnect_hint"`
 	} `json:"failure"`
 }
 
@@ -97,7 +98,7 @@ func (c *Client) resolveConnector(ctx context.Context, subjectToken, connectorID
 	held := heldConnectorToken{connectorID: decoded.ConnectorID, issuer: decoded.Issuer, resource: decoded.Resource, accountModel: decoded.AccountModel}
 	switch {
 	case decoded.Failure != nil && decoded.Failure.Reason != "":
-		return held, &DeniedError{Provider: connectorID, Reason: decoded.Failure.Reason}
+		return held, &DeniedError{Provider: connectorID, Reason: decoded.Failure.Reason, ReconnectHint: safeReconnectHint(decoded.Failure.ReconnectHint)}
 	case decoded.Credential == nil || decoded.Credential.AccessToken == "":
 		return held, &DeniedError{Provider: connectorID, Reason: ReasonNotConnected}
 	case decoded.Credential.TokenType != "" && !strings.EqualFold(decoded.Credential.TokenType, "bearer"):

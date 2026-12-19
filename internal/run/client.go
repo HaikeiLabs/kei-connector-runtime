@@ -20,6 +20,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
@@ -119,7 +120,11 @@ func finishRun(done runDone, stderr io.Writer) int {
 	case "no_session":
 		fmt.Fprintln(stderr, "Error: no active kei-proxy session; the harness must start one with PUT /v1/session (fail closed)")
 	case "connector_not_connected", "connector_reconnect_required":
-		fmt.Fprintf(stderr, "Error: run denied (%s): the session subject must (re)connect this provider\n", done.ReasonCode)
+		if credrelease.IsReconnectMessage(done.Reason) {
+			fmt.Fprintf(stderr, "Error: run denied (%s): %s\n", done.ReasonCode, done.Reason)
+		} else {
+			fmt.Fprintf(stderr, "Error: run denied (%s): the session subject must (re)connect this provider\n", done.ReasonCode)
+		}
 	default:
 		fmt.Fprintf(stderr, "Error: run denied (%s): %s\n", done.ReasonCode, done.Reason)
 	}

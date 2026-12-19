@@ -23,8 +23,9 @@ const ReasonNoSession = "NO_SESSION"
 // DeniedError is a connect/deny decision for one provider: the session has no
 // usable credential for it. It never carries credential material.
 type DeniedError struct {
-	Provider string
-	Reason   string // an I11 failure reason or one of the Reason* constants
+	Provider      string
+	Reason        string // an I11 failure reason or one of the Reason* constants
+	ReconnectHint string
 }
 
 func (e *DeniedError) Error() string {
@@ -61,6 +62,7 @@ type Store struct {
 	tokens       map[string][]byte
 	expiries     map[string]string // of tokens, "" for none
 	failures     map[string]string
+	hints        map[string]string
 	loadErr      error
 	// connectorTokens are per-connector credentials (UseConnector), by
 	// connector and resource.
@@ -102,7 +104,7 @@ func (s *Store) Load(ctx context.Context, subject, subjectToken string) error {
 		return err
 	}
 	s.subject, s.subjectToken = subject, subjectToken
-	s.tokens, s.expiries, s.failures = res.tokens, res.expiries, res.failures
+	s.tokens, s.expiries, s.failures, s.hints = res.tokens, res.expiries, res.failures, res.hints
 	return nil
 }
 
@@ -120,6 +122,7 @@ func (s *Store) flushLocked() {
 		zero(held.token)
 	}
 	s.connectorTokens = nil
+	s.hints = nil
 	s.tokens, s.expiries, s.failures, s.subject, s.subjectToken, s.loadErr = nil, nil, nil, "", "", nil
 }
 
@@ -167,6 +170,7 @@ func (s *Store) reject(provider string, gen uint64) {
 		s.failures = map[string]string{}
 	}
 	s.failures[provider] = ReasonProviderUnauthorized
+	delete(s.hints, provider)
 }
 
 func (s *Store) take(subject, provider string) (string, uint64, error) {
@@ -188,7 +192,7 @@ func (s *Store) deniedLocked(provider string) error {
 	case s.subjectToken == "":
 		return &DeniedError{Provider: provider, Reason: ReasonNoSession}
 	case s.failures[provider] != "":
-		return &DeniedError{Provider: provider, Reason: s.failures[provider]}
+		return &DeniedError{Provider: provider, Reason: s.failures[provider], ReconnectHint: s.hints[provider]}
 	}
 	return &DeniedError{Provider: provider, Reason: ReasonNotConnected}
 }
@@ -239,11 +243,16 @@ func (s *Store) replaceLocked(provider string, res resolved) error {
 			reason = ReasonNotConnected
 		}
 		s.failures[provider] = reason
-		return &DeniedError{Provider: provider, Reason: reason}
+		if s.hints == nil {
+			s.hints = map[string]string{}
+		}
+		s.hints[provider] = res.hints[provider]
+		return &DeniedError{Provider: provider, Reason: reason, ReconnectHint: res.hints[provider]}
 	}
 	s.tokens[provider] = append([]byte(nil), b...)
 	s.expiries[provider] = res.expiries[provider]
 	delete(s.failures, provider)
+	delete(s.hints, provider)
 	return nil
 }
 

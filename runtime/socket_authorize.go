@@ -1414,7 +1414,9 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 			}
 			resp.Reason = "the session credential could not be released"
 			if errors.As(releaseErr, &denied) {
-				if resp.ReasonCode == "credential_release_failed" {
+				if reason := credrelease.ReconnectMessage(denied.Reason, denied.ReconnectHint); reason != "" {
+					resp.Reason = reason
+				} else if resp.ReasonCode == "credential_release_failed" {
 					if reason := safeCredentialReleaseReason(denied.Reason); reason != "" {
 						resp.Reason += ": " + reason
 					}

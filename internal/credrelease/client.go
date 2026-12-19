@@ -101,8 +101,9 @@ type resolveResponse struct {
 		ExpireTime  string `json:"expire_time"`
 	} `json:"credentials"`
 	Failures []struct {
-		Provider string `json:"provider"`
-		Reason   string `json:"reason"`
+		Provider      string `json:"provider"`
+		Reason        string `json:"reason"`
+		ReconnectHint string `json:"reconnect_hint"`
 	} `json:"failures"`
 }
 
@@ -113,6 +114,7 @@ type resolved struct {
 	tokens   map[string][]byte
 	expiries map[string]string
 	failures map[string]string
+	hints    map[string]string
 }
 
 // resolve calls I11 once. providers nil fetches every connection.
@@ -155,10 +157,11 @@ func (c *Client) resolve(ctx context.Context, subjectToken string, providers []s
 		// The decode error may quote the body, so it is dropped.
 		return resolved{}, requestError(fmt.Errorf("%w: malformed response", ErrUnavailable), req, requestID, resp)
 	}
-	out := resolved{tokens: map[string][]byte{}, expiries: map[string]string{}, failures: map[string]string{}}
+	out := resolved{tokens: map[string][]byte{}, expiries: map[string]string{}, failures: map[string]string{}, hints: map[string]string{}}
 	for _, f := range decoded.Failures {
 		if f.Provider != "" {
 			out.failures[f.Provider] = f.Reason
+			out.hints[f.Provider] = safeReconnectHint(f.ReconnectHint)
 		}
 	}
 	for _, cr := range decoded.Credentials {
@@ -171,6 +174,7 @@ func (c *Client) resolve(ctx context.Context, subjectToken string, providers []s
 		out.tokens[cr.Provider] = []byte(cr.AccessToken)
 		out.expiries[cr.Provider] = cr.ExpireTime
 		delete(out.failures, cr.Provider)
+		delete(out.hints, cr.Provider)
 	}
 	return out, nil
 }
