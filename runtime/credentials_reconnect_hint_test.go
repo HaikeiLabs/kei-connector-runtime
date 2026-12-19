@@ -17,16 +17,23 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 	now := time.Now().UTC()
 	const connectorID = "11111111-1111-4111-8111-111111111111"
 	const workspaceID = "22222222-2222-4222-8222-222222222222"
-	for _, tc := range []struct{ hint, failure, contains string }{
-		{"refresh_unavailable", "RECONNECT_REQUIRED", "Your access expired, and Kei has no permission to renew it."},
-		{"refresh_rejected", "RECONNECT_REQUIRED", "The provider refused to renew your access."},
-		{"scope_migration_required", "RECONNECT_REQUIRED", "This connector now needs different permissions."},
-		{"resource_changed", "RECONNECT_REQUIRED", "This connector now points to a different server."},
-		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "This connection reached its time limit."},
-		{"person@example.com token-value", "RECONNECT_REQUIRED", ""},
-		{"", "RECONNECT_REQUIRED", ""},
+	for _, tc := range []struct{ hint, failure, contains, model string }{
+		{"refresh_unavailable", "RECONNECT_REQUIRED", "Your access expired, and Kei has no permission to renew it.", "per_user"},
+		{"refresh_rejected", "RECONNECT_REQUIRED", "The provider refused to renew your access.", "per_user"},
+		{"scope_migration_required", "RECONNECT_REQUIRED", "This connector now needs different permissions.", "per_user"},
+		{"resource_changed", "RECONNECT_REQUIRED", "This connector now points to a different server.", "per_user"},
+		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "This connection reached its time limit.", "per_user"},
+		{"person@example.com token-value", "RECONNECT_REQUIRED", "", "per_user"},
+		{"", "RECONNECT_REQUIRED", "", "per_user"},
+		{"refresh_unavailable", "RECONNECT_REQUIRED", "The shared account's access expired", "shared"},
+		{"refresh_rejected", "RECONNECT_REQUIRED", "The shared account's access", "shared"},
+		{"scope_migration_required", "RECONNECT_REQUIRED", "different permissions", "shared"},
+		{"resource_changed", "RECONNECT_REQUIRED", "different server", "shared"},
+		{"max_lifetime_exceeded", "MAX_LIFETIME_EXCEEDED", "time limit", "shared"},
+		{"person@example.com token-value", "RECONNECT_REQUIRED", "", "shared"},
+		{"", "RECONNECT_REQUIRED", "", "shared"},
 	} {
-		t.Run(tc.hint, func(t *testing.T) {
+		t.Run(tc.model+"/"+tc.hint, func(t *testing.T) {
 			var doc map[string]any
 			if err := json.Unmarshal(v2SharedCredentialReleaseBundle(t, now, "users/me"), &doc); err != nil {
 				t.Fatal(err)
@@ -35,7 +42,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 			doc["identities"] = []any{map[string]any{"source": "discord", "external_id": "discord-user-1", "user_id": "user-alice", "status": "linked", "groups": []string{"mail"}, "subject_token": "owner-subject-token", "expire_time": now.Add(time.Hour).Format(time.RFC3339Nano)}}
 			set := doc["policy_set"].(map[string]any)
 			connector := set["connectors"].([]any)[0].(map[string]any)
-			connector["provider"], connector["kind"], connector["account_model"] = "gmail", "native", "per_user"
+			connector["provider"], connector["kind"], connector["account_model"] = "gmail", "native", tc.model
 			connector["capabilities"] = []any{map[string]any{"name": "gmail.messages.list", "mutating": false}}
 			set["tool_policies"].([]any)[0].(map[string]any)["selector"] = map[string]any{"source_principal": "group:mail", "tool": "github.read_repo", "connector_id": "conn-fixture-0001"}
 			bundle, err := json.Marshal(doc)
@@ -44,7 +51,12 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 			}
 			bundle = []byte(strings.ReplaceAll(strings.ReplaceAll(string(bundle), "conn-fixture-0001", connectorID), "ws-fixture-0001", workspaceID))
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{map[string]string{"provider": "gmail", "reason": tc.failure, "reconnect_hint": tc.hint}}})
+				failure := map[string]string{"provider": "gmail", "reason": tc.failure, "reconnect_hint": tc.hint}
+				if r.URL.Path == credrelease.ResolvePath {
+					_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{failure}})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]any{"failure": failure})
+				}
 			}))
 			defer srv.Close()
 			var audit strings.Builder
@@ -81,8 +93,17 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 				if got.Reason != "the session credential could not be released" {
 					t.Fatalf("reason = %q", got.Reason)
 				}
-			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect "+connectorID+` --workspace "<workspace name>"`) {
-				t.Fatalf("reason = %q", got.Reason)
+			} else {
+				command := "connect"
+				if tc.model == "shared" {
+					command = "reconnect"
+					if !strings.Contains(got.Reason, "organization administrator") || strings.Contains(got.Reason, "Your access") || strings.Contains(got.Reason, "your access") {
+						t.Fatalf("shared reason = %q", got.Reason)
+					}
+				}
+				if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors "+command+" "+connectorID+` --workspace "<workspace name>"`) {
+					t.Fatalf("reason = %q", got.Reason)
+				}
 			}
 			for _, forbidden := range []string{"person@example.com", "token-value", "owner-subject-token"} {
 				if strings.Contains(got.Reason, forbidden) || strings.Contains(audit.String(), forbidden) {

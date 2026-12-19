@@ -77,3 +77,38 @@ func TestReconnectHintIdentifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestReconnectHintStoredAfterFailedRefetch(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"credentials": []any{map[string]string{"provider": "gmail", "access_token": "fixture-token", "token_type": "Bearer"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{map[string]string{"provider": "gmail", "reason": "RECONNECT_REQUIRED", "reconnect_hint": "refresh_rejected"}}})
+	}))
+	defer srv.Close()
+	store := NewStore(NewClient(srv.URL, "runtime-token", time.Second))
+	if err := store.Load(context.Background(), "subject", "subject-token"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		err := store.Use(context.Background(), "subject", "gmail", func(string) error { return ErrProviderUnauthorized })
+		var denied *DeniedError
+		if !errors.As(err, &denied) || denied.Reason != ReasonReconnectRequired || denied.ReconnectHint != "refresh_rejected" {
+			t.Fatalf("use %d denial = %#v", i, denied)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("requests = %d, want 2", calls)
+	}
+}
+
+func TestReconnectHintUnknownAccountModel(t *testing.T) {
+	for _, model := range []string{"", "domain_delegation", "unknown"} {
+		if got := ReconnectMessageForAccount(ReasonReconnectRequired, "refresh_rejected", "", model); got != "" {
+			t.Fatalf("model %q: got %q", model, got)
+		}
+	}
+}

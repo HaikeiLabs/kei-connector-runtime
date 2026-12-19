@@ -19,6 +19,14 @@ func safeReconnectHint(hint string) string {
 
 // ReconnectMessage returns a fixed, safe explanation for a recognized failure.
 func ReconnectMessage(reason, hint, connectorID string) string {
+	return ReconnectMessageForAccount(reason, hint, connectorID, "per_user")
+}
+
+// ReconnectMessageForAccount returns guidance only for a known account model.
+func ReconnectMessageForAccount(reason, hint, connectorID, accountModel string) string {
+	if accountModel != "per_user" && accountModel != "shared" {
+		return ""
+	}
 	if reason != ReasonReconnectRequired && reason != ReasonMaxLifetimeExceeded {
 		return ""
 	}
@@ -37,9 +45,20 @@ func ReconnectMessage(reason, hint, connectorID string) string {
 	default:
 		return ""
 	}
+	if accountModel == "shared" {
+		switch hint {
+		case "refresh_unavailable":
+			explanation = "The shared account's access expired, and Kei has no permission to renew it."
+		case "refresh_rejected":
+			explanation = "The shared account's access could not be renewed because the provider refused."
+		}
+	}
 	connector := "<id>"
 	if validID(connectorID) {
 		connector = connectorID
+	}
+	if accountModel == "shared" {
+		return explanation + " To reconnect, an organization administrator must run: kei connectors reconnect " + connector + ` --workspace "<workspace name>"`
 	}
 	return explanation + " To reconnect, run: kei connectors connect " + connector + ` --workspace "<workspace name>"`
 }
