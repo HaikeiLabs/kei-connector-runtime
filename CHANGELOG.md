@@ -1,6 +1,88 @@
 # Changelog
 
-## Unreleased
+## proxy-v0.22.1
+
+### Fixed: the command on Claude Code deny records
+
+When a Claude Code settings rule denies a shell call, the deny record now
+names the executable and working directory in `resources_touched`, as the
+call's first record does. Before, the deny record left them empty.
+
+### Fixed: credential release failures report their cause
+
+Unknown credential release failures no longer report that the account is not
+connected. Owner sessions without linked credentials explain how to enable
+owner connections or link an identity.
+
+### Added: local opt-out for first-party diagnostics
+
+First-party eligibility now comes from the daemon's cached control-plane policy. Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable first-party diagnostics for a runtime process, even when admin settings enable it.
+
+### Security: a deny on an agent's group now denies that agent
+
+Policy bundles may carry the optional `agent_group_memberships` field, the
+effective groups of each agent assigned to the installation. A deny policy
+whose source is `group:<name>` now also denies a call made by an agent in that
+group, on every local path: harness tools, connector plans, unregistered tools,
+Pi paths, shell commands and MCP tools. An agent's groups never satisfy a
+permit. Bundles without the field decide exactly as before. Requires
+kei-connector-contracts v0.24.0.
+
+### Security: environment assignments are not recorded as the executable
+
+Environment assignments before a shell command could be recorded as the
+command's executable in harness tool records. They are now skipped, and no
+part of an assignment is recorded. When the executable cannot be told apart
+from an assignment's value, it is left out of the record.
+
+### Added: Pi first-party diagnostics relay
+
+The first-party daemon socket now accepts Pi tool-completion outcomes only: bounded tool name and observed success, error, or unknown outcome. Pi error outcomes use a fixed execution-failed code. Eligibility, freshness, and the unconditional local opt-out remain enforced by the daemon.
+
+### Fixed: reconnect errors explain why a connection needs attention
+
+Known credential reconnect failures now include a safe explanation and the
+command to reconnect, while retaining their existing error codes.
+
+### Added: session responses list the socket features the runtime accepts
+
+`PUT /v1/session` and `GET /v1/session` now return `features`. `trace_v1`
+means `POST /v1/authorize` and `POST /v1/credentials:release` accept the
+optional `trace` object, so an SDK can leave it out for an older runtime, which
+refuses the request with `400`. Clients that don't read the field are
+unaffected.
+
+### Fixed: Agentware run IDs are accepted on the socket
+
+`POST /v1/authorize` and `POST /v1/credentials:release` accept the optional
+`trace` object that newer Agentware SDKs send (`agent_run_id`,
+`parent_agent_run_id`, `linkage`). Before, the runtime answered `400` and the
+SDK denied the call. The audit record now carries the SDK's run and its parent
+with `linkage` `sdk`, in the daemon's trace session, so delegated runs form a
+tree. A malformed `trace` is refused with a `400` that names the field; requests
+without `trace` work as before.
+
+### Added: trace session IDs on audit records
+
+`kei-proxy serve` now keeps a trace session map in `<state>/sessions.json`
+(mode 0600) and stamps decision and harness tool records with a `trace`
+object (trace session ID and root agent run ID, UUIDv7) and a hashed
+`session_ref`, so a conversation's records can be joined across resumes and
+restarts. Entries expire after `KEI_SESSION_MAP_TTL` without use (default
+`720h`). The fields are sent only to a catalog that advertises
+`trace_ref_v1`; older catalogs get the same records as before. The raw
+`KEI_SESSION_ID` token is never written to the map or sent.
+
+### Fixed: trace IDs on Claude Code records and on heartbeat-only installs
+
+`kei-proxy runtime heartbeat` now stamps `trace`, `session_ref` and the
+outcome fields on the audit records it ships, as `kei-proxy serve` does, and
+keeps the trace session map in `sessions.json` in its own state directory.
+Before, harness hook records shipped by the heartbeat service had none of
+these. Both commands also ask the catalog for its contract features on each
+heartbeat; before, the first heartbeat cleared them and turned stamping off.
+
+## Earlier changes
 
 ### Changed: shell syntax hints name the construct and one allowed rewrite
 
