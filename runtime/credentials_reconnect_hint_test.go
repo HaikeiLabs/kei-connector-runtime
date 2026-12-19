@@ -81,7 +81,7 @@ func TestReconnectHintSocketRelease(t *testing.T) {
 				if got.Reason != "the session credential could not be released" {
 					t.Fatalf("reason = %q", got.Reason)
 				}
-			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect "+connectorID+" --workspace "+workspaceID) {
+			} else if !strings.Contains(got.Reason, tc.contains) || !strings.Contains(got.Reason, "kei connectors connect "+connectorID+` --workspace "<workspace name>"`) {
 				t.Fatalf("reason = %q", got.Reason)
 			}
 			for _, forbidden := range []string{"person@example.com", "token-value", "owner-subject-token"} {

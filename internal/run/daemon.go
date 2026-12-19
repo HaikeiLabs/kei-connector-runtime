@@ -194,11 +194,10 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // session's OAuth credential for provider, or the tenant-stored secret of an
 // opaque_ref descriptor.
 type resolvedRef struct {
-	key         string
-	ref         connectorCredentialRef
-	provider    string
-	workspaceID string
-	secret      *policybundle.Connector
+	key      string
+	ref      connectorCredentialRef
+	provider string
+	secret   *policybundle.Connector
 }
 
 func (d *Daemon) run(ctx context.Context, sessionID string, req daemonRunRequest, frames *frameWriter) runDone {
@@ -273,7 +272,7 @@ func (d *Daemon) run(ctx context.Context, sessionID string, req daemonRunRequest
 				return deny("unresolved_reference", "a session credential provides only the token field", 1, connectorIDs, fields)
 			}
 		}
-		subject, refs[i].provider, refs[i].workspaceID = grant.Subject, grant.Provider, grant.WorkspaceID
+		subject, refs[i].provider = grant.Subject, grant.Provider
 	}
 
 	// The route key is minted last, after every reference is authorized, and
@@ -346,7 +345,7 @@ func (d *Daemon) withCredentials(ctx context.Context, sessionID, subject string,
 		var denied *credrelease.DeniedError
 		if !callbackCalled && errors.As(err, &denied) {
 			copy := *denied
-			copy.ConnectorID, copy.WorkspaceID = refs[i].ref.connectorID, refs[i].workspaceID
+			copy.ConnectorID = refs[i].ref.connectorID
 			return &copy
 		}
 		return err

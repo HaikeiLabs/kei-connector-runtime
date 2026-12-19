@@ -24,10 +24,9 @@ const ReasonNoSession = "NO_SESSION"
 // usable credential for it. It never carries credential material.
 type DeniedError struct {
 	Provider      string
-	Reason        string // an I11 failure reason or one of the Reason* constants
+	Reason        string // an identity-service failure reason or one of the Reason* constants
 	ReconnectHint string
 	ConnectorID   string
-	WorkspaceID   string
 }
 
 func (e *DeniedError) Error() string {

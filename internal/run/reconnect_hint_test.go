@@ -29,17 +29,16 @@ func TestReconnectHintRunClient(t *testing.T) {
 func TestReconnectHintRunIdentifiesFailedReference(t *testing.T) {
 	const first = "11111111-1111-4111-8111-111111111111"
 	const second = "22222222-2222-4222-8222-222222222222"
-	const workspace = "33333333-3333-4333-8333-333333333333"
 	d := Daemon{UseCredential: func(_ context.Context, _, _, provider string, fn func(string) error) error {
 		if provider == "second" {
 			return &credrelease.DeniedError{Reason: credrelease.ReasonReconnectRequired, ReconnectHint: "refresh_rejected"}
 		}
 		return fn("held")
 	}}
-	refs := []resolvedRef{{ref: connectorCredentialRef{connectorID: first}, provider: "first", workspaceID: workspace}, {ref: connectorCredentialRef{connectorID: second}, provider: "second", workspaceID: workspace}}
+	refs := []resolvedRef{{ref: connectorCredentialRef{connectorID: first}, provider: "first"}, {ref: connectorCredentialRef{connectorID: second}, provider: "second"}}
 	err := d.withCredentials(context.Background(), "session", "subject", refs, nil, func([]string, []string) { t.Fatal("unexpected spawn") })
 	_, reason, _ := invoke.CredentialDenial(err)
-	if !strings.Contains(reason, "kei connectors connect "+second+" --workspace "+workspace) || strings.Contains(reason, first) {
+	if !strings.Contains(reason, "kei connectors connect "+second+` --workspace "<workspace name>"`) || strings.Contains(reason, first) {
 		t.Fatalf("reason = %q", reason)
 	}
 }

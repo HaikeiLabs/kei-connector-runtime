@@ -48,12 +48,12 @@ func TestReconnectHintAcrossReleasePaths(t *testing.T) {
 				if !errors.As(err, &denied) || denied.Reason != tc.reason {
 					t.Fatalf("denial = %v", err)
 				}
-				msg := ReconnectMessage(denied.Reason, denied.ReconnectHint, "", "")
+				msg := ReconnectMessage(denied.Reason, denied.ReconnectHint, "")
 				if tc.hint == "" || strings.Contains(tc.hint, "@") {
 					if msg != "" || denied.ReconnectHint != "" {
 						t.Fatal("untrusted hint retained")
 					}
-				} else if !strings.Contains(msg, "kei connectors connect <id> --workspace <workspace>") {
+				} else if !strings.Contains(msg, "kei connectors connect <id> --workspace \"<workspace name>\"") {
 					t.Fatalf("message = %q", msg)
 				}
 				if strings.Contains(err.Error(), tc.hint) && tc.hint != "" {
@@ -66,14 +66,12 @@ func TestReconnectHintAcrossReleasePaths(t *testing.T) {
 
 func TestReconnectHintIdentifiers(t *testing.T) {
 	const connector = "11111111-1111-4111-8111-111111111111"
-	const workspace = "22222222-2222-4222-8222-222222222222"
-	for _, tc := range []struct{ connector, workspace, want string }{
-		{connector, workspace, "kei connectors connect " + connector + " --workspace " + workspace},
-		{"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", workspace, "kei connectors connect AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA --workspace " + workspace},
-		{"person@example.com", "bad;command", "kei connectors connect <id> --workspace <workspace>"},
-		{connector, "", "kei connectors connect " + connector + " --workspace <workspace>"},
+	for _, tc := range []struct{ connector, want string }{
+		{connector, `kei connectors connect ` + connector + ` --workspace "<workspace name>"`},
+		{"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", `kei connectors connect AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA --workspace "<workspace name>"`},
+		{"person@example.com", `kei connectors connect <id> --workspace "<workspace name>"`},
 	} {
-		got := ReconnectMessage(ReasonReconnectRequired, "refresh_rejected", tc.connector, tc.workspace)
+		got := ReconnectMessage(ReasonReconnectRequired, "refresh_rejected", tc.connector)
 		if got != "The provider refused to renew your access. To reconnect, run: "+tc.want {
 			t.Errorf("message = %q", got)
 		}

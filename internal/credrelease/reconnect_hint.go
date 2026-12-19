@@ -18,7 +18,7 @@ func safeReconnectHint(hint string) string {
 }
 
 // ReconnectMessage returns a fixed, safe explanation for a recognized failure.
-func ReconnectMessage(reason, hint, connectorID, workspaceID string) string {
+func ReconnectMessage(reason, hint, connectorID string) string {
 	if reason != ReasonReconnectRequired && reason != ReasonMaxLifetimeExceeded {
 		return ""
 	}
@@ -37,14 +37,11 @@ func ReconnectMessage(reason, hint, connectorID, workspaceID string) string {
 	default:
 		return ""
 	}
-	connector, workspace := "<id>", "<workspace>"
+	connector := "<id>"
 	if validID(connectorID) {
 		connector = connectorID
 	}
-	if validID(workspaceID) {
-		workspace = workspaceID
-	}
-	return explanation + " To reconnect, run: kei connectors connect " + connector + " --workspace " + workspace
+	return explanation + " To reconnect, run: kei connectors connect " + connector + ` --workspace "<workspace name>"`
 }
 
 func validID(value string) bool {
