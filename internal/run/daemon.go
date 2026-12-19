@@ -34,6 +34,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/contract"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/connector/invoke"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/credrelease"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
@@ -336,7 +337,18 @@ func (d *Daemon) withCredentials(ctx context.Context, sessionID, subject string,
 		if refs[i].secret != nil {
 			return invoke.UseSecret(ctx, d.Secrets, *refs[i].secret, use)
 		}
-		return d.UseCredential(ctx, sessionID, subject, refs[i].provider, use)
+		callbackCalled := false
+		err := d.UseCredential(ctx, sessionID, subject, refs[i].provider, func(token string) error {
+			callbackCalled = true
+			return use(token)
+		})
+		var denied *credrelease.DeniedError
+		if !callbackCalled && errors.As(err, &denied) {
+			copy := *denied
+			copy.ConnectorID = refs[i].ref.connectorID
+			return &copy
+		}
+		return err
 	}
 	return enter(0, append([]string(nil), env...), nil)
 }

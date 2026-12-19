@@ -96,6 +96,9 @@ func credentialDenial(err error) (*denial, *json.RawMessage) {
 		dn = deny("connector_not_connected", "the session subject has not connected this provider")
 	case credrelease.ReasonReconnectRequired, credrelease.ReasonMaxLifetimeExceeded, credrelease.ReasonProviderUnauthorized:
 		dn = deny("connector_reconnect_required", "the provider connection must be reconnected")
+		if reason := credrelease.ReconnectMessage(de.Reason, de.ReconnectHint, de.ConnectorID); reason != "" {
+			dn.reason = reason
+		}
 	case "SUBJECT_UNLINKED":
 		dn = deny("subject_unlinked", "the session subject is not linked")
 	default:
