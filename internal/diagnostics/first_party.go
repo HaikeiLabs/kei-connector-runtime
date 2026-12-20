@@ -145,7 +145,14 @@ func validFirstPartyOutcome(event ToolOutcome) bool {
 	case HarnessCodex:
 		return event.Outcome == OutcomeSuccess
 	case HarnessOpenCode:
-		return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
+		switch event.Outcome {
+		case OutcomeSuccess:
+			return event.ErrorCode == ""
+		case OutcomeError:
+			return event.ErrorCode == ErrorExecutionFailed
+		default:
+			return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
+		}
 	case HarnessPi:
 		if event.Outcome == OutcomeError {
 			return event.ErrorCode == ErrorExecutionFailed

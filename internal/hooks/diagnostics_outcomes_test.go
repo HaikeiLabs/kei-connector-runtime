@@ -23,16 +23,20 @@ func (r *recordingOutcomeDiagnostics) RecordToolOutcomeLog(event diagnostics.Too
 
 func TestHookReportsOnlySupportedOutcomesToFirstPartyRecorder(t *testing.T) {
 	recorder := &recordingOutcomeDiagnostics{}
-	for _, input := range []string{
-		`{"tool_name":"Read","hook_event_name":"PostToolUse"}`,
-		`{"tool_name":"Read","hook_event_name":"PreToolUse","native_decision":"deny"}`,
+	for _, test := range []struct {
+		kind  string
+		input string
+	}{
+		{kind: "codex", input: `{"tool_name":"Read","hook_event_name":"PostToolUse"}`},
+		{kind: "codex", input: `{"tool_name":"Read","hook_event_name":"PreToolUse","native_decision":"deny"}`},
+		{kind: "opencode", input: `{"tool_name":"bash","phase":"post","execution_outcome":"success"}`},
 	} {
-		code := ReportPermissions([]string{"codex"}, strings.NewReader(input), io.Discard, Config{FirstPartyDiagnostics: recorder})
+		code := ReportPermissions([]string{test.kind}, strings.NewReader(test.input), io.Discard, Config{FirstPartyDiagnostics: recorder})
 		if code != 0 {
-			t.Fatalf("hook exit code = %d", code)
+			t.Fatalf("%s hook exit code = %d", test.kind, code)
 		}
 	}
-	if len(recorder.events) != 1 || recorder.events[0].Harness != diagnostics.HarnessCodex || recorder.events[0].ToolName != "Read" || recorder.events[0].Outcome != diagnostics.OutcomeSuccess {
+	if len(recorder.events) != 2 || recorder.events[0].Harness != diagnostics.HarnessCodex || recorder.events[0].ToolName != "Read" || recorder.events[0].Outcome != diagnostics.OutcomeSuccess || recorder.events[1].Harness != diagnostics.HarnessOpenCode || recorder.events[1].ToolName != "shell" || recorder.events[1].Outcome != diagnostics.OutcomeSuccess {
 		t.Fatalf("unexpected events without runtime credentials: %+v", recorder.events)
 	}
 }
@@ -73,7 +77,7 @@ func TestDiagnosticOutcomeExcludesUntrustedHookContent(t *testing.T) {
 		{"claude", `"hook_event_name":"PostToolUse"`},
 		{"claude", `"hook_event_name":"PostToolUseFailure"`},
 		{"codex", `"hook_event_name":"PostToolUse"`},
-		{"opencode", `"phase":"post"`},
+		{"opencode", `"phase":"post","execution_outcome":"success"`},
 	}
 	for _, tc := range cases {
 		cleanInput := ToolInput{ToolName: "Bash", EventName: "PostToolUse"}
@@ -81,7 +85,7 @@ func TestDiagnosticOutcomeExcludesUntrustedHookContent(t *testing.T) {
 			cleanInput.EventName = "PostToolUseFailure"
 		}
 		if tc.kind == "opencode" {
-			cleanInput = ToolInput{ToolName: "bash", Phase: "post"}
+			cleanInput = ToolInput{ToolName: "bash", Phase: "post", ExecutionOutcome: "success"}
 		}
 		clean, ok := diagnosticOutcome(tc.kind, cleanInput)
 		if !ok {
@@ -125,7 +129,10 @@ func TestDiagnosticOutcomeCoverageIsConservative(t *testing.T) {
 		{name: "codex success", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUse"}, outcome: diagnostics.OutcomeSuccess, harness: diagnostics.HarnessCodex, want: true},
 		{name: "codex missing callback is not failure", kind: "codex", input: ToolInput{ToolName: "Read", Phase: "post"}, want: false},
 		{name: "codex failure is not reported by post hook", kind: "codex", input: ToolInput{ToolName: "Read", EventName: "PostToolUseFailure"}, want: false},
-		{name: "opencode post is unknown", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode v2 success", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post", ExecutionOutcome: "success"}, outcome: diagnostics.OutcomeSuccess, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode v2 error", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post", ExecutionOutcome: "error"}, outcome: diagnostics.OutcomeError, code: diagnostics.ErrorExecutionFailed, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode legacy post is unknown", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
+		{name: "opencode unrecognized outcome remains unknown", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "post", ExecutionOutcome: "raw-error-canary"}, outcome: diagnostics.OutcomeUnknown, harness: diagnostics.HarnessOpenCode, want: true},
 		{name: "opencode pre is not completion", kind: "opencode", input: ToolInput{ToolName: "bash", Phase: "pre"}, want: false},
 	}
 	for _, tc := range tests {

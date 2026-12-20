@@ -61,8 +61,11 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   `error.category=tool_execution` and `error.code=execution_failed`.
 - Codex: observed `PostToolUse` maps to success (INFO/9). Its hook is
   success-only; a missing post is not failure or denial.
-- OpenCode: observed `tool.execute.after` (`phase=post`) maps to unknown
-  (INFO/9); the callback does not establish success or failure.
+- OpenCode: observed V2 `tool.execute.after` (`phase=post`) maps its bounded
+  `status=completed|error` to success (INFO/9) or error (ERROR/17). Only the
+  derived `execution_outcome=success|error` is sent to the runtime hook parser;
+  legacy V1 callbacks or unrecognized/missing statuses remain unknown. Raw
+  result and error payloads are never read or forwarded.
 - Pi: observed `tool_execution_end` maps its explicit `isError` boolean to
   success or error; absent/unknown `isError` maps to unknown. Error outcomes
   use only `error.category=tool_execution` and
