@@ -29,7 +29,10 @@ var firstPartyToolName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
 
 // FirstPartyExporter is an independent, content-free HTTP JSON log sink. Its
 // credential and destination are never shared with the customer OTLP sink.
-// Callers must supply the installation token from trusted runtime config only.
+// Every record is gated against the embedded diagnostics allowlist
+// (docs/contracts/diagnostics_allowlist.json) before send: only allowlisted
+// attribute keys and event names ship. Callers must supply the installation
+// token from trusted runtime config only.
 type FirstPartyExporter struct {
 	client      *http.Client
 	token       string
@@ -203,9 +206,28 @@ func (e *FirstPartyExporter) sendBatch(ctx context.Context, first *logspb.LogRec
 		}
 	}
 send:
+	// Pre-send allowlist gate (docs/contracts/diagnostics_allowlist.json): a
+	// record whose event name is not allowlisted is dropped whole and counted
+	// under "not_allowlisted"; non-allowlisted attribute keys and email-shaped
+	// attribute values are dropped from the records that do ship.
+	records := make([]*logspb.LogRecord, 0, len(batch))
+	notAllowlisted := 0
+	for _, record := range batch {
+		if gated := allowlistFirstPartyRecord(record); gated != nil {
+			records = append(records, gated)
+		} else {
+			notAllowlisted++
+		}
+	}
+	if notAllowlisted > 0 {
+		e.delivery.batchDropped(notAllowlisted, "not_allowlisted")
+	}
+	if len(records) == 0 {
+		return
+	}
 	request := &collectlogs.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{
-		Resource:  &resourcepb.Resource{Attributes: []*commonpb.KeyValue{stringKeyValue("service.name", "kei-connector-runtime"), stringKeyValue("service.namespace", "kei")}},
-		ScopeLogs: []*logspb.ScopeLogs{{Scope: &commonpb.InstrumentationScope{Name: logScopeName}, LogRecords: batch}},
+		Resource:  &resourcepb.Resource{Attributes: allowlistFirstPartyResource([]*commonpb.KeyValue{stringKeyValue("service.name", "kei-connector-runtime"), stringKeyValue("service.namespace", "kei")})},
+		ScopeLogs: []*logspb.ScopeLogs{{Scope: &commonpb.InstrumentationScope{Name: logScopeName}, LogRecords: records}},
 	}}}
 	body, err := (protojson.MarshalOptions{UseEnumNumbers: true}).Marshal(request)
 	if err != nil {
