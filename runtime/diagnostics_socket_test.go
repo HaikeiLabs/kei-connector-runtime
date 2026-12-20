@@ -14,8 +14,8 @@ import (
 )
 
 type recordingFirstPartyDiagnostics struct {
-	events  []diagnostics.ToolOutcome
-	traces  []diagnostics.TraceRef
+	events []diagnostics.ToolOutcome
+	traces []diagnostics.TraceRef
 }
 
 func firstPartyDiagnosticRequest(target, body string) *http.Request {
