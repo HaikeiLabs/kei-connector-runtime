@@ -68,10 +68,26 @@ func TestFirstPartySocketReporterFailsOpenWhenDaemonUnavailable(t *testing.T) {
 	}
 }
 
+func TestFirstPartyToolOutcomeRequestAcceptsOpenCodeStatus(t *testing.T) {
+	for _, event := range []ToolOutcome{
+		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeSuccess},
+		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
+	} {
+		request, ok := NewFirstPartyToolOutcomeRequest(event)
+		if !ok {
+			t.Fatalf("rejected OpenCode status: %+v", event)
+		}
+		got, ok := request.ToolOutcome()
+		if !ok || got != event {
+			t.Fatalf("round trip = %+v, %v; want %+v", got, ok, event)
+		}
+	}
+}
+
 func TestFirstPartyToolOutcomeRequestRejectsUnsupportedProjection(t *testing.T) {
 	invalid := []ToolOutcome{
 		{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
-		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeSuccess},
+		{Harness: HarnessOpenCode, ToolName: "shell", Outcome: OutcomeError},
 		{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeError},
 		{Harness: HarnessClaudeCode, ToolName: "bad tool", Outcome: OutcomeSuccess},
 	}
