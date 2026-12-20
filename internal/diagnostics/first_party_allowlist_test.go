@@ -75,14 +75,26 @@ func TestFirstPartyEmittedKeysAreAllowlisted(t *testing.T) {
 		{Harness: HarnessPi, ToolName: "shell", Outcome: OutcomeUnknown},
 	}
 	for _, event := range events {
-		if !e.RecordToolOutcomeLog(event) {
+		if !e.RecordToolOutcomeLog(event, TraceRef{}) {
 			t.Fatalf("valid event was not queued: %+v", event)
 		}
 		e.sendBatch(context.Background(), <-e.queue)
 	}
+	// One traced record exercises the trace attribute keys so the exact-set
+	// property covers them: the daemon emits them only for sessions the
+	// resolver already knows.
+	traced := events[0]
+	if !e.RecordToolOutcomeLog(traced, TraceRef{
+		SessionID:        "0195ff2e-7a1b-7cc2-9c34-6f2a1d4e8b90",
+		AgentRunID:       "0195ff2e-7a1b-7cc2-9c34-6f2a1d4e8b91",
+		ParentAgentRunID: "0195ff2e-7a1b-7cc2-9c34-6f2a1d4e8b92",
+	}) {
+		t.Fatal("traced event was not queued")
+	}
+	e.sendBatch(context.Background(), <-e.queue)
 	sent := bodies()
-	if len(sent) != len(events) {
-		t.Fatalf("sent %d batches for %d events", len(sent), len(events))
+	if len(sent) != len(events)+1 {
+		t.Fatalf("sent %d batches for %d events", len(sent), len(events)+1)
 	}
 	emittedResource := map[string]bool{}
 	emittedRecord := map[string]bool{}

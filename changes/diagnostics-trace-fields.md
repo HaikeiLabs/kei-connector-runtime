@@ -1,0 +1,3 @@
+### Added: daemon-resolved trace IDs on first-party tool outcomes
+
+Tool outcomes sent through first-party diagnostics now carry the trace IDs the runtime has already resolved for the hook's session — `kei.trace_session.id`, `kei.agent_run.id` and (when a parent run is known) `kei.agent_run.parent_id` — added to docs/contracts/diagnostics_allowlist.json and gated like every other key. The hook never supplies trace IDs: it presents the session reference it was launched with, and the runtime resolves them read-only from its trace session map (a session the resolver has not stamped sends no trace attributes and nothing is minted). Delivery status now counts accepted, failed and encode-error records per shipped record instead of per pre-gate batch.

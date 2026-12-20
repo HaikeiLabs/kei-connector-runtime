@@ -150,6 +150,11 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// and every heartbeat; new audit fields are sent only when advertised.
 	var features keiruntime.CatalogFeatures
 	sessions := openSessionMap(cfg)
+	// First-party diagnostics read the trace session map; the collector keeps
+	// sole write access to it.
+	if local != nil {
+		local.SetFirstPartyTraceResolver(sessions)
+	}
 	if sessions != nil {
 		// Deferred before the supervisor waits, so it runs after the
 		// collector's final flush.

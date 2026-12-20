@@ -7,7 +7,7 @@ import (
 
 func TestFirstPartyOpenCodeRecordsCompletionWithUnknownOutcome(t *testing.T) {
 	e := testFirstParty(func(r *http.Request) (*http.Response, error) { return response(200), nil })
-	if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessOpenCode, ToolName: "bash", Outcome: OutcomeUnknown}) {
+	if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessOpenCode, ToolName: "bash", Outcome: OutcomeUnknown}, TraceRef{}) {
 		t.Fatal("OpenCode completion callback rejected")
 	}
 	record := <-e.queue

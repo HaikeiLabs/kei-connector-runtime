@@ -1,6 +1,6 @@
 {
   "schema": "kei.diagnostics-allowlist/v1",
-  "description": "The exact set of resource and record attribute keys and event names the first-party diagnostics exporter (FirstPartyExporter) may send today (ADR-054 D7: content-free tool outcomes only). The exporter drops any attribute key or event name not listed here before send, and drops any attribute whose string value is email-shaped. event_names covers the log-record body names and the fixed event.name attribute value.",
+  "description": "The exact set of resource and record attribute keys and event names the first-party diagnostics exporter (FirstPartyExporter) may send today (ADR-054 D7: content-free tool outcomes with daemon-resolved trace IDs only). The exporter drops any attribute key or event name not listed here before send, and drops any attribute whose string value is email-shaped. event_names covers the log-record body names and the fixed event.name attribute value.",
   "resource_attribute_keys": [
     "service.name",
     "service.namespace"
@@ -9,8 +9,11 @@
     "error.category",
     "error.code",
     "event.name",
+    "kei.agent_run.id",
+    "kei.agent_run.parent_id",
     "kei.harness.name",
     "kei.tool.name",
+    "kei.trace_session.id",
     "operation.outcome"
   ],
   "event_names": [

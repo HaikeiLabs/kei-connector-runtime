@@ -231,6 +231,48 @@ func (r *Resolver) runID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bo
 	return id, e.session.Source != SourcePIDFallback, nil
 }
 
+// Lookup returns the trace session for req without minting one. It is the
+// read-only view of Resolve's key selection in its hit cases: a harness key
+// decides when present, the ks key otherwise. An unknown or expired key is a
+// miss. Lookup never writes, never refreshes lastUsed and never cross-links
+// keys: diagnostics paths must read the session map, never become writers.
+func (r *Resolver) Lookup(req Request) (Session, bool) {
+	hasHarness := req.HarnessSessionID != ""
+	if hasHarness && req.HarnessKind == "" || !hasHarness && req.KSToken == "" {
+		return Session{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	if !hasHarness {
+		if e := r.live(r.ks[sha256.Sum256([]byte(req.KSToken))], now); e != nil {
+			return e.session, true
+		}
+		return Session{}, false
+	}
+	if e := r.live(r.harness[harnessKey{kind: req.HarnessKind, native: req.HarnessSessionID}], now); e != nil {
+		return e.session, true
+	}
+	return Session{}, false
+}
+
+// LookupRun returns the recorded agent run ID for (traceSessionID, runKey)
+// without minting one. An unknown session, an unknown run or an empty run
+// key is a miss. The session entry is not refreshed.
+func (r *Resolver) LookupRun(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bool) {
+	if runKey == "" || traceSessionID == uuid.Nil {
+		return uuid.Nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.live(traceSessionID, r.now())
+	if e == nil {
+		return uuid.Nil, false
+	}
+	id, ok := e.runs[runKey]
+	return id, ok
+}
+
 // live returns the entry for id if it exists and has not expired.
 func (r *Resolver) live(id uuid.UUID, now time.Time) *entry {
 	e, ok := r.sessions[id]

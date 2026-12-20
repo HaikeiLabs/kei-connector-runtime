@@ -92,12 +92,43 @@ func (e *FirstPartyExporter) DeliveryStatus() FirstPartyDeliveryStatus {
 	return e.delivery.snapshot(len(e.queue))
 }
 
+// TraceRef carries the trace IDs the daemon resolved for a record's session.
+// The zero value means unknown and sends nothing. Values are UUID strings the
+// session resolver minted; anything else is dropped attribute by attribute,
+// and a parent run ships only with its own run.
+type TraceRef struct {
+	SessionID        string
+	AgentRunID       string
+	ParentAgentRunID string
+}
+
+// firstPartyUUIDShape matches the UUID strings the resolver mints. Any other
+// shape is not a trace ID and never ships.
+var firstPartyUUIDShape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// appendTraceAttributes appends the allowlisted trace attributes for trace.
+// The zero value appends nothing.
+func appendTraceAttributes(attrs []*commonpb.KeyValue, trace TraceRef) []*commonpb.KeyValue {
+	if firstPartyUUIDShape.MatchString(trace.SessionID) {
+		attrs = append(attrs, stringKeyValue("kei.trace_session.id", trace.SessionID))
+	}
+	if firstPartyUUIDShape.MatchString(trace.AgentRunID) {
+		attrs = append(attrs, stringKeyValue("kei.agent_run.id", trace.AgentRunID))
+		if firstPartyUUIDShape.MatchString(trace.ParentAgentRunID) {
+			attrs = append(attrs, stringKeyValue("kei.agent_run.parent_id", trace.ParentAgentRunID))
+		}
+	}
+	return attrs
+}
+
 // RecordToolOutcomeLog accepts only bounded first-party harness completion
 // callbacks. Codex exposes success-only callbacks; OpenCode's after callback
 // has no result signal and is recorded as unknown. Pi reports only its
 // observed tool-completion outcome. Missing callbacks never imply failure,
 // and duration is omitted because these producers provide no trusted measurement.
-func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+// trace carries the trace IDs the daemon resolved for the record's session;
+// the zero value sends no trace attributes.
+func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome, trace TraceRef) bool {
 	if e == nil {
 		return false
 	}
@@ -121,6 +152,7 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome) bool {
 		record.SeverityText = "ERROR"
 		record.Attributes = append(record.Attributes, stringKeyValue("error.category", "tool_execution"), stringKeyValue("error.code", string(event.ErrorCode)))
 	}
+	record.Attributes = appendTraceAttributes(record.Attributes, trace)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -231,7 +263,7 @@ send:
 	}}}
 	body, err := (protojson.MarshalOptions{UseEnumNumbers: true}).Marshal(request)
 	if err != nil {
-		e.delivery.failed(len(batch), "encode_error", 0)
+		e.delivery.failed(len(records), "encode_error", 0)
 		return
 	}
 	// A single batch has a total 500ms budget, including at most two attempts.
@@ -258,7 +290,7 @@ send:
 		_ = response.Body.Close()
 		lastStatus = response.StatusCode
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			e.delivery.accepted(len(batch), response.StatusCode)
+			e.delivery.accepted(len(records), response.StatusCode)
 			return
 		}
 		lastResult = "http_error"
@@ -266,7 +298,7 @@ send:
 			break
 		}
 	}
-	e.delivery.failed(len(batch), lastResult, lastStatus)
+	e.delivery.failed(len(records), lastResult, lastStatus)
 }
 
 // Shutdown bounds best-effort draining; errors never affect required audit.

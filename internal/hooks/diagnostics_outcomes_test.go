@@ -16,7 +16,7 @@ type recordingOutcomeDiagnostics struct {
 	events []diagnostics.ToolOutcome
 }
 
-func (r *recordingOutcomeDiagnostics) RecordToolOutcomeLog(event diagnostics.ToolOutcome) bool {
+func (r *recordingOutcomeDiagnostics) RecordToolOutcomeLog(event diagnostics.ToolOutcome, _ diagnostics.TraceRef) bool {
 	r.events = append(r.events, event)
 	return true
 }
