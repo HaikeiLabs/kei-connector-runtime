@@ -218,6 +218,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 				_ = keiruntime.AppendLifecycleEvent(cfg.PolicyAuditPath(), cfg.PolicyAuditMaxBytes(), event)
 			}),
 			keiruntime.WithHarnessResync(keiruntime.NewHarnessResync(cfg, os.Getenv)),
+			keiruntime.WithFirstPartyLifecycle(firstPartyDiagnostics),
 		)
 	})
 	if cfg.IsRuntime() {
@@ -231,7 +232,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics))
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -246,7 +247,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures) func(context.Context) error {
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -276,6 +277,7 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 			}
 			return currentPolicyBundleHealth(cfg, &RuntimeIdentity{ID: id.ID, OrgID: id.OrgID, WorkspaceID: id.WorkspaceID})
 		}
+		loop.FirstPartyLifecycle = firstPartyLifecycle
 		slog.Info("runtime_heartbeat_started", "interval", interval.String(), "run_id", runID)
 		if err := loop.Run(ctx, true); err != nil {
 			if IsRuntimeRevocation(err) {

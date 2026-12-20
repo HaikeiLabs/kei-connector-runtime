@@ -333,6 +333,67 @@ func ValidFirstPartyHarness(h Harness) bool {
 	}
 }
 
+// FirstPartyLifecycleRecorder accepts the three bounded lifecycle events the
+// runtime ships about its own health. The catalog accepts exactly the bare
+// names heartbeat_failed, bundle_stale and transcript_capture_drops; a
+// lifecycle record carries only event.name plus, for transcript drops, one
+// non-negative integer count. Producers call these on state transitions,
+// never on every tick.
+type FirstPartyLifecycleRecorder interface {
+	RecordHeartbeatFailedLog() bool
+	RecordBundleStaleLog() bool
+	RecordTranscriptCaptureDropsLog(droppedCount int64) bool
+}
+
+// recordFirstPartyLifecycle queues one INFO lifecycle record whose body is
+// the bare event name. attrs must already be allowlisted keys.
+func (e *FirstPartyExporter) recordFirstPartyLifecycle(eventName string, attrs ...*commonpb.KeyValue) bool {
+	if e == nil {
+		return false
+	}
+	if !e.eligibleNow() {
+		e.delivery.eventDropped("ineligible")
+		return false
+	}
+	record := &logspb.LogRecord{
+		TimeUnixNano:   uint64(time.Now().UnixNano()),
+		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_INFO, SeverityText: "INFO",
+		Body:       stringValue(eventName),
+		Attributes: append([]*commonpb.KeyValue{stringKeyValue("event.name", eventName)}, attrs...),
+	}
+	return e.enqueue(record)
+}
+
+// RecordHeartbeatFailedLog ships heartbeat_failed once per OK-to-failed
+// transition of the runtime heartbeat loop.
+func (e *FirstPartyExporter) RecordHeartbeatFailedLog() bool {
+	return e.recordFirstPartyLifecycle("heartbeat_failed")
+}
+
+// RecordBundleStaleLog ships bundle_stale once per transition of the policy
+// store into stale_but_valid.
+func (e *FirstPartyExporter) RecordBundleStaleLog() bool {
+	return e.recordFirstPartyLifecycle("bundle_stale")
+}
+
+// RecordTranscriptCaptureDropsLog ships transcript_capture_drops with one
+// non-negative integer count. Transcript capture itself lands with ADR-055;
+// the record shape is fixed now so the capture work cannot invent another.
+func (e *FirstPartyExporter) RecordTranscriptCaptureDropsLog(droppedCount int64) bool {
+	if droppedCount < 0 {
+		if e != nil {
+			e.delivery.eventDropped("invalid_event")
+		}
+		return false
+	}
+	return e.recordFirstPartyLifecycle("transcript_capture_drops", int64KeyValue("kei.transcript.dropped_count", droppedCount))
+}
+
+// int64KeyValue builds one integer attribute.
+func int64KeyValue(key string, value int64) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: value}}}
+}
+
 // enqueue stores record under the exporter lock, counting queue and closed
 // drops. Callers must not hold e.mu.
 func (e *FirstPartyExporter) enqueue(record *logspb.LogRecord) bool {

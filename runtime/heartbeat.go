@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/google/uuid"
 )
 
@@ -287,6 +288,11 @@ type HeartbeatLoop struct {
 	lastLatency   time.Duration
 
 	AppendLifecycle func(LifecycleEvent) error
+	// FirstPartyLifecycle, when set, receives one bounded heartbeat_failed
+	// first-party record per OK-to-failed transition of the loop. The audit
+	// lane above keeps the per-beat outcome; the first-party lane stays
+	// transition-only so a long outage cannot flood the queue.
+	FirstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder
 	// OnResponse, if set, receives each successful heartbeat's response
 	// (the catalog's contract features).
 	OnResponse   func(*HeartbeatResponse)
@@ -369,6 +375,9 @@ func (l *HeartbeatLoop) Record(failure *HeartbeatFailure, next time.Duration) {
 	if failure != nil {
 		outcome, status = failure.Outcome, failure.StatusCode
 		l.failedSinceOK++
+		if l.failedSinceOK == 1 && l.FirstPartyLifecycle != nil {
+			l.FirstPartyLifecycle.RecordHeartbeatFailedLog()
+		}
 	} else {
 		l.failedSinceOK = 0
 	}

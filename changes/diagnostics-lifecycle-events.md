@@ -1,0 +1,3 @@
+### Added: runtime lifecycle events through first-party diagnostics
+
+The runtime ships three bounded lifecycle events about its own health through first-party diagnostics: heartbeat_failed once per OK-to-failed transition of the heartbeat loop, bundle_stale once per non-stale-to-stale transition of the policy store, and transcript_capture_drops with one non-negative kei.transcript.dropped_count for when transcript capture lands (ADR-055 future work; the record shape is fixed now). All three are INFO records whose body is the bare event name; the event names and the count key join docs/contracts/diagnostics_allowlist.json. Transition-only emission keeps a long outage from flooding the 64-entry queue; the audit lane keeps per-beat and per-poll detail.
