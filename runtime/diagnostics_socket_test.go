@@ -14,8 +14,20 @@ import (
 )
 
 type recordingFirstPartyDiagnostics struct {
-	events  []diagnostics.ToolOutcome
-	traces  []diagnostics.TraceRef
+	events      []diagnostics.ToolOutcome
+	traces      []diagnostics.TraceRef
+	decisions   []diagnostics.FirstPartyDecision
+	checkErrors []diagnostics.FirstPartyDecision
+}
+
+func (r *recordingFirstPartyDiagnostics) RecordDecisionLog(d diagnostics.FirstPartyDecision) bool {
+	r.decisions = append(r.decisions, d)
+	return true
+}
+
+func (r *recordingFirstPartyDiagnostics) RecordPolicyCheckErrorLog(harness diagnostics.Harness, toolName string) bool {
+	r.checkErrors = append(r.checkErrors, diagnostics.FirstPartyDecision{Harness: harness, ToolName: toolName})
+	return true
 }
 
 func firstPartyDiagnosticRequest(target, body string) *http.Request {
