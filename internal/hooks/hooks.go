@@ -15,14 +15,17 @@ import (
 
 // ToolInput is the common subset of harness hook input used for reporting.
 type ToolInput struct {
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	SessionID      string          `json:"session_id"`
-	ToolUseID      string          `json:"tool_use_id"`
-	CWD            string          `json:"cwd"`
-	EventName      string          `json:"hook_event_name"`
-	Phase          string          `json:"phase"`
-	NativeDecision string          `json:"native_decision"`
+	ToolName  string          `json:"tool_name"`
+	ToolInput json.RawMessage `json:"tool_input"`
+	SessionID string          `json:"session_id"`
+	ToolUseID string          `json:"tool_use_id"`
+	CWD       string          `json:"cwd"`
+	EventName string          `json:"hook_event_name"`
+	Phase     string          `json:"phase"`
+	// ExecutionOutcome is OpenCode V2's bounded completion status mapping;
+	// it is consumed only by diagnostics and is not copied into audit records.
+	ExecutionOutcome string `json:"execution_outcome"`
+	NativeDecision   string `json:"native_decision"`
 	// AgentID and AgentType name the Claude Code subagent an event comes
 	// from; Claude Code sets them on every hook input inside a subagent and
 	// leaves them out for the main agent.

@@ -165,7 +165,14 @@ func validFirstPartyOutcome(event ToolOutcome) bool {
 	case HarnessCodex:
 		return event.Outcome == OutcomeSuccess
 	case HarnessOpenCode:
-		return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
+		switch event.Outcome {
+		case OutcomeSuccess:
+			return event.ErrorCode == ""
+		case OutcomeError:
+			return event.ErrorCode == ErrorExecutionFailed
+		default:
+			return event.Outcome == OutcomeUnknown && event.ErrorCode == ""
+		}
 	case HarnessPi:
 		if event.Outcome == OutcomeError {
 			return event.ErrorCode == ErrorExecutionFailed
@@ -280,7 +287,7 @@ func (e *FirstPartyExporter) RecordDecisionLog(d FirstPartyDecision) bool {
 		}
 	}
 	record := &logspb.LogRecord{
-		TimeUnixNano: uint64(time.Now().UnixNano()),
+		TimeUnixNano:   uint64(time.Now().UnixNano()),
 		SeverityNumber: severity, SeverityText: severityText,
 		Body:       stringValue(harnessName + ".policy_decision"),
 		Attributes: attrs,

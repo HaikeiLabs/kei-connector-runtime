@@ -51,8 +51,8 @@ func decodeFirstPartyBatch(t *testing.T, raw string) struct {
 				Body struct {
 					StringValue string `json:"stringValue"`
 				} `json:"body"`
-				SeverityText  string `json:"severityText"`
-				Attributes []struct {
+				SeverityText string `json:"severityText"`
+				Attributes   []struct {
 					Key   string `json:"key"`
 					Value struct {
 						StringValue string `json:"stringValue"`
@@ -79,8 +79,8 @@ func decodeFirstPartyBatch(t *testing.T, raw string) struct {
 					Body struct {
 						StringValue string `json:"stringValue"`
 					} `json:"body"`
-					SeverityText  string `json:"severityText"`
-					Attributes []struct {
+					SeverityText string `json:"severityText"`
+					Attributes   []struct {
 						Key   string `json:"key"`
 						Value struct {
 							StringValue string `json:"stringValue"`

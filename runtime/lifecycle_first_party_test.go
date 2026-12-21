@@ -27,12 +27,12 @@ func (r *recordingFirstPartyLifecycle) RecordTranscriptCaptureDropsLog(count int
 func TestHeartbeatLoopShipsFirstPartyHeartbeatFailedOnTransition(t *testing.T) {
 	lifecycle := &recordingFirstPartyLifecycle{}
 	loop := &HeartbeatLoop{
-		Client:   &scriptedHeartbeatClient{results: []error{errors.New("catalog unreachable")}},
-		Token:    "test-token",
-		Report:   HeartbeatReport{RuntimeVersion: "test", SchemaVersion: 2},
-		Interval: 20 * time.Millisecond,
-		Now:      time.Now,
-		Jitter:   func(d time.Duration) time.Duration { return d },
+		Client:              &scriptedHeartbeatClient{results: []error{errors.New("catalog unreachable")}},
+		Token:               "test-token",
+		Report:              HeartbeatReport{RuntimeVersion: "test", SchemaVersion: 2},
+		Interval:            20 * time.Millisecond,
+		Now:                 time.Now,
+		Jitter:              func(d time.Duration) time.Duration { return d },
 		FirstPartyLifecycle: lifecycle,
 	}
 	failure := &HeartbeatFailure{Outcome: HeartbeatCatalogUnreachable, Wrapped: errors.New("catalog unreachable")}

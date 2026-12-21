@@ -31,10 +31,10 @@ func TestFirstPartyLifecycleRecords(t *testing.T) {
 		t.Fatalf("sent %d batches, want 3", len(sent))
 	}
 	cases := []struct {
-		body       string
-		severity   string
-		attrs      map[string]string
-		intAttrs   map[string]int64
+		body     string
+		severity string
+		attrs    map[string]string
+		intAttrs map[string]int64
 	}{
 		{body: "heartbeat_failed", severity: "INFO", attrs: map[string]string{"event.name": "heartbeat_failed"}},
 		{body: "bundle_stale", severity: "INFO", attrs: map[string]string{"event.name": "bundle_stale"}},
