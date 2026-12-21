@@ -214,9 +214,17 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 		// paired failure callback, so missing posts remain unclassified.
 		harness, outcome = diagnostics.HarnessCodex, diagnostics.OutcomeSuccess
 	case kind == "opencode" && strings.EqualFold(in.Phase, "post"):
-		// OpenCode's after callback signals completion but carries no reliable
-		// success/failure field, so retain the completion with unknown outcome.
-		harness, outcome = diagnostics.HarnessOpenCode, diagnostics.OutcomeUnknown
+		harness = diagnostics.HarnessOpenCode
+		// OpenCode V2's after hook provides only a bounded completed/error
+		// status. Older V1 callbacks and unknown values remain unclassified.
+		switch in.ExecutionOutcome {
+		case "success":
+			outcome = diagnostics.OutcomeSuccess
+		case "error":
+			outcome = diagnostics.OutcomeError
+		default:
+			outcome = diagnostics.OutcomeUnknown
+		}
 	default:
 		return diagnostics.ToolOutcome{}, false
 	}
