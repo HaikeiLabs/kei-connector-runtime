@@ -63,6 +63,7 @@ func runCollector(args []string) int {
 	collector.HarnessToolClient = harnessToolClient
 	collector.HarnessAuditClient = keiruntime.NewHarnessAuditFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
 	collector.CredentialClient = credentialClient
+	collector.Owner = newQueueOwner(context.Background(), cfg, *jsonlPath)
 	if *poll {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

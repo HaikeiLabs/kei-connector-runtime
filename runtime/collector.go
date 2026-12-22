@@ -733,7 +733,9 @@ type Collector struct {
 	// trace stamps decision and harness_tool records with their trace
 	// session (ADR-054). Nil in the standalone `kei-proxy collector`, which
 	// does not own the state directory; see EnableTraceStamping.
-	trace     *TraceStamper
+	trace *TraceStamper
+	// Owner, when set, keeps records of another installation from being sent.
+	Owner     *QueueOwner
 	batchSize int
 	logger    *slog.Logger
 	open      func(name string) (*os.File, error)
@@ -756,6 +758,9 @@ func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collec
 }
 
 func (c *Collector) Run(ctx context.Context) (int, error) {
+	if ready, err := c.Owner.ready(); err != nil || !ready {
+		return 0, err
+	}
 	st, err := readCollectorState(c.statePath)
 	if err != nil {
 		c.logger.Warn("audit collector state unreadable; resending from the oldest segment", "path", c.statePath, "error", err)

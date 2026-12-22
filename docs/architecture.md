@@ -233,6 +233,41 @@ position as `{segment, lines_sent}` in `<path>.state`, deletes a segment once
 every line in it is acknowledged, and migrates the older `<path>.offset` line
 count on first run. Flushes stay idempotent: the catalog dedupes on `span_id`.
 
+### One queue, one installation
+
+Queued records do not name their installation, and the control plane files
+them under the one that sends them. `<path>.owner` therefore names the
+installation the queue belongs to. The collector asks the control plane which
+installation its credential belongs to before the first send, and compares:
+
+- **Same installation**, also with a new key: it sends as usual.
+- **Another installation:** it moves the whole queue to
+  `<path>.set-aside/<time>-<installation>/` and starts an empty one. That
+  folder is never sent and never deleted. One warning, `audit queue of another
+  installation set aside`, gives its path, the number of unsent records and the
+  size of everything set aside so far. Later starts log that size once. It does
+  not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, so remove folders you no longer
+  need yourself.
+- **Not known yet:** it sends nothing, also not at shutdown. Each attempt logs
+  an error that says so and how much is waiting.
+
+A queue without an owner file comes from an older release, or from hooks that
+ran before the first start. It belongs to the installation named in
+`policy/state.json`, or to the current one if that file names none.
+
+Limits when a state directory changes installation:
+
+- **Kept but not sent:** records written after the credential changed and before
+  the control plane confirmed the new installation are set aside with the old
+  queue. So are records that an older release queued for the new installation
+  if you went back to it in between.
+- **Filed under the new installation:** the queue of an older release, if the
+  old installation never synced a policy, or if the older release had already
+  synced the new installation's policy.
+
+Do not let processes with different installations share one queue: each would
+set the other's records aside.
+
 ### Harness tool audit
 
 `kei-proxy hook <claude|codex|opencode> --harness <agent-id>` records each
