@@ -78,7 +78,7 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 
 | What happened | Result |
 | --- | --- |
-| Clean restart | Every entry that has not expired is loaded. A resumed harness conversation keeps its trace session ID |
+| Clean restart | Every entry that has not expired is loaded. A resumed harness conversation keeps its trace session ID, with one exception: if Kei put two harness sessions in one trace, only one of them keeps the ID. The other gets a new one, until Kei's next answer about it |
 | kei-proxy was killed | The same, but up to five minutes of `last_used` times can be lost, and so can a session added just before the kill |
 | File missing | kei-proxy starts with an empty map |
 | File corrupt, or in a version it does not know | kei-proxy starts with an empty map, logs nothing, and replaces the file at its next write. Copy the file first if you want to look into it |
@@ -86,7 +86,7 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 | File exists but cannot be read | kei-proxy logs `runtime_session_map_unavailable` and ships audit records without trace session IDs until you fix the file and restart it |
 | State directory cannot be created or opened | `serve` logs `runtime_state_dir_unavailable` and exits |
 
-With an empty map, each conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy uses the kept ID from then on. Audit records that were already sent are not changed by losing the file.
+With an empty map, each conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy then uses the kept ID for the session the answer is about. Audit records that were already sent are not changed by losing the file.
 
 An SDK program known only by its token is different. Daemon sessions end when `serve` exits, so the program creates a new one with a new token, and gets a new trace session ID even when the file was kept.
 
@@ -115,7 +115,7 @@ Programs started from the same shell can share one `KEI_SESSION_ID`. kei-proxy l
 | Harness A, then harness B | Two | Harness A. B does not take it |
 | SDK, then harness A, then harness B | Three | Harness A. B does not take it, also after a restart |
 
-These are the IDs kei-proxy gives before Kei answers. Kei has the final say: it can answer that a session belongs to a trace it already has, and kei-proxy then uses that ID. Sessions that share a token can end up in one trace that way.
+These are the IDs kei-proxy gives before Kei answers. Kei has the final say: it can answer that a session belongs to a trace it already has, and kei-proxy then uses that ID for the session the answer is about. Sessions that share a token can end up in one trace that way.
 
 The first harness session keeps the token until its entry expires. "First" means the first one whose audit record kei-proxy ships, which is not always the first one you started.
 
