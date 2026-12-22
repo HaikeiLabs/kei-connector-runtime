@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -79,7 +80,8 @@ func sweep(ctx context.Context, stateDir string, now time.Time) result {
 	if stateDir == "" {
 		return r
 	}
-	root, err := openDir(os.Lstat, os.OpenRoot, stateDir)
+	// Clean drops a trailing slash, which would make Lstat follow a link.
+	root, err := openDir(os.Lstat, os.OpenRoot, filepath.Clean(stateDir))
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			r.failed++

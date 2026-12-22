@@ -162,9 +162,13 @@ func TestSweepNeverFollowsLinks(t *testing.T) {
 	if err := os.Symlink(outside, stateLink); err != nil {
 		t.Fatal(err)
 	}
-	sweep(context.Background(), stateLink, now)
-	if !exists(t, target) {
-		t.Error("a linked state directory was swept")
+	for _, path := range []string{stateLink, stateLink + "/", stateLink + "/."} {
+		if got := sweep(context.Background(), path, now); got != (result{}) || !exists(t, target) {
+			t.Errorf("the linked state directory %s was swept: %+v", path, got)
+		}
+	}
+	if got := sweep(context.Background(), outside+"/", now); got.files != 1 {
+		t.Errorf("a real directory with a trailing slash: %+v, want 1 file", got)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 type dropHarness struct {
 	t       *testing.T
 	dir     string
+	mu      sync.Mutex
 	records []string // "phase/native_decision/tool_use_id"
 	fail    func(phase string) error
 }
@@ -52,6 +53,8 @@ func (h *dropHarness) send(event, session, id, command string) {
 			if err := h.fail(ev.Phase); err != nil {
 				return err
 			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
 			h.records = append(h.records, ev.Phase+"/"+ev.NativeDecision+"/"+ev.ToolUseID)
 			return nil
 		},
@@ -194,6 +197,136 @@ func TestClaudeCrashBeforeTheDrop(t *testing.T) {
 	h.wantRecords("pre/unknown/a", "decision/allow/a")
 }
 
+// TestClaudeRepeatedPreToolUse: a hook registered twice stores one call twice.
+// The copies are one call, so it gets one decision, and never a deny if it ran.
+func TestClaudeRepeatedPreToolUse(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []string
+		want   []string
+	}{
+		{"ran", []string{"PreToolUse", "PreToolUse", "PostToolUse", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/allow/a", "post/executed/a"}},
+		{"denied", []string{"PreToolUse", "PreToolUse", "PermissionDenied", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/deny/a"}},
+		{"every event twice", []string{"PreToolUse", "PreToolUse", "PostToolUse", "PostToolUse", "Stop", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/allow/a", "post/executed/a", "post/executed/a"}},
+		{"denied, every event twice", []string{"PreToolUse", "PreToolUse", "PermissionDenied", "PermissionDenied", "Stop", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/deny/a"}},
+		{"asked, approved", []string{"PreToolUse", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/ask/a", "permission_reply/approved/a", "post/executed/a"}},
+		{"asked, not answered", []string{"PreToolUse", "PreToolUse", "PermissionRequest", "Stop"},
+			[]string{"pre/unknown/a", "pre/unknown/a", "decision/ask/a", "permission_reply/denied/a"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newDropHarness(t)
+			for _, e := range tt.events {
+				h.send(e, "s", "a", "ls")
+			}
+			h.wantRecords(tt.want...)
+			if st := h.state(); len(st.Sessions) != 0 {
+				t.Errorf("a copy is still stored: %v", h.calls("s"))
+			}
+		})
+	}
+}
+
+// TestClaudeTwoHooksAtOnce runs both copies of the hook at the same time for
+// every event, as the harness does, against the real audit queue.
+func TestClaudeTwoHooksAtOnce(t *testing.T) {
+	const calls = 20
+	for _, tt := range []struct {
+		last string // the event after PreToolUse
+		want string // the one final decision of each call
+	}{{"PostToolUse", "allow"}, {"PermissionDenied", "deny"}, {"Stop", "deny"}} {
+		t.Run(tt.last, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			cfg := Config{RuntimeStateDir: dir, AppendAudit: SpoolAppender("", dir, 0)}
+			both := func(event string, call int) {
+				in := fmt.Sprintf(`{"hook_event_name":%q,"session_id":"s","tool_use_id":"c%d","tool_name":"Bash","tool_input":{"command":"ls %d"}}`, event, call, call)
+				var wg sync.WaitGroup
+				for range 2 {
+					wg.Go(func() {
+						ReportPermissions([]string{"claude", "--harness", "h"}, strings.NewReader(in), &bytes.Buffer{}, cfg)
+					})
+				}
+				wg.Wait()
+			}
+			for c := range calls {
+				both("PreToolUse", c)
+				both(tt.last, c)
+			}
+			both("Stop", 0)
+			queue, err := os.ReadFile(keiruntime.HarnessAuditPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string][]string{}
+			for line := range strings.Lines(string(queue)) {
+				var ev expectedAuditStep
+				if err := json.Unmarshal([]byte(line), &ev); err != nil {
+					t.Fatal(err)
+				}
+				if ev.Phase == "decision" {
+					got[ev.ToolUseID] = append(got[ev.ToolUseID], ev.NativeDecision)
+				}
+			}
+			for c := range calls {
+				if d := got[fmt.Sprintf("c%d", c)]; len(d) != 1 || d[0] != tt.want {
+					t.Errorf("call %d: decisions = %v, want one %s", c, d, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestClaudeIDReusedAfterItsCallFinished: a PreToolUse after the call was
+// closed is a new run of the tool, and gets a decision of its own.
+func TestClaudeIDReusedAfterItsCallFinished(t *testing.T) {
+	h := newDropHarness(t)
+	for _, e := range []string{"PreToolUse", "PostToolUse", "PreToolUse", "PostToolUse", "PreToolUse", "Stop"} {
+		h.send(e, "s", "a", "ls")
+	}
+	h.wantRecords("pre/unknown/a", "decision/allow/a", "post/executed/a",
+		"pre/unknown/a", "decision/allow/a", "post/executed/a",
+		"pre/unknown/a", "decision/deny/a")
+}
+
+// TestClaudeCallsWithoutAnID are separate calls: each gets its own decision.
+func TestClaudeCallsWithoutAnID(t *testing.T) {
+	h := newDropHarness(t)
+	for _, e := range []string{"PreToolUse", "PreToolUse", "PreToolUse", "PostToolUse", "Stop"} {
+		h.send(e, "s", "", "ls")
+	}
+	h.wantRecords("pre/unknown/", "pre/unknown/", "pre/unknown/",
+		"decision/allow/", "post/executed/", "decision/deny/", "decision/deny/")
+}
+
+// TestClaudeCopiesInAnOldStateFile: older hooks decided only the first copy.
+// The open one beside it is not a call of its own.
+func TestClaudeCopiesInAnOldStateFile(t *testing.T) {
+	for _, event := range []string{"Stop", "PermissionDenied"} {
+		h := newDropHarness(t)
+		store, err := OpenClaudeDecisionStore(h.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.send("PreToolUse", "s", "a", "ls")
+		h.send("PreToolUse", "s", "a", "ls")
+		if err := store.withLockReadWrite(func(st *claudeDecisionState) error {
+			st.Sessions["s"].Calls[0].decide()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.records = nil
+		h.send(event, "s", "a", "ls")
+		h.wantRecords()
+	}
+}
+
 // TestClaudeDropShiftsNoOtherCall: another hook drops a call between the find
 // and the update of this one, so an update by position would hit a neighbour.
 func TestClaudeDropShiftsNoOtherCall(t *testing.T) {
@@ -201,14 +334,13 @@ func TestClaudeDropShiftsNoOtherCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, id := range []string{"a", "b", "c"} {
-		if err := store.Add("s", pendingCall{ToolUseID: id, ToolName: "shell", ArgsDigest: id, CreatedAt: now().Add(time.Duration(i))}); err != nil {
+	for _, id := range []string{"a", "b", "c"} {
+		if err := store.Add("s", pendingCall{ToolUseID: id, ToolName: "shell", ArgsDigest: id, CreatedAt: now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	a, _ := store.FindByToolUseID("s", "a")
 	b, _ := store.FindOldestPending("s", "shell", "b")
-	if err := store.Drop("s", *a); err != nil {
+	if err := store.Drop("s", pendingCall{ToolUseID: "a"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MarkAsked("s", *b); err != nil {
@@ -217,6 +349,9 @@ func TestClaudeDropShiftsNoOtherCall(t *testing.T) {
 	st, err := store.load()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n := len(st.Sessions["s"].Calls); n != 2 {
+		t.Errorf("%d calls stored, want 2", n)
 	}
 	for _, c := range st.Sessions["s"].Calls {
 		if c.Asked != (c.ToolUseID == "b") {
