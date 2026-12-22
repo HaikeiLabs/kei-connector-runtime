@@ -105,17 +105,19 @@ docker run -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
 
 ### Which session keeps a shared token
 
-Programs started from the same shell can share one `KEI_SESSION_ID`. A harness session is always found by its own session ID, so two harness sessions never become one because they share a token. The token matters for records that carry nothing else, such as an SDK program's calls. Those go to whichever session holds the token.
+Programs started from the same shell can share one `KEI_SESSION_ID`. kei-proxy looks up a harness session by its own session ID, never by the token, so it gives two harness sessions that share a token two trace session IDs. The token matters for records that carry nothing else, such as an SDK program's calls. Those go to whichever session holds the token.
 
-| Sessions that share the token, in order | Trace session IDs | Who holds the token |
+| Sessions that share the token, in order | Trace session IDs kei-proxy gives | Who holds the token |
 | --- | --- | --- |
 | SDK only | One | The SDK session |
-| SDK, then harness A | Two, until Kei answers that they are one conversation | Harness A takes it from the SDK session |
+| SDK, then harness A | Two | Harness A takes it from the SDK session |
 | Harness A, then SDK | One: the SDK's calls join A | Harness A |
 | Harness A, then harness B | Two | Harness A. B does not take it |
-| SDK, then harness A, then harness B | A and B stay apart | Harness A, also after Kei joins A with the SDK session and after a restart |
+| SDK, then harness A, then harness B | Three | Harness A. B does not take it, also after a restart |
 
-So the first harness session keeps the token until its entry expires. "First" means the first one whose audit record kei-proxy ships, which is not always the first one you started.
+These are the IDs kei-proxy gives before Kei answers. Kei has the final say: it can answer that a session belongs to a trace it already has, and kei-proxy then uses that ID. Sessions that share a token can end up in one trace that way.
+
+The first harness session keeps the token until its entry expires. "First" means the first one whose audit record kei-proxy ships, which is not always the first one you started.
 
 ### Check it
 
