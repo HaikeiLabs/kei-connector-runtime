@@ -21,7 +21,8 @@ var errInstallationUnknown = errors.New("nothing sent: the control plane has not
 // do not name their installation, and the control plane files them under the
 // one that sends them. So <queue>.owner names the queue's installation, and
 // when the credential belongs to another one the whole queue is moved to
-// <queue>.set-aside/<time>-<installation>/. It is never sent and never deleted.
+// <queue>.set-aside/<time>-<installation>/. The runtime neither sends nor
+// deletes what is there.
 //
 // The owner is not a field of <queue>.meta: older releases rewrite that file
 // and would drop it.
@@ -29,11 +30,12 @@ type QueueOwner struct {
 	spool  *AuditSpool
 	whoami IdentityFunc
 	// previous is the installation of records that were queued before this
-	// process started, when no owner file names one.
+	// process started, when no owner file could name it.
 	previous string
 
 	mu           sync.Mutex
 	installation string
+	askEveryTime bool
 	reported     bool // set-aside queues were logged by this process
 }
 
@@ -42,35 +44,44 @@ type queueOwnerFile struct {
 }
 
 // NewQueueOwner opens the ownership of the queue at auditPath. Call it before
-// anything syncs policy: a queue from an older release has no owner file, and
-// it is then given to the installation that the state directory's policy still
-// names. whoami asks the control plane for the installation of the current
-// credential; it is called until it succeeds once.
+// anything syncs policy (see RecordQueueOwner). whoami asks the control plane
+// for the installation of the current credential.
 func NewQueueOwner(auditPath, stateDir string, whoami IdentityFunc) *QueueOwner {
-	o := &QueueOwner{spool: NewAuditSpool(auditPath, 0), whoami: whoami}
-	if _, err := os.Stat(filepath.Dir(auditPath)); auditPath == "" || err != nil {
-		return o
+	return &QueueOwner{spool: NewAuditSpool(auditPath, 0), whoami: whoami, previous: RecordQueueOwner(auditPath, stateDir)}
+}
+
+// RecordQueueOwner gives a queue without an owner file, from an older release
+// or from hooks that ran before the first start, to the installation that the
+// state directory's policy names, and returns that installation. The next
+// policy sync replaces the only other trace of it, so call this before one.
+//
+// It does not wait for the queue's lock: a stopped hook that holds it must not
+// keep a runtime from starting. An owner that is already recorded always wins.
+func RecordQueueOwner(auditPath, stateDir string) (installation string) {
+	o := &QueueOwner{spool: NewAuditSpool(auditPath, 0)}
+	if auditPath == "" {
+		return ""
 	}
-	if err := o.spool.withLock(func() error {
-		if _, err := os.Lstat(o.path()); !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		pending, err := o.pending()
-		if err != nil || !pending {
-			return err
-		}
-		o.previous = policyInstallation(stateDir)
-		if o.previous == "" {
-			return nil
-		}
-		// Written now, because the next policy sync replaces the only other
-		// trace of it.
-		return o.write(o.previous)
-	}); err != nil {
+	if _, err := os.Lstat(o.path()); !errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if pending, err := o.pending(); err != nil || !pending {
+		return ""
+	}
+	installation = policyInstallation(stateDir)
+	if installation == "" {
+		return ""
+	}
+	if err := o.writeFirst(installation); err != nil {
 		slog.Warn("audit queue owner not recorded", "path", auditPath, "error", err)
 	}
-	return o
+	return installation
 }
+
+// AskBeforeEverySend makes the owner ask whoami before each send, for a
+// process that does not call Confirm regularly. If whoami then fails, its last
+// answer holds.
+func (o *QueueOwner) AskBeforeEverySend() { o.askEveryTime = true }
 
 // Confirm records the installation the control plane named for the current
 // credential. Never pass an identity read from disk: after a credential change
@@ -145,18 +156,22 @@ func (o *QueueOwner) current() (string, error) {
 	o.mu.Lock()
 	installation := o.installation
 	o.mu.Unlock()
-	if installation != "" {
+	if installation != "" && !o.askEveryTime {
 		return installation, nil
 	}
 	identity, err := o.whoami()
-	if err != nil {
+	if err == nil && (identity == nil || identity.ID == "") {
+		err = errors.New("whoami named no installation")
+	}
+	switch {
+	case err == nil:
+		o.Confirm(identity.ID)
+		return identity.ID, nil
+	case installation != "":
+		return installation, nil
+	default:
 		return "", err
 	}
-	if identity == nil || identity.ID == "" {
-		return "", errors.New("whoami named no installation")
-	}
-	o.Confirm(identity.ID)
-	return identity.ID, nil
 }
 
 // pending reports whether the queue holds records.
@@ -196,28 +211,52 @@ func (o *QueueOwner) write(installation string) error {
 	return writeFileAtomic(o.path(), data)
 }
 
+// writeFirst records an owner unless there is one. The link makes the file
+// appear complete or not at all, and fails if another process was first.
+func (o *QueueOwner) writeFirst(installation string) error {
+	data, err := json.Marshal(queueOwnerFile{InstallationID: installation})
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.new-%d", o.path(), os.Getpid())
+	defer func() { _ = os.Remove(tmp) }()
+	if err := writeFileAtomic(tmp, data); err != nil {
+		return err
+	}
+	if err := os.Link(tmp, o.path()); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return syncDir(filepath.Dir(o.path()))
+}
+
 var folderSafeID = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z`)
 
-// renameQueueFile is replaced by tests to stop a move part way.
-var renameQueueFile = os.Rename
+// beforeSetAsideStep is replaced by tests to stop a move part way.
+var beforeSetAsideStep = func() error { return nil }
 
 // setAside moves every file of the queue except its lock and owner. The caller
-// holds the queue's lock, so no hook writes meanwhile. Each attempt gets its
-// own folder: a move that continues after a crash can never overwrite a file.
+// holds the queue's lock, so no hook writes meanwhile. The process can die
+// between any two steps, so:
+//   - each attempt gets its own folder, and never overwrites a file;
+//   - the send position goes before .meta, whose segment numbers go on in the
+//     new queue. A number is never used twice, so an old position never matches
+//     a new segment, and set-aside segments can be moved back.
 func (o *QueueOwner) setAside(owner string) error {
 	s := o.spool
+	sent, err := readCollectorState(s.collectorPath())
+	if err != nil {
+		return err
+	}
+	meta := s.readMeta()
+	if _, err := s.sealActiveLocked(&meta, sent.Segment+1); err != nil {
+		return err
+	}
 	segs, err := s.segments()
 	if err != nil {
 		return err
 	}
-	sent, err := readCollectorState(s.collectorPath())
-	if err != nil {
-		sent = &collectorState{}
-	}
-	meta := s.readMeta()
-	next := max(meta.NextSeq, sent.Segment+1)
 	var records, bytes int64
-	files := make([]string, 0, len(segs)+4)
+	files := []string{s.path + ".offset"}
 	for _, seg := range segs {
 		lines, err := countSpoolLines(seg.path)
 		if err != nil {
@@ -226,19 +265,10 @@ func (o *QueueOwner) setAside(owner string) error {
 		if seg.seq == sent.Segment {
 			lines = max(0, lines-int64(sent.LinesSent))
 		}
-		records, bytes, next = records+lines, bytes+seg.size, max(next, seg.seq+1)
+		records, bytes, meta.NextSeq = records+lines, bytes+seg.size, max(meta.NextSeq, seg.seq+1)
 		files = append(files, seg.path)
 	}
-	if size, err := fileSize(s.path); err != nil {
-		return err
-	} else if size > 0 {
-		lines, err := countSpoolLines(s.path)
-		if err != nil {
-			return err
-		}
-		records, bytes = records+lines, bytes+size
-	}
-	files = append(files, s.path, s.path+".offset", s.metaPath(), s.collectorPath())
+	files = append(files, s.collectorPath())
 
 	label := owner
 	if !folderSafeID.MatchString(label) {
@@ -248,27 +278,40 @@ func (o *QueueOwner) setAside(owner string) error {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
 	}
+	inFolder := func(file string) string { return filepath.Join(folder, filepath.Base(file)) }
 	for _, file := range files {
-		if err := renameQueueFile(file, filepath.Join(folder, filepath.Base(file))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := beforeSetAsideStep(); err != nil {
+			return err
+		}
+		if err := os.Rename(file, inFolder(file)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
-	for _, dir := range []string{folder, o.setAsideRoot()} {
+	for _, dir := range []string{folder, o.setAsideRoot(), filepath.Dir(s.path)} {
 		if err := syncDir(dir); err != nil {
 			return err
 		}
 	}
-	// Segment numbers go on from the old queue's, so a position saved late by
-	// a collector that was still sending it never matches a new segment.
-	if err := s.writeMeta(spoolMeta{NextSeq: next}); err != nil {
+	if err := beforeSetAsideStep(); err != nil {
+		return err
+	}
+	if data, err := json.Marshal(meta); err != nil {
+		return err
+	} else if err := writeFileAtomic(inFolder(s.metaPath()), data); err != nil {
+		return err
+	}
+	if err := beforeSetAsideStep(); err != nil {
+		return err
+	}
+	if err := s.writeMeta(spoolMeta{NextSeq: meta.NextSeq}); err != nil {
 		return err
 	}
 	folders, total := o.setAsideSize()
-	slog.Warn("audit queue of another installation set aside; its records are kept and will never be sent",
+	slog.Warn("audit queue of another installation set aside; its records are kept and not sent",
 		"path", folder, "installation_id", owner, "records", records, "bytes", bytes,
 		"set_aside_folders", folders, "set_aside_total_bytes", total,
 		"note", "it can include records written after the credential changed and before the control plane confirmed the new installation")
-	return nil
+	return beforeSetAsideStep()
 }
 
 // reportEarlier logs, once per process, that set-aside queues still use disk.
@@ -282,7 +325,7 @@ func (o *QueueOwner) reportEarlier(moved bool) {
 		return
 	}
 	if folders, total := o.setAsideSize(); folders > 0 {
-		slog.Warn("audit queues set aside earlier are still on disk; they are never sent and never deleted automatically",
+		slog.Warn("audit queues set aside earlier are still on disk; they are not sent and not deleted automatically",
 			"path", o.setAsideRoot(), "set_aside_folders", folders, "set_aside_total_bytes", total)
 	}
 }

@@ -44,6 +44,7 @@ func runPolicy(args []string) int {
 				ID: identity.ID, OrgID: identity.OrgID, WorkspaceID: identity.WorkspaceID, AgentID: identity.AgentID,
 			}, 30*time.Second)
 		}
+		recordQueueOwner(cfg)
 		return keiruntime.RunPolicySync(context.Background(), args[1:], os.Stdout, os.Stderr, cfg, identityFunc, syncBundle, IsRuntimeRevocation, func() { RevokePolicyState(cfg) }, forceSyncBundle)
 	case "show":
 		return keiruntime.RunPolicyShow(args[1:], os.Stdout, os.Stderr, cfg)

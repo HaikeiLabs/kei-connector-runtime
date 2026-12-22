@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -245,38 +246,204 @@ func TestTwoSwitchesInARow(t *testing.T) {
 	}
 }
 
+// stopMoveAt makes the move fail at its nth step, as if the process died there.
+func stopMoveAt(t *testing.T, step int) (steps *int) {
+	n := 0
+	beforeSetAsideStep = func() error {
+		if n++; n > step {
+			return errors.New("killed")
+		}
+		return nil
+	}
+	t.Cleanup(func() { beforeSetAsideStep = func() error { return nil } })
+	return &n
+}
+
 // TestCrashDuringTheMove stops the move at every step, lets a hook write, and
 // starts again. No record is lost, overwritten or sent under B.
 func TestCrashDuringTheMove(t *testing.T) {
-	for step := range 7 {
+	stoppedAt := 0
+	for step := range 12 {
 		t.Run(fmt.Sprint(step), func(t *testing.T) {
 			q := newOwnedQueue(t)
 			q.queueWhileDown("a", "a1")
 			q.queueWhileDown("a", "a2")
 			q.append("a3")
-			calls := 0
-			renameQueueFile = func(from, to string) error {
-				if calls++; calls > step {
-					return errors.New("killed")
-				}
-				return os.Rename(from, to)
-			}
+			steps := stopMoveAt(t, step)
 			_, err := q.start("b").Run(context.Background())
-			renameQueueFile = os.Rename
-			if stopped := calls > step; stopped != (err != nil) {
+			beforeSetAsideStep = func() error { return nil }
+			if stopped := *steps > step; stopped != (err != nil) {
 				t.Fatalf("stopped = %v, err = %v", stopped, err)
 			}
+			want := []string{"a1", "a2", "a3", "late"}
 			if err == nil {
-				t.Skip("the move has fewer steps")
+				want = want[:3] // the move finished, so late belongs to B
+			} else {
+				stoppedAt++
 			}
 			q.append("late")
 			q.run("b")
 			q.append("b1")
 			q.run("b")
-			q.wantFiled("b", "b1")
-			got := slices.Sorted(slices.Values(q.aside("a")))
-			if !slices.Equal(got, []string{"a1", "a2", "a3", "late"}) {
+			if got := slices.Sorted(slices.Values(q.aside("a"))); !slices.Equal(got, want) {
+				t.Errorf("set aside: %v, want %v", got, want)
+			}
+			if got := q.plane.filed["b"]; !slices.Contains(got, "b1") || slices.Contains(got, "a1") || len(got) != 5-len(want) {
+				t.Errorf("filed under b: %v", got)
+			}
+		})
+	}
+	if stoppedAt < 7 {
+		t.Errorf("the move was stopped at %d steps only", stoppedAt)
+	}
+}
+
+// TestStoppedMoveHidesNoNewRecord: A's queue was partly sent, the move stops,
+// and nothing is queued at the next start. B's queue then fills whole segments
+// before the next send. A's position must not skip lines of them.
+func TestStoppedMoveHidesNoNewRecord(t *testing.T) {
+	for step := range 12 {
+		t.Run(fmt.Sprint(step), func(t *testing.T) {
+			q := newOwnedQueue(t)
+			q.queueWhileDown("a", "a1", "a2", "a3")
+			if err := NewCollector(q.path, nil, 0).writeState(collectorState{Segment: 1, LinesSent: 2}); err != nil {
+				t.Fatal(err)
+			}
+			stopMoveAt(t, step)
+			_, _ = q.start("b").Run(context.Background())
+			beforeSetAsideStep = func() error { return nil }
+			q.run("b")
+
+			small := NewPrivateAuditSpool(q.path, 3000) // segments of 300 bytes
+			var want []string
+			for i := range 12 {
+				id := fmt.Sprintf("b%02d", i)
+				want = append(want, id)
+				if err := small.Append(EventClassHarnessTool, fmt.Appendf(nil, `{"event_class":"harness_tool","tool_use_id":%q}`, id)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if segs, _ := small.segments(); len(segs) == 0 {
+				t.Fatal("no segment rotated")
+			}
+			q.run("b")
+			q.wantFiled("b", want...)
+			if got := slices.Sorted(slices.Values(q.aside("a"))); !slices.Equal(got, []string{"a1", "a2", "a3"}) {
 				t.Errorf("set aside: %v", got)
+			}
+		})
+	}
+}
+
+// TestInstallationChangesBehindTheToken: a collector that asks before every
+// send notices it; one that cannot reach whoami keeps the last answer.
+func TestInstallationChangesBehindTheToken(t *testing.T) {
+	q := newOwnedQueue(t)
+	installation, fail := "a", error(nil)
+	c := q.start("b")
+	c.Owner.AskBeforeEverySend()
+	c.Owner.whoami = func() (*Identity, error) { return &Identity{ID: installation}, fail }
+	q.append("x1")
+	c.HarnessAuditClient = installationClient{q.plane, "a"}
+	if _, err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	q.append("x2")
+	installation = "b"
+	c.HarnessAuditClient = installationClient{q.plane, "b"}
+	if _, err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fail = errors.New("connection refused")
+	q.append("x3")
+	if _, err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	q.wantFiled("a", "x1")
+	q.wantFiled("b", "x3")
+	if got := q.aside("a"); !slices.Equal(got, []string{"x2"}) {
+		t.Errorf("set aside: %v", got)
+	}
+}
+
+// TestRecordOwnerWaitsForNoLock and never replaces an owner.
+func TestRecordOwnerWaitsForNoLock(t *testing.T) {
+	q := newOwnedQueue(t)
+	q.append("a1")
+	policy := filepath.Join(q.state, "policy", "state.json")
+	if err := os.MkdirAll(filepath.Dir(policy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewPrivateAuditSpool(q.path, 0).withLock(func() error {
+		for _, id := range []string{"a", "b"} {
+			if err := os.WriteFile(policy, fmt.Appendf(nil, `{"audience":{"installation_id":%q}}`, id), 0o600); err != nil {
+				return err
+			}
+			done := make(chan struct{})
+			go func() { RecordQueueOwner(q.path, q.state); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Error("waited for the queue's lock")
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(q.path + ".owner"); !strings.Contains(string(data), `"a"`) {
+		t.Errorf("owner = %s, want a", data)
+	}
+}
+
+// TestSetAsideRecordsCanBeSentAgain runs the commands of docs/architecture.md.
+// The set-aside queue was partly sent, and the new queue already has segments.
+func TestSetAsideRecordsCanBeSentAgain(t *testing.T) {
+	doc, err := os.ReadFile("../docs/architecture.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, script, ok := strings.Cut(string(doc), "<!-- set-aside-recovery -->\n```sh\n")
+	if !ok {
+		t.Fatal("the commands are not in the docs")
+	}
+	script, _, _ = strings.Cut(script, "```")
+	for _, newQueuePartlySent := range []bool{false, true} {
+		t.Run(fmt.Sprint("new queue partly sent: ", newQueuePartlySent), func(t *testing.T) {
+			q := newOwnedQueue(t)
+			q.queueWhileDown("b", "b1", "b2") // sealed
+			if err := NewCollector(q.path, nil, 0).writeState(collectorState{Segment: 1, LinesSent: 1}); err != nil {
+				t.Fatal(err)
+			}
+			q.append("b3") // active
+			if err := os.WriteFile(q.path+".owner", []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			q.run("b")
+			q.wantFiled("b")
+			q.queueWhileDown("b", "b4", "b5")
+			want := []string{"b2", "b3", "b4", "b5", "b6"}
+			if newQueuePartlySent {
+				segs, _ := NewPrivateAuditSpool(q.path, 0).segments()
+				if err := NewCollector(q.path, nil, 0).writeState(collectorState{Segment: segs[0].seq, LinesSent: 1}); err != nil {
+					t.Fatal(err)
+				}
+				// Only one position is kept: records already sent go twice,
+				// none is skipped.
+				want = []string{"b1", "b2", "b3", "b4", "b5", "b6"}
+			}
+			q.append("b6")
+			folders, _ := filepath.Glob(q.path + ".set-aside/*")
+			cmd := exec.Command("sh", "-eu", "-c", script)
+			cmd.Env = append(os.Environ(), "QUEUE="+q.path, "FOLDER="+folders[0])
+			if out, err := cmd.CombinedOutput(); err != nil || len(out) > 0 {
+				t.Fatalf("%v: %s", err, out)
+			}
+			q.run("b")
+			q.wantFiled("b", want...)
+			if got := q.aside(unknownInstallation); len(got) > 0 {
+				t.Errorf("still set aside: %v", got)
 			}
 		})
 	}

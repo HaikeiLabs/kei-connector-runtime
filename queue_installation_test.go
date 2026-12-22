@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,8 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 // installationsPlane is a fake control plane with one installation per token.
@@ -245,5 +249,100 @@ func TestNothingIsSentBeforeTheInstallationIsKnown(t *testing.T) {
 	run.exit(t)
 	if got := plane.filedUnder("installation-b"); len(got) > 0 {
 		t.Errorf("sent before whoami answered: %v", got)
+	}
+}
+
+// TestServeAnswersWhileTheQueueIsLocked: a stopped hook holds the queue's lock.
+// serve still answers, and sends nothing until the lock is free and the owner
+// is settled. By then the policy on disk names B.
+func TestServeAnswersWhileTheQueueIsLocked(t *testing.T) {
+	plane, url := newInstallationsPlane(t)
+	dir := t.TempDir()
+	queueHookRecord(t, dir, "from-a")
+	writePolicyState(t, dir, policyOfA)
+	lock, err := os.OpenFile(filepath.Join(dir, "audit", "harness-tool.jsonl.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	cfg := supervisedServeConfig(url, dir)
+	cfg.RuntimeToken = "kh_live_installation-b"
+	run := startServe(t, cfg)
+	answered := func() bool {
+		resp, err := run.client().Get("http://localhost/readyz")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}
+	for deadline := time.Now().Add(3 * time.Second); !answered(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("serve does not answer while the queue is locked")
+			break
+		}
+	}
+	writePolicyState(t, dir, strings.Replace(policyOfA, "installation-a", "installation-b", 1))
+	time.Sleep(200 * time.Millisecond)
+	if got := plane.filedUnder("installation-b"); len(got) > 0 {
+		t.Errorf("sent while the queue was locked: %v", got)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "A's queue to be set aside", func() bool {
+		entries, _ := os.ReadDir(filepath.Join(dir, "audit", "harness-tool.jsonl.set-aside"))
+		return len(entries) > 0
+	})
+	run.cancel()
+	run.exit(t)
+	if got := plane.filedUnder("installation-b"); len(got) > 0 {
+		t.Errorf("filed under B: %v", got)
+	}
+}
+
+// TestCommandsRecordTheOwnerBeforeTheyReplaceThePolicy: both run before serve,
+// and the policy they replace is what names the old queue's installation.
+func TestCommandsRecordTheOwnerBeforeTheyReplaceThePolicy(t *testing.T) {
+	for name, command := range map[string]func(Config){
+		"runtime bootstrap": func(cfg Config) { runRuntimeBootstrap(nil, io.Discard, io.Discard, cfg, NewRuntimeClient) },
+		"policy sync":       func(Config) { runPolicy([]string{"sync"}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, url := newInstallationsPlane(t)
+			dir := t.TempDir()
+			queueHookRecord(t, dir, "from-a")
+			writePolicyState(t, dir, policyOfA)
+			t.Setenv("KEI_RUNTIME_TOKEN", "kh_live_installation-b")
+			t.Setenv("KEI_RUNTIME_CONTROL_PLANE_URL", url)
+			t.Setenv("KEI_RUNTIME_STATE_DIR", dir)
+			command(configFromEnv())
+			data, _ := os.ReadFile(filepath.Join(dir, "audit", "harness-tool.jsonl.owner"))
+			if !strings.Contains(string(data), "installation-a") {
+				t.Errorf("owner = %q, want installation-a", data)
+			}
+		})
+	}
+}
+
+// TestInstallationSwappedWhileRunning: the token stays, its installation
+// changes. The heartbeat service asks again before each send.
+func TestInstallationSwappedWhileRunning(t *testing.T) {
+	plane, url := newInstallationsPlane(t)
+	dir := t.TempDir()
+	cfg := supervisedServeConfig(url, dir)
+	cfg.RuntimeToken = "kh_live_installation-a"
+	queueHookRecord(t, dir, "first")
+	heartbeat := &keiruntime.HeartbeatLoop{}
+	stop := startHeartbeatCollector(t.Context(), cfg, heartbeatStateDir{}, &RuntimeIdentity{ID: "installation-a"}, heartbeat)
+	eventually(t, "the first record", func() bool { return len(plane.filedUnder("installation-a")) == 1 })
+	queueHookRecord(t, dir, "second")
+	plane.set(func(p *installationsPlane) { p.tokens["kh_live_installation-a"] = "installation-b" })
+	stop() // makes one more send
+	if got := plane.filedUnder("installation-b"); len(got) > 0 {
+		t.Errorf("filed under B: %v", got)
 	}
 }

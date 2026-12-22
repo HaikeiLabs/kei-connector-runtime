@@ -242,8 +242,8 @@ installation its credential belongs to before the first send, and compares:
 
 - **Same installation**, also with a new key: it sends as usual.
 - **Another installation:** it moves the whole queue to
-  `<path>.set-aside/<time>-<installation>/` and starts an empty one. That
-  folder is never sent and never deleted. One warning, `audit queue of another
+  `<path>.set-aside/<time>-<installation>/` and starts an empty one. The
+  runtime neither sends nor deletes that folder. One warning, `audit queue of another
   installation set aside`, gives its path, the number of unsent records and the
   size of everything set aside so far. Later starts log that size once. It does
   not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, so remove folders you no longer
@@ -253,7 +253,9 @@ installation its credential belongs to before the first send, and compares:
 
 A queue without an owner file comes from an older release, or from hooks that
 ran before the first start. It belongs to the installation named in
-`policy/state.json`, or to the current one if that file names none.
+`policy/state.json`, or to the current one if that file names none. If the
+owner file is damaged, the runtime does not guess: it sets the queue aside
+under `unknown-installation`.
 
 Limits when a state directory changes installation:
 
@@ -261,12 +263,57 @@ Limits when a state directory changes installation:
   the control plane confirmed the new installation are set aside with the old
   queue. So are records that an older release queued for the new installation
   if you went back to it in between.
+- **Your own records set aside at an upgrade:** if the current installation
+  never synced a policy, `policy/state.json` can still name an earlier one, and
+  the queue goes to that one. This happens at most once. See
+  [Send set-aside records after all](#send-set-aside-records-after-all).
 - **Filed under the new installation:** the queue of an older release, if the
   old installation never synced a policy, or if the older release had already
   synced the new installation's policy.
+- **The installation changes behind an unchanged token** while the runtime
+  runs, for example behind a credential placeholder. `serve` asks again at each
+  policy refresh (every 30 to 300 seconds), `runtime heartbeat` and
+  `kei-proxy collector --poll` before each send. Records sent between the
+  change and that answer are filed under the new installation. If whoami fails,
+  the last answer holds.
 
 Do not let processes with different installations share one queue: each would
 set the other's records aside.
+
+#### Send set-aside records after all
+
+Do this only if the records belong to the current installation, for example
+after a damaged owner file. The control plane files them under the
+installation that sends them, and that cannot be undone.
+
+1. Stop `kei-proxy serve` or `kei-proxy runtime heartbeat`. Hooks may go on.
+2. Check that the folder and the queue together stay well below
+   `KEI_PROXY_AUDIT_MAX_BYTES`, or raise it for the hooks and the runtime.
+   Above the limit, the oldest records are deleted.
+3. Set `QUEUE` to the queue's path and `FOLDER` to the path in the warning, and
+   run:
+
+<!-- set-aside-recovery -->
+```sh
+name=$(basename "$QUEUE")
+# Bring the segments back. Never overwrite one.
+for segment in "$FOLDER/$name".[0-9]*; do
+  target="$(dirname "$QUEUE")/$(basename "$segment")"
+  if [ -e "$target" ]; then echo "number in use, not moved: $segment"; else mv "$segment" "$target"; fi
+done
+# Bring the send position back, unless the new queue has one in use.
+if [ -f "$FOLDER/$name.state" ] && ! grep -q '"segment":[1-9]' "$QUEUE.state" 2>/dev/null; then
+  cp "$FOLDER/$name.state" "$QUEUE.state"
+fi
+```
+
+4. Start the runtime again. It sends the old records first. When `$QUEUE.*`
+   has no old segments left, delete the folder.
+
+The segments keep their numbers. A new queue goes on counting where the old one
+stopped, so the numbers do not clash. If the new queue is itself partly sent,
+the old position is left out, and records the control plane already has from the
+old queue's first segment are sent a second time.
 
 ### Harness tool audit
 
