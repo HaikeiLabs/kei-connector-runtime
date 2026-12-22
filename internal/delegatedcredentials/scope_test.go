@@ -8,191 +8,227 @@ import (
 	"time"
 )
 
-func TestScopeRetireRejectsUseAndLoadAndDisposesOnlyOwnValue(t *testing.T) {
-	first := New[string]()
-	second := New[string]()
-	if err := first.Load(context.Background(), func(context.Context) (string, error) { return "first-secret", nil }, func(string) {}); err != nil {
+func TestScopeSingleAssignmentRejectsSecondLoadBeforeLoader(t *testing.T) {
+	s := New[string]()
+	calls, disposals := 0, 0
+	if err := s.Load(context.Background(), func(context.Context) (string, error) { calls++; return "held", nil }, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Load(context.Background(), func(context.Context) (string, error) { return "second-secret", nil }, func(string) {}); err != nil {
-		t.Fatal(err)
+	err := s.Load(context.Background(), func(context.Context) (string, error) { calls++; return "replacement", nil }, func(string) error { disposals++; return nil })
+	if !errors.Is(err, ErrAlreadyLoaded) || calls != 1 || disposals != 0 {
+		t.Fatalf("second Load: err=%v loader calls=%d disposals=%d", err, calls, disposals)
 	}
-
-	var disposed []string
-	first.Retire(func(value string) { disposed = append(disposed, value) })
-	first.Retire(func(value string) { disposed = append(disposed, "duplicate:"+value) })
-	if len(disposed) != 1 || disposed[0] != "first-secret" {
-		t.Fatalf("first scope disposal = %v", disposed)
-	}
-	if err := first.With(func(string) error { t.Fatal("retired scope was usable"); return nil }); !errors.Is(err, ErrRetired) {
-		t.Fatalf("With after retirement = %v, want ErrRetired", err)
-	}
-	if err := first.Load(context.Background(), func(context.Context) (string, error) { t.Fatal("loader ran for retired scope"); return "", nil }, func(string) {}); !errors.Is(err, ErrRetired) {
-		t.Fatalf("Load after retirement = %v, want ErrRetired", err)
-	}
-	if err := second.With(func(value string) error {
-		if value != "second-secret" {
-			t.Fatalf("unrelated scope value = %q", value)
+	if err := s.With(func(v string) error {
+		if v != "held" {
+			t.Fatalf("value = %q", v)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("unrelated scope was affected: %v", err)
-	}
-}
-
-func TestScopeLateLoadIsDisposedAndNeverPublished(t *testing.T) {
-	scope := New[string]()
-	started, finish := make(chan struct{}), make(chan struct{})
-	var disposed []string
-	var disposeMu sync.Mutex
-	result := make(chan error, 1)
-	go func() {
-		result <- scope.Load(context.Background(), func(context.Context) (string, error) {
-			close(started)
-			<-finish
-			return "late-secret", nil
-		}, func(value string) {
-			disposeMu.Lock()
-			disposed = append(disposed, value)
-			disposeMu.Unlock()
-		})
-	}()
-	<-started
-	retired := make(chan struct{})
-	go func() {
-		scope.Retire(func(value string) {
-			disposeMu.Lock()
-			disposed = append(disposed, value)
-			disposeMu.Unlock()
-		})
-		close(retired)
-	}()
-	select {
-	case <-retired:
-		t.Fatal("Retire returned while a load was active")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(finish)
-	if err := <-result; !errors.Is(err, ErrRetired) {
-		t.Fatalf("late Load = %v, want ErrRetired", err)
-	}
-	<-retired
-	if err := scope.With(func(string) error { t.Fatal("late value was published"); return nil }); !errors.Is(err, ErrRetired) {
-		t.Fatalf("With after late load = %v, want ErrRetired", err)
-	}
-	disposeMu.Lock()
-	defer disposeMu.Unlock()
-	if len(disposed) != 1 || disposed[0] != "late-secret" {
-		t.Fatalf("late load disposal = %v", disposed)
-	}
-}
-
-func TestScopeRetireWaitsForActiveUse(t *testing.T) {
-	scope := New[string]()
-	if err := scope.Load(context.Background(), func(context.Context) (string, error) { return "secret", nil }, func(string) {}); err != nil {
 		t.Fatal(err)
 	}
-	using, finishUse := make(chan struct{}), make(chan struct{})
+}
+
+func TestScopeAliasCannotBeRepublishedOrDisposedBySecondLoad(t *testing.T) {
+	s := New[*int]()
+	value := new(int)
+	disposed := 0
+	if err := s.Load(context.Background(), func(context.Context) (*int, error) { return value, nil }, func(got *int) error {
+		disposed++
+		if got != value {
+			t.Fatal("disposer received a different object")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(context.Background(), func(context.Context) (*int, error) { t.Fatal("alias loader invoked"); return value, nil }, func(*int) error { t.Fatal("alias disposed"); return nil }); !errors.Is(err, ErrAlreadyLoaded) {
+		t.Fatalf("alias Load = %v", err)
+	}
+	if disposed != 0 {
+		t.Fatalf("value disposed before retirement: %d", disposed)
+	}
+	if err := s.With(func(got *int) error {
+		if got != value {
+			t.Fatal("With deep-copied the referenced object")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retire(func(got *int) error {
+		disposed++
+		if got != value {
+			t.Fatal("retire got different object")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if disposed != 1 {
+		t.Fatalf("disposal count = %d", disposed)
+	}
+}
+
+func TestScopeRetireWaitsForUseAndAllConcurrentCallersWaitForDisposal(t *testing.T) {
+	s := New[string]()
+	if err := s.Load(context.Background(), func(context.Context) (string, error) { return "held", nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	using, releaseUse := make(chan struct{}), make(chan struct{})
 	useDone := make(chan error, 1)
-	go func() {
-		useDone <- scope.With(func(string) error {
-			close(using)
-			<-finishUse
-			return nil
-		})
-	}()
+	go func() { useDone <- s.With(func(string) error { close(using); <-releaseUse; return nil }) }()
 	<-using
-	retired := make(chan struct{})
-	retireStarted := make(chan struct{})
+
+	disposeStarted, releaseDispose := make(chan struct{}), make(chan struct{})
+	retireResults := make(chan error, 2)
 	go func() {
-		close(retireStarted)
-		scope.Retire(func(string) {})
-		close(retired)
+		retireResults <- s.Retire(func(string) error { close(disposeStarted); <-releaseDispose; return nil })
 	}()
-	<-retireStarted
 	select {
-	case <-retired:
-		t.Fatal("Retire returned while a callback was active")
+	case <-retireResults:
+		t.Fatal("Retire returned while a use was active")
 	case <-time.After(20 * time.Millisecond):
 	}
-	close(finishUse)
+	close(releaseUse)
 	if err := <-useDone; err != nil {
 		t.Fatal(err)
 	}
-	<-retired
-	if err := scope.With(func(string) error { return nil }); !errors.Is(err, ErrRetired) {
-		t.Fatalf("With after Retire returned = %v, want ErrRetired", err)
-	}
-}
-
-func TestScopeLoadErrorDisposesReturnedValueAndDoesNotPublish(t *testing.T) {
-	scope := New[string]()
-	loadErr := errors.New("load failed")
-	var disposed []string
-	if err := scope.Load(context.Background(), func(context.Context) (string, error) { return "returned-secret", loadErr }, func(value string) { disposed = append(disposed, value) }); !errors.Is(err, loadErr) {
-		t.Fatalf("Load error = %v, want %v", err, loadErr)
-	}
-	if len(disposed) != 1 || disposed[0] != "returned-secret" {
-		t.Fatalf("error result disposal = %v", disposed)
-	}
-	if err := scope.With(func(string) error { t.Fatal("value published after load error"); return nil }); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("With on empty scope = %v, want ErrUnavailable", err)
-	}
-}
-
-func TestScopeLoadErrorHandlesZeroAndNilSafely(t *testing.T) {
-	loadErr := errors.New("load failed")
-	var nilInterface any
-	if err := New[any]().Load(context.Background(), func(context.Context) (any, error) { return nilInterface, loadErr }, nil); !errors.Is(err, loadErr) {
-		t.Fatalf("nil result Load error = %v", err)
-	}
-	var disposed []string
-	if err := New[string]().Load(context.Background(), func(context.Context) (string, error) { return "", loadErr }, func(value string) { disposed = append(disposed, value) }); !errors.Is(err, loadErr) {
-		t.Fatalf("zero result Load error = %v", err)
-	}
-	if len(disposed) != 0 {
-		t.Fatalf("zero result should not be disposed: %v", disposed)
-	}
-}
-
-func TestScopeRetireClearsStateBeforePanickingDisposer(t *testing.T) {
-	scope := New[string]()
-	if err := scope.Load(context.Background(), func(context.Context) (string, error) { return "secret", nil }, nil); err != nil {
-		t.Fatal(err)
-	}
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Fatal("expected disposer panic")
-			}
-		}()
-		scope.Retire(func(string) { panic("dispose failed") })
+	<-disposeStarted
+	secondStarted := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		retireResults <- s.Retire(func(string) error { t.Error("second disposer was used"); return nil })
 	}()
-	called := false
-	scope.Retire(func(string) { called = true })
-	if called {
-		t.Fatal("retry after disposer panic invoked disposal again")
+	<-secondStarted
+	select {
+	case <-retireResults:
+		t.Fatal("a Retire caller returned before disposal finished")
+	case <-time.After(20 * time.Millisecond):
 	}
-	if err := scope.With(func(string) error { t.Fatal("retired scope was usable"); return nil }); !errors.Is(err, ErrRetired) {
-		t.Fatalf("With after panicking Retire = %v, want ErrRetired", err)
+	close(releaseDispose)
+	for range 2 {
+		if err := <-retireResults; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.With(func(string) error { t.Fatal("retired scope used"); return nil }); !errors.Is(err, ErrRetired) {
+		t.Fatalf("With = %v", err)
 	}
 }
 
-func TestScopeWithCallbackCanReenterWith(t *testing.T) {
-	scope := New[string]()
-	if err := scope.Load(context.Background(), func(context.Context) (string, error) { return "secret", nil }, nil); err != nil {
+func TestScopeLateLoadDisposedAndSecondAttemptRejected(t *testing.T) {
+	s := New[string]()
+	started, finish := make(chan struct{}), make(chan struct{})
+	loadDone := make(chan error, 1)
+	var mu sync.Mutex
+	var disposed []string
+	go func() {
+		loadDone <- s.Load(context.Background(), func(context.Context) (string, error) { close(started); <-finish; return "late", nil }, func(v string) error { mu.Lock(); disposed = append(disposed, v); mu.Unlock(); return nil })
+	}()
+	<-started
+	retireDone := make(chan error, 1)
+	go func() {
+		retireDone <- s.Retire(func(string) error { t.Error("no published value to retire"); return nil })
+	}()
+	if err := s.Load(context.Background(), func(context.Context) (string, error) { t.Fatal("second loader invoked"); return "", nil }, nil); !errors.Is(err, ErrAlreadyLoaded) {
+		t.Fatalf("second Load = %v", err)
+	}
+	select {
+	case err := <-retireDone:
+		t.Fatalf("Retire did not wait for load: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-loadDone; !errors.Is(err, ErrRetired) {
+		t.Fatalf("late Load = %v", err)
+	}
+	if err := <-retireDone; err != nil {
 		t.Fatal(err)
 	}
-	if err := scope.With(func(value string) error {
-		if value != "secret" {
-			t.Fatalf("outer value = %q", value)
-		}
-		return scope.With(func(nested string) error {
-			if nested != value {
-				t.Fatalf("nested value = %q", nested)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(disposed) != 1 || disposed[0] != "late" {
+		t.Fatalf("disposed = %v", disposed)
+	}
+}
+
+func TestScopeDisposesReturnedValueOnLoadErrorIncludingZero(t *testing.T) {
+	loadErr := errors.New("load failed")
+	for _, value := range []string{"returned", ""} {
+		s := New[string]()
+		calls := 0
+		err := s.Load(context.Background(), func(context.Context) (string, error) { return value, loadErr }, func(got string) error {
+			calls++
+			if got != value {
+				t.Fatalf("disposed %q want %q", got, value)
 			}
 			return nil
 		})
+		if !errors.Is(err, loadErr) || calls != 1 {
+			t.Fatalf("Load err=%v disposals=%d", err, calls)
+		}
+		if err := s.With(func(string) error { t.Fatal("failed value published"); return nil }); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("With = %v", err)
+		}
+	}
+}
+
+func TestScopeDisposalFailureIsSharedAndDoesNotClaimErasure(t *testing.T) {
+	s := New[string]()
+	if err := s.Load(context.Background(), func(context.Context) (string, error) { return "held", nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		results <- s.Retire(func(string) error { close(started); <-finish; return errors.New("sensitive detail") })
+	}()
+	<-started
+	go func() { results <- s.Retire(nil) }()
+	close(finish)
+	for range 2 {
+		if err := <-results; !errors.Is(err, ErrDisposalFailed) || err.Error() != ErrDisposalFailed.Error() {
+			t.Fatalf("Retire error = %v", err)
+		}
+	}
+	panicScope := New[string]()
+	if err := panicScope.Load(context.Background(), func(context.Context) (string, error) { return "panic-value", nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := panicScope.Retire(func(string) error { panic("sensitive panic") }); !errors.Is(err, ErrDisposalFailed) {
+		t.Fatalf("panic disposal = %v", err)
+	}
+	loadPanicScope := New[string]()
+	if err := loadPanicScope.Load(context.Background(), func(context.Context) (string, error) { return "load-result", errors.New("load failure") }, func(string) error { panic("sensitive load disposal panic") }); !errors.Is(err, ErrDisposalFailed) {
+		t.Fatalf("load-result disposal panic = %v", err)
+	}
+}
+
+func TestScopeOtherScopeUnchangedAndWithReentrant(t *testing.T) {
+	first, second := New[string](), New[string]()
+	for _, s := range []*Scope[string]{first, second} {
+		if err := s.Load(context.Background(), func(context.Context) (string, error) { return "value", nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.With(func(v string) error {
+		return first.With(func(nested string) error {
+			if nested != v {
+				t.Fatal("nested value mismatch")
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Retire(func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.With(func(v string) error {
+		if v != "value" {
+			t.Fatal("unrelated scope changed")
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
