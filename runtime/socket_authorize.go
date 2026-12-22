@@ -798,7 +798,7 @@ func (l *LocalPDP) recordFirstPartyPolicyDecision(req socketAuthorizeRequest, d 
 	case unmatched && (d.ReasonCode == pdp.ReasonNoMatchingPolicy || d.Unparsed):
 		decision = "unmatched"
 	case d.Allow:
-		// The shared decision word, not a literal: the ADR-026 static guard
+		// The shared decision word, not a literal: the static architecture guard
 		// bans a bare permit string in non-test Go.
 		decision = policybundle.DecisionPermit
 	}
