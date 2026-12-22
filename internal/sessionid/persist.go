@@ -99,6 +99,7 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 		}
 		r.sessions[fs.TraceSessionID] = e
 		if fs.Source == SourceHarness {
+			e.harnessKeyed = true
 			r.harness[harnessKey{kind: fs.Kind, native: fs.HarnessSessionID}] = fs.TraceSessionID
 		}
 		for _, h := range fs.KSKeys {
