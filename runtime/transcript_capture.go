@@ -44,6 +44,15 @@ type TranscriptCaptureBacklog interface {
 	DiscardStaleTranscriptCapture(context.Context, TranscriptCaptureConfig) error
 }
 
+// EmptyTranscriptCaptureBacklog is only for runtime builds that have no
+// transcript source or local transcript spool. Replace it when that pipeline
+// is introduced; it must not be used as a substitute for real cleanup.
+type EmptyTranscriptCaptureBacklog struct{}
+
+func (EmptyTranscriptCaptureBacklog) DiscardStaleTranscriptCapture(context.Context, TranscriptCaptureConfig) error {
+	return nil
+}
+
 type TranscriptCaptureSpool interface {
 	AppendTranscriptCapture(context.Context, []byte) error
 }
@@ -213,6 +222,9 @@ func (c *TranscriptCaptureCoordinator) emitLifecycleLocked(cfg TranscriptCapture
 }
 
 func (c *TranscriptCaptureCoordinator) setUnknownLocked() {
+	if c.config.State == TranscriptCaptureUnknown && c.config.Epoch == 0 {
+		return
+	}
 	c.config = TranscriptCaptureConfig{State: TranscriptCaptureUnknown}
 	c.emitLifecycleLocked(c.config)
 }

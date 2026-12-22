@@ -251,12 +251,18 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 // where beats and warnings go.
 func newRuntimeHeartbeatLoop(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration) *keiruntime.HeartbeatLoop {
 	auditPath, auditMax := cfg.AuditPath, cfg.AuditMaxBytes
+	capture := keiruntime.NewTranscriptCaptureCoordinator(4)
+	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
+		return appendLifecycleEvent(auditPath, auditMax, e)
+	}
 	return &keiruntime.HeartbeatLoop{
-		Client:   client,
-		Token:    cfg.RuntimeToken,
-		Interval: interval,
-		Now:      time.Now,
-		Jitter:   keiruntime.JitterInterval,
+		Client:                       client,
+		Token:                        cfg.RuntimeToken,
+		Interval:                     interval,
+		TranscriptCaptureCoordinator: capture,
+		TranscriptCaptureBacklog:     keiruntime.EmptyTranscriptCaptureBacklog{},
+		Now:                          time.Now,
+		Jitter:                       keiruntime.JitterInterval,
 		AppendLifecycle: func(e keiruntime.LifecycleEvent) error {
 			return appendLifecycleEvent(auditPath, auditMax, e)
 		},
