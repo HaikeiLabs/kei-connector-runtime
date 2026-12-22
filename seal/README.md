@@ -1,40 +1,22 @@
-# kei-seal/v1 foundation
+# kei-seal/v1
 
-This standalone Go module defines the public `kei-seal/v1` envelope/header and
-canonical chunk binding from ADR-055 and the transcript-export engineering
-specification (Appendix A.4). It validates strict binary framing, canonical
-JSON, version/suite, required signature metadata, ML-DSA-65 signature length,
-recipient wrap encoding, unique key IDs, and binding fields. Transcript
-recipient selection is injected through `RecipientPolicy`; empty, duplicate,
-legacy, or mixed recipient sets fail closed.
+This standalone Go module implements the transcript envelope and operations from ADR-055 and transcript-export spec §3.3 / appendix A.4. It validates canonical framing and binding, compresses JSON Lines with zstd level 3 (content size, checksum, no dictionary), seals with AES-256-GCM, wraps fresh 32-byte DEKs with the Go standard-library HPKE MLKEM768P256/HKDF-SHA256/AES-256-GCM suite, signs the binding/nonce/body digest with ML-DSA-65, verifies and opens strictly, and adds recipient wraps without changing body bytes or the signature.
 
-This is a parsing/validation foundation, not a sealer. `Parse` does not verify
-the ML-DSA signature or authenticate/decrypt the AES-GCM body. It does not
-capture transcripts, upload objects, register keys, or implement the `audit_args`
-recipient path. No plaintext or alternative algorithm fallback exists.
+## API
 
-## Cryptographic API check
+- `GenerateRecipientKey` creates hybrid HPKE key material. The private serialized key remains with the caller.
+- `EncodeRecipientPublicKey` / `ParseRecipientPublicKey` encode and parse the serialized hybrid public key as lowercase extended Bech32m with HRP `keiseal`, 8-to-5 conversion with padding, and the six-symbol Bech32m checksum. The standard 90-character limit does not apply. Decode rejects uppercase/mixed case, invalid checksum or charset, wrong HRP, non-canonical padding, and wrong key size.
+- `Seal(plaintext, binding, recipients, signerKeyID, signer)` returns a complete `Envelope`.
+- `Verify(envelope, signerPublicKey)` checks the ML-DSA-65 signature.
+- `Open(envelope, recipientKeyID, recipientPrivateKey, signerPublicKey)` verifies before unwrap/decrypt/decompress and rejects plaintext over the 4 MiB chunk limit.
+- `Rewrap(envelope, sourceRecipientID, sourcePrivateKey, newRecipient, signerPublicKey)` verifies the signature and adds a wrap. It does not alter the body or signature.
 
-Validated with the repository toolchain, Go 1.27.0 (`darwin/arm64`):
+Callers supply parsed recipient public keys and signing keys; transcript recipient policy validates the complete Bech32m key before accepting it. Key registration, lifecycle, storage, upload, ingest, and CLI behavior are out of scope. Signature verification is mandatory for `Open` and `Rewrap`.
 
-- `crypto/hpke.MLKEM768P256()` returns the hybrid KEM; `crypto/hpke.HKDFSHA256()`
-  and `crypto/hpke.AES256GCM()` provide the requested KDF/AEAD. `NewSender` and
-  `NewRecipient` expose the HPKE sender/recipient contexts. Its package docs
-  describe MLKEM768-P256 as the `draft-ietf-hpke-pq` KEM.
-- `crypto/mldsa.MLDSA65()`, `GenerateKey`, `NewPublicKey`, and `Verify` expose
-  ML-DSA-65; `mldsa.Options{Context: "kei-seal/v1 chunk"}` exposes the spec's
-  signature context. The Go docs state ML-DSA is unavailable with FIPS 140-3 module
-  v1.0.0; it is available with module v1.26.0 or later.
-- `crypto/mlkem` exposes ML-KEM-768 key types and operations.
+## Cryptographic contract
 
-This slice does not call crypto APIs. Before implementing sealing/opening,
-confirm the Go HPKE draft KEM's exact wire/interoperability contract is the
-suite intended by ADR-055, and pin FIPS module version >= v1.26.0 for any FIPS
-build. Do not replace it with another KEM or signature scheme. This is a
-follow-up verification boundary, not a reason to accept a non-v1 envelope.
+Binding bytes are the validated canonical JSON. AES-GCM uses those bytes as AAD. Each wrap uses HPKE `info` exactly `kei-seal/v1|<key_id>|<lowercase hex SHA-256(binding)>`. The signed message is `SHA-256(binding || nonce || SHA-256(body ciphertext))`, signed with ML-DSA-65 context `kei-seal/v1 chunk`. Wraps are intentionally outside the signed message so recipient re-wrap does not require re-signing.
 
-Canonical binding JSON is deliberately constrained to ASCII identifiers,
-ASCII digest text, booleans, and uint64 values. In that domain the explicit
-lexicographic struct field order and `encoding/json` encoding match the RFC
-8785 representation. Extending the binding types requires revisiting JCS
-canonicalization rather than assuming generic JSON marshaling is sufficient.
+The only non-standard dependency is pinned `github.com/klauspost/compress v1.18.4`, used only for zstd. All cryptographic imports are Go standard-library packages. ML-DSA availability in FIPS mode requires Go's FIPS module v1.26.0 or later.
+
+Tests cover canonical binding, envelope framing, stdlib HPKE and AES-GCM interoperability, independent zstd decode, deterministic ML-DSA/signature-message known answers, multi-recipient open, re-wrap invariance, and body/nonce/binding/signature/wrap tampering. HPKE encapsulation uses fresh randomness, so each operation is not byte-deterministic; interoperability is checked by separately invoking the stdlib HPKE receiver against the emitted wire fields.
