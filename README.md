@@ -87,7 +87,9 @@ Run `kei-proxy <command> --help` for flags. `kei-proxy model profile` prints the
 
 - [Architecture](docs/architecture.md): where policy is decided and enforced,
   the daemon, audit spool, secret backends, heartbeat and releases
-- [Unix socket API](docs/unix-socket.md) and [sessions](docs/sessions.md)
+- [Unix socket API](docs/unix-socket.md) and [sessions](docs/sessions.md),
+  including [the trace session map](docs/sessions.md#the-trace-session-map-sessionsjson)
+  kept in the state directory
 - [OpenShell sandboxes](docs/openshell.md) and the Kei endpoints kei-proxy calls
 - [Policy bundles](docs/policy-bundles.md) and [policy refresh](docs/policy-refresh.md)
 - [Tool manifest v4](docs/tool-manifest-v4.md), and [how to move a v2 or v3
