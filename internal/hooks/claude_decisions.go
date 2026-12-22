@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,8 +54,18 @@ func (pc *pendingCall) decide() {
 	pc.Argv0, pc.ResourcesTouched = "", nil
 }
 
+// sameCall reports whether pc and other are the same stored call. Hooks of
+// one session run at the same time and drop calls, so a call's position is not
+// an identity.
+func (pc pendingCall) sameCall(other pendingCall) bool {
+	return pc.ToolUseID == other.ToolUseID && pc.CreatedAt.Equal(other.CreatedAt)
+}
+
 type claudeSessionCalls struct {
 	Calls []pendingCall `json:"calls"`
+	// LastDropped is the newest CreatedAt of the calls dropped from Calls. It
+	// keeps a session in use from looking stale because of one old open call.
+	LastDropped time.Time `json:"last_dropped,omitzero"`
 }
 
 type claudeDecisionState struct {
@@ -197,115 +208,98 @@ func (s *ClaudeDecisionStore) Add(sessionID string, call pendingCall) error {
 	})
 }
 
-func (s *ClaudeDecisionStore) FindOldestPending(sessionID, toolName, argsDigest string) (int, *pendingCall, error) {
-	var foundIdx int = -1
+// FindOldestPending returns the oldest call of the session that is still open
+// with this tool and digest, or nil.
+func (s *ClaudeDecisionStore) FindOldestPending(sessionID, toolName, argsDigest string) (*pendingCall, error) {
+	return s.find(sessionID, func(pc pendingCall) bool {
+		return !pc.Asked && !pc.Decided && pc.ToolName == toolName && pc.ArgsDigest == argsDigest
+	})
+}
+
+// FindByToolUseID returns the session's call with this ID, or nil.
+func (s *ClaudeDecisionStore) FindByToolUseID(sessionID, toolUseID string) (*pendingCall, error) {
+	return s.find(sessionID, func(pc pendingCall) bool { return pc.ToolUseID == toolUseID })
+}
+
+func (s *ClaudeDecisionStore) find(sessionID string, match func(pendingCall) bool) (*pendingCall, error) {
 	var found *pendingCall
 	err := s.withLockReadonly(func(st claudeDecisionState) error {
 		sess, ok := st.Sessions[sessionID]
 		if !ok {
 			return nil
 		}
-		for i := range sess.Calls {
-			pc := &sess.Calls[i]
-			if !pc.Asked && !pc.Decided && pc.ToolName == toolName && pc.ArgsDigest == argsDigest {
-				foundIdx = i
-				found = pc
-				return nil
-			}
+		if i := slices.IndexFunc(sess.Calls, match); i >= 0 {
+			found = &sess.Calls[i]
 		}
 		return nil
 	})
 	if err != nil {
-		return -1, nil, err
+		return nil, err
 	}
-	if foundIdx < 0 {
-		return -1, nil, nil
+	return found, nil
+}
+
+func (s *ClaudeDecisionStore) MarkAsked(sessionID string, call pendingCall) error {
+	return s.update(sessionID, call, func(pc *pendingCall) { pc.Asked = true })
+}
+
+func (s *ClaudeDecisionStore) MarkDenied(sessionID string, call pendingCall) error {
+	return s.update(sessionID, call, func(pc *pendingCall) {
+		pc.Asked = true
+		pc.decide()
+	})
+}
+
+func (s *ClaudeDecisionStore) MarkDecided(sessionID string, call pendingCall) error {
+	return s.update(sessionID, call, (*pendingCall).decide)
+}
+
+func (s *ClaudeDecisionStore) MarkExecuted(sessionID string, call pendingCall) error {
+	return s.update(sessionID, call, func(pc *pendingCall) { pc.Executed = true })
+}
+
+func (s *ClaudeDecisionStore) update(sessionID string, call pendingCall, change func(*pendingCall)) error {
+	return s.withLockReadWrite(func(st *claudeDecisionState) error {
+		sess, i, err := st.locate(sessionID, call)
+		if err != nil {
+			return err
+		}
+		change(&sess.Calls[i])
+		return nil
+	})
+}
+
+// Drop removes a finished call. Call it only when the records that close the
+// call are in the audit queue. The session goes with its last call, in the same write:
+// an empty session counts as stale, and deleting it later could take a call
+// that another hook added in between.
+func (s *ClaudeDecisionStore) Drop(sessionID string, call pendingCall) error {
+	return s.withLockReadWrite(func(st *claudeDecisionState) error {
+		sess, i, err := st.locate(sessionID, call)
+		if err != nil {
+			return err
+		}
+		if created := sess.Calls[i].CreatedAt; created.After(sess.LastDropped) {
+			sess.LastDropped = created
+		}
+		sess.Calls = slices.Delete(sess.Calls, i, i+1)
+		if len(sess.Calls) == 0 {
+			delete(st.Sessions, sessionID)
+		}
+		return nil
+	})
+}
+
+func (st *claudeDecisionState) locate(sessionID string, call pendingCall) (*claudeSessionCalls, int, error) {
+	sess, ok := st.Sessions[sessionID]
+	if !ok {
+		return nil, 0, fmt.Errorf("session %q not found", sessionID)
 	}
-	return foundIdx, found, nil
-}
-
-func (s *ClaudeDecisionStore) MarkAsked(sessionID string, idx int) error {
-	return s.withLockReadWrite(func(st *claudeDecisionState) error {
-		sess, ok := st.Sessions[sessionID]
-		if !ok {
-			return fmt.Errorf("session %q not found", sessionID)
-		}
-		if idx < 0 || idx >= len(sess.Calls) {
-			return fmt.Errorf("call index %d out of range", idx)
-		}
-		sess.Calls[idx].Asked = true
-		return nil
-	})
-}
-
-func (s *ClaudeDecisionStore) MarkDenied(sessionID string, idx int) error {
-	return s.withLockReadWrite(func(st *claudeDecisionState) error {
-		sess, ok := st.Sessions[sessionID]
-		if !ok {
-			return fmt.Errorf("session %q not found", sessionID)
-		}
-		if idx < 0 || idx >= len(sess.Calls) {
-			return fmt.Errorf("call index %d out of range", idx)
-		}
-		sess.Calls[idx].Asked = true
-		sess.Calls[idx].decide()
-		return nil
-	})
-}
-
-func (s *ClaudeDecisionStore) MarkDecided(sessionID string, idx int) error {
-	return s.withLockReadWrite(func(st *claudeDecisionState) error {
-		sess, ok := st.Sessions[sessionID]
-		if !ok {
-			return fmt.Errorf("session %q not found", sessionID)
-		}
-		if idx < 0 || idx >= len(sess.Calls) {
-			return fmt.Errorf("call index %d out of range", idx)
-		}
-		sess.Calls[idx].decide()
-		return nil
-	})
-}
-
-func (s *ClaudeDecisionStore) FindByToolUseID(sessionID, toolUseID string) (int, *pendingCall, error) {
-	var foundIdx int = -1
-	var found *pendingCall
-	err := s.withLockReadonly(func(st claudeDecisionState) error {
-		sess, ok := st.Sessions[sessionID]
-		if !ok {
-			return nil
-		}
-		for i := range sess.Calls {
-			pc := &sess.Calls[i]
-			if pc.ToolUseID == toolUseID {
-				foundIdx = i
-				found = pc
-				return nil
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return -1, nil, err
+	i := slices.IndexFunc(sess.Calls, call.sameCall)
+	if i < 0 {
+		return nil, 0, fmt.Errorf("call %q not found", call.ToolUseID)
 	}
-	if foundIdx < 0 {
-		return -1, nil, nil
-	}
-	return foundIdx, found, nil
-}
-
-func (s *ClaudeDecisionStore) MarkExecuted(sessionID string, idx int) error {
-	return s.withLockReadWrite(func(st *claudeDecisionState) error {
-		sess, ok := st.Sessions[sessionID]
-		if !ok {
-			return fmt.Errorf("session %q not found", sessionID)
-		}
-		if idx < 0 || idx >= len(sess.Calls) {
-			return fmt.Errorf("call index %d out of range", idx)
-		}
-		sess.Calls[idx].Executed = true
-		return nil
-	})
+	return sess, i, nil
 }
 
 func (s *ClaudeDecisionStore) UndecidedCalls(sessionID string) ([]pendingCall, error) {
@@ -332,8 +326,8 @@ func (s *ClaudeDecisionStore) DeleteSession(sessionID string) error {
 	})
 }
 
-// StaleSessionIDs returns session IDs where every call is older than the
-// given duration, or sessions with no calls at all.
+// StaleSessionIDs returns session IDs where every call, dropped ones included,
+// is older than the given duration, or sessions with no calls at all.
 func (s *ClaudeDecisionStore) StaleSessionIDs(olderThan time.Duration) ([]string, error) {
 	cutoff := time.Now().UTC().Add(-olderThan)
 	var ids []string
@@ -343,7 +337,7 @@ func (s *ClaudeDecisionStore) StaleSessionIDs(olderThan time.Duration) ([]string
 				ids = append(ids, sid)
 				continue
 			}
-			allBefore := true
+			allBefore := !sess.LastDropped.After(cutoff)
 			for _, pc := range sess.Calls {
 				if pc.CreatedAt.IsZero() || pc.CreatedAt.After(cutoff) {
 					allBefore = false
@@ -409,13 +403,13 @@ func newClaudeEventContext(in ToolInput, kind string, harnessID, sessionID *stri
 	}
 }
 
-func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, cfg Config) {
-	writeEventResult(ctx, phase, nativeDecision, toolUseID, failed, nil, cfg)
+func writeEvent(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, cfg Config) error {
+	return writeEventResult(ctx, phase, nativeDecision, toolUseID, failed, nil, cfg)
 }
 
 // writeEventResult is writeEvent for a post record that carries the call's
-// result.
-func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, result *postResult, cfg Config) {
+// result. It returns nil once the record is in the audit queue.
+func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, toolUseID string, failed bool, result *postResult, cfg Config) error {
 	ev := permissionEvent{
 		Schema:            "kei.harness-tool-event/v1",
 		EventClass:        "harness_tool",
@@ -445,9 +439,10 @@ func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, tool
 	}
 	ev.Result = result
 	data, err := json.Marshal(ev)
-	if err == nil {
-		WriteAudit(cfg, data)
+	if err != nil {
+		return err
 	}
+	return appendAudit(cfg, data)
 }
 
 func handleClaudeEvent(in ToolInput, ctx claudeEventContext, stdout io.Writer, cfg Config) int {
@@ -487,10 +482,10 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 			CreatedAt:        time.Now().UTC(),
 		})
 	}
-	writeEvent(ctx, "pre", "unknown", in.ToolUseID, false, cfg)
+	_ = writeEvent(ctx, "pre", "unknown", in.ToolUseID, false, cfg)
 	if cfg.RuntimeStateDir != "" {
 		if bundleStore, openErr := policybundle.OpenStore(cfg.RuntimeStateDir); openErr == nil && bundleStore.State() == policybundle.Expired {
-			writeEvent(ctx, "entries_expired", "unknown", in.ToolUseID, false, cfg)
+			_ = writeEvent(ctx, "entries_expired", "unknown", in.ToolUseID, false, cfg)
 			_ = writeNotice(stdout, ctx.kind, "Kei harness permissions have expired. Run `kei harness sync` to renew them.")
 		}
 	}
@@ -508,26 +503,35 @@ func handleClaudePostToolUse(in ToolInput, ctx claudeEventContext, cfg Config) i
 	result := claudePostResult(in)
 	store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir)
 	if err != nil {
-		writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+		_ = writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
 		return 0
 	}
 	closeStaleSessions(store, ctx, cfg)
 
-	idx, pc, findErr := store.FindByToolUseID(in.SessionID, in.ToolUseID)
+	pc, findErr := store.FindByToolUseID(in.SessionID, in.ToolUseID)
 	if findErr != nil || pc == nil {
-		writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+		_ = writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
 		return 0
 	}
+	var decisionErr error
 	if !pc.Decided {
 		if pc.Asked {
-			writeEvent(ctx, "permission_reply", "approved", in.ToolUseID, false, cfg)
+			decisionErr = writeEvent(ctx, "permission_reply", "approved", in.ToolUseID, false, cfg)
 		} else {
-			writeEvent(ctx, "decision", "allow", in.ToolUseID, false, cfg)
+			decisionErr = writeEvent(ctx, "decision", "allow", in.ToolUseID, false, cfg)
 		}
-		_ = store.MarkDecided(in.SessionID, idx)
+		// Before the post record: a hook killed here must not leave an open
+		// call, which Stop would close as denied.
+		_ = store.MarkDecided(in.SessionID, *pc)
 	}
-	_ = store.MarkExecuted(in.SessionID, idx)
-	writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+	postErr := writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+	if decisionErr != nil || postErr != nil {
+		_ = store.MarkExecuted(in.SessionID, *pc)
+		return 0
+	}
+	// A later event for this call finds nothing and writes what it would write
+	// for a decided call: a post record for a repeated PostToolUse, else none.
+	_ = store.Drop(in.SessionID, *pc)
 	return 0
 }
 
@@ -537,12 +541,12 @@ func handleClaudePermissionRequest(in ToolInput, ctx claudeEventContext, cfg Con
 		return 0
 	}
 	closeStaleSessions(store, ctx, cfg)
-	idx, pc, findErr := store.FindOldestPending(in.SessionID, ctx.tool, ctx.argsDigest)
+	pc, findErr := store.FindOldestPending(in.SessionID, ctx.tool, ctx.argsDigest)
 	if findErr != nil || pc == nil {
 		return 0
 	}
-	_ = store.MarkAsked(in.SessionID, idx)
-	writeEvent(ctx, "decision", "ask", pc.ToolUseID, false, cfg)
+	_ = store.MarkAsked(in.SessionID, *pc)
+	_ = writeEvent(ctx, "decision", "ask", pc.ToolUseID, false, cfg)
 	return 0
 }
 
@@ -552,12 +556,14 @@ func handleClaudePermissionDenied(in ToolInput, ctx claudeEventContext, cfg Conf
 		return 0
 	}
 	closeStaleSessions(store, ctx, cfg)
-	idx, pc, findErr := store.FindOldestPending(in.SessionID, ctx.tool, ctx.argsDigest)
+	pc, findErr := store.FindOldestPending(in.SessionID, ctx.tool, ctx.argsDigest)
 	if findErr != nil || pc == nil {
 		return 0
 	}
-	_ = store.MarkDenied(in.SessionID, idx)
-	writeEvent(ctx, "decision", "deny", pc.ToolUseID, false, cfg)
+	_ = store.MarkDenied(in.SessionID, *pc)
+	if writeEvent(ctx, "decision", "deny", pc.ToolUseID, false, cfg) == nil {
+		_ = store.Drop(in.SessionID, *pc)
+	}
 	return 0
 }
 
@@ -601,7 +607,7 @@ func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claud
 		return
 	}
 	for _, pc := range undecided {
-		idx, current, findErr := store.FindByToolUseID(sessionID, pc.ToolUseID)
+		current, findErr := store.FindByToolUseID(sessionID, pc.ToolUseID)
 		if findErr != nil || current == nil {
 			continue
 		}
@@ -609,12 +615,15 @@ func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claud
 			continue
 		}
 		callCtx := pendingCallContext(ctx, *current)
+		phase, reply := "decision", "deny"
 		if current.Asked {
-			writeEvent(callCtx, "permission_reply", "denied", pc.ToolUseID, false, cfg)
-		} else {
-			writeEvent(callCtx, "decision", "deny", pc.ToolUseID, false, cfg)
+			phase, reply = "permission_reply", "denied"
 		}
-		_ = store.MarkDecided(sessionID, idx)
+		if writeEvent(callCtx, phase, reply, pc.ToolUseID, false, cfg) != nil {
+			_ = store.MarkDecided(sessionID, *current)
+			continue
+		}
+		_ = store.Drop(sessionID, *current)
 	}
 }
 

@@ -30,6 +30,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -170,6 +171,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		local.SweepSessions(ctx)
 		return nil
 	})
+	children.GoService(func(ctx context.Context) func() { return statecleanup.Start(ctx, cfg.RuntimeStateDir) })
 	children.GoService(func(ctx context.Context) func() {
 		return keiruntime.StartPolicyRefresher(ctx, cfg,
 			func() (*keiruntime.Identity, error) {
