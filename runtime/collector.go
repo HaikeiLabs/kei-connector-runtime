@@ -1058,7 +1058,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 				"path", c.jsonlPath, "reason", reason, "records", res.Quarantined[reason], "catalog_error", res.CatalogRejection)
 		}
 		skipped.addDecisionQuarantined(res.Quarantined)
-		c.trace.adopt(res.Canonical)
+		c.trace.adoptSDK(res.Canonical)
 	}
 	if len(b.lifecycle) > 0 && c.LifecycleClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.lifecycle})
