@@ -173,6 +173,78 @@ func TestScopeDisposesReturnedValueOnLoadErrorIncludingZero(t *testing.T) {
 	}
 }
 
+func TestScopeRetireReportsLateLoadDisposalFailureToAllCallers(t *testing.T) {
+	testRetireWaitsForLoadDisposalFailure(t, false)
+}
+
+func TestScopeRetireReportsLoadErrorDisposalFailureToAllCallers(t *testing.T) {
+	testRetireWaitsForLoadDisposalFailure(t, true)
+}
+
+func testRetireWaitsForLoadDisposalFailure(t *testing.T, loadFails bool) {
+	t.Helper()
+	s := New[string]()
+	loadStarted, finishLoad := make(chan struct{}), make(chan struct{})
+	disposeStarted, finishDispose := make(chan struct{}), make(chan struct{})
+	loadResult := make(chan error, 1)
+	loadErr := errors.New("load failed")
+	go func() {
+		loadResult <- s.Load(context.Background(), func(context.Context) (string, error) {
+			close(loadStarted)
+			<-finishLoad
+			if loadFails {
+				return "error-result", loadErr
+			}
+			return "late-value", nil
+		}, func(string) error {
+			close(disposeStarted)
+			<-finishDispose
+			return errors.New("disposal details must not escape")
+		})
+	}()
+	<-loadStarted
+
+	const callers = 3
+	retireResults := make(chan error, callers)
+	for range callers {
+		go func() {
+			retireResults <- s.Retire(func(string) error { t.Error("no value was published"); return nil })
+		}()
+	}
+	// Synchronize with Retire's state transition before allowing Load to finish.
+	for {
+		s.mu.Lock()
+		retiring := s.retired
+		s.mu.Unlock()
+		if retiring {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(finishLoad)
+	<-disposeStarted
+	select {
+	case err := <-retireResults:
+		t.Fatalf("Retire returned before load disposal finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(finishDispose)
+
+	if err := <-loadResult; !errors.Is(err, ErrDisposalFailed) {
+		t.Fatalf("Load error = %v", err)
+	}
+	for range callers {
+		if err := <-retireResults; !errors.Is(err, ErrDisposalFailed) {
+			t.Fatalf("Retire error = %v", err)
+		}
+	}
+	if loadFails {
+		if err := s.Load(context.Background(), func(context.Context) (string, error) { t.Fatal("second loader invoked"); return "", nil }, nil); !errors.Is(err, ErrRetired) {
+			t.Fatalf("Load after failed-load retirement = %v", err)
+		}
+	}
+}
+
 func TestScopeDisposalFailureIsSharedAndDoesNotClaimErasure(t *testing.T) {
 	s := New[string]()
 	if err := s.Load(context.Background(), func(context.Context) (string, error) { return "held", nil }, nil); err != nil {

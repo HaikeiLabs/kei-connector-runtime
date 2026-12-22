@@ -16,8 +16,9 @@ var (
 	ErrUnavailable = errors.New("delegated credential scope has no value")
 	// ErrAlreadyLoaded is returned after the scope's one load attempt was claimed.
 	ErrAlreadyLoaded = errors.New("delegated credential scope load already claimed")
-	// ErrDisposalFailed means disposal returned an error or panicked. The scope
-	// remains retired, but callers must not infer that the value was erased.
+	// ErrDisposalFailed means disposal returned an error or panicked. If returned
+	// by Retire, the scope is retired, but callers must not infer erasure. A
+	// failed Load disposal alone does not retire the scope.
 	ErrDisposalFailed = errors.New("delegated credential disposal failed")
 )
 
@@ -47,10 +48,14 @@ func New[T any]() *Scope[T] { return &Scope[T]{} }
 // Load claims the scope's only load attempt before calling load. All later
 // calls fail without invoking their loader, even if the first load failed.
 // A returned value is transferred to dispose on load error or if retirement
-// wins before publication. A nil disposer is allowed and makes no erasure
-// claim. load and dispose must not call Load or Retire on this scope; either
-// would wait on its own active operation. They may call With (which will be
-// unavailable until publication, or retired after retirement starts).
+// wins before publication. A load error does not retire the scope; it remains
+// active and unavailable, though its only load attempt is claimed. A nil
+// disposer is allowed and makes no erasure claim. load and dispose must not
+// call Load or Retire on this scope; reentrant Load returns ErrAlreadyLoaded
+// (or ErrRetired once retirement starts), while Retire would wait on its own
+// active operation. They may call With (unavailable until publication, or
+// retired after retirement starts). A blocked loader or disposer can make
+// Retire wait without bound.
 func (s *Scope[T]) Load(ctx context.Context, load func(context.Context) (T, error), dispose func(T) error) error {
 	s.mu.Lock()
 	if s.retired {
@@ -69,6 +74,7 @@ func (s *Scope[T]) Load(ctx context.Context, load func(context.Context) (T, erro
 	value, err := load(ctx)
 	if err != nil {
 		if disposeSafely(value, dispose) != nil {
+			s.recordRetirementDisposalFailure()
 			return ErrDisposalFailed
 		}
 		return err
@@ -78,6 +84,7 @@ func (s *Scope[T]) Load(ctx context.Context, load func(context.Context) (T, erro
 	if s.retired {
 		s.mu.Unlock()
 		if disposeSafely(value, dispose) != nil {
+			s.recordRetirementDisposalFailure()
 			return ErrDisposalFailed
 		}
 		return ErrRetired
@@ -113,7 +120,9 @@ func (s *Scope[T]) With(fn func(T) error) error {
 // later disposer arguments are ignored. Disposal errors and panics become
 // ErrDisposalFailed, which is shared by all callers. The held reference is
 // detached before disposal, but failed disposal is not evidence of erasure.
-// The disposer must not reenter Retire on this scope (it would wait on itself).
+// Disposal failures from active loads are also included in the shared result.
+// A blocked loader or disposer can make Retire wait without bound. The disposer
+// must not reenter Retire on this scope (it would wait on itself).
 func (s *Scope[T]) Retire(dispose func(T) error) error {
 	s.mu.Lock()
 	if s.retired {
@@ -144,10 +153,19 @@ func (s *Scope[T]) Retire(dispose func(T) error) error {
 		err = ErrDisposalFailed
 	}
 	s.mu.Lock()
+	if s.retireErr != nil {
+		err = ErrDisposalFailed
+	}
 	s.retireErr = err
 	close(done)
 	s.mu.Unlock()
 	return err
+}
+
+func (s *Scope[T]) recordRetirementDisposalFailure() {
+	s.mu.Lock()
+	s.retireErr = ErrDisposalFailed
+	s.mu.Unlock()
 }
 
 func (s *Scope[T]) endOperation() {
