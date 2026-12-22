@@ -527,6 +527,10 @@ links, and it leaves the `audit/` folder, lock files and every file it does not
 know. When it removed something, or could not, it logs one
 `runtime_state_cleaned` line with the counts.
 
+A state directory that is itself a symbolic link is not cleaned. The process
+logs one `runtime_state_not_cleaned` warning at start; set
+`KEI_RUNTIME_STATE_DIR` to the real directory to have it cleaned.
+
 `kei-proxy runtime heartbeat` remains for runtimes that do not run the
 authorize socket (for example a harness that only calls the one-shot CLI).
 

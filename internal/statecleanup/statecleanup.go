@@ -49,8 +49,14 @@ var afterRemove = func() {}
 
 // Start sweeps stateDir at once and then every hour, until ctx ends or stop
 // is called. stop returns when the running sweep has ended. Only the process
-// that claimed stateDir may call Start.
+// that claimed stateDir may call Start. A stateDir that is a link is never
+// swept; Start logs that once.
 func Start(ctx context.Context, stateDir string) (stop func()) {
+	if info, err := os.Lstat(filepath.Clean(stateDir)); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		slog.Warn("runtime_state_not_cleaned", "dir", stateDir,
+			"reason", "the state directory is a symbolic link, and the cleaner never follows links",
+			"hint", "set KEI_RUNTIME_STATE_DIR to the real directory to have old files removed")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {

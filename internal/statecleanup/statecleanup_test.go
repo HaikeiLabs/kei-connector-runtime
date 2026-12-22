@@ -302,3 +302,32 @@ func TestStartSweepsAtOnceAndEveryHour(t *testing.T) {
 		t.Errorf("the summary names files:\n%s", logs.String())
 	}
 }
+
+// TestStartSaysOnceThatALinkIsNotCleaned: a linked state directory gets one
+// warning at start and none per sweep; a real one gets none.
+func TestStartSaysOnceThatALinkIsNotCleaned(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "state")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]int{
+		link: 1, link + "/": 1, dir: 0, dir + "/": 0, filepath.Join(dir, "none"): 0, "": 0,
+	} {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		synctest.Test(t, func(t *testing.T) {
+			stop := Start(t.Context(), path)
+			time.Sleep(5 * time.Hour)
+			stop()
+		})
+		slog.SetDefault(previous)
+		if n := strings.Count(logs.String(), "level=WARN msg=runtime_state_not_cleaned"); n != want {
+			t.Errorf("%q: %d warnings, want %d:\n%s", path, n, want, logs.String())
+		}
+		if want == 1 && !strings.Contains(logs.String(), "symbolic link") {
+			t.Errorf("the warning does not say why:\n%s", logs.String())
+		}
+	}
+}
