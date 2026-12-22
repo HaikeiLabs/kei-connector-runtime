@@ -246,17 +246,28 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 	return heartbeatExitFor(err, events)
 }
 
+// defaultTranscriptCaptureMaxInFlight bounds concurrent redaction/spool work.
+// Capture is best-effort and must not create unbounded local memory or compete
+// with the authorization path; a later uploader configuration owns tuning it.
+const defaultTranscriptCaptureMaxInFlight = 4
+
 // newRuntimeHeartbeatLoop builds the control-plane heartbeat loop shared by
 // `runtime heartbeat` and `serve`. Callers set the report, its version, and
 // where beats and warnings go.
 func newRuntimeHeartbeatLoop(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration) *keiruntime.HeartbeatLoop {
 	auditPath, auditMax := cfg.AuditPath, cfg.AuditMaxBytes
+	capture := keiruntime.NewTranscriptCaptureCoordinator(defaultTranscriptCaptureMaxInFlight)
+	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
+		return appendLifecycleEvent(auditPath, auditMax, e)
+	}
 	return &keiruntime.HeartbeatLoop{
-		Client:   client,
-		Token:    cfg.RuntimeToken,
-		Interval: interval,
-		Now:      time.Now,
-		Jitter:   keiruntime.JitterInterval,
+		Client:                       client,
+		Token:                        cfg.RuntimeToken,
+		Interval:                     interval,
+		TranscriptCaptureCoordinator: capture,
+		TranscriptCaptureBacklog:     keiruntime.EmptyTranscriptCaptureBacklog{},
+		Now:                          time.Now,
+		Jitter:                       keiruntime.JitterInterval,
 		AppendLifecycle: func(e keiruntime.LifecycleEvent) error {
 			return appendLifecycleEvent(auditPath, auditMax, e)
 		},

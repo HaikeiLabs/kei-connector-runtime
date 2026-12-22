@@ -23,9 +23,10 @@ const heartbeatTestToken = "kh_live_runtime_test_token_1234567890"
 // scriptedHeartbeatClient returns results in order and repeats the last one.
 // It only implements HeartbeatClient (WhoAmI is not needed for loop tests).
 type scriptedHeartbeatClient struct {
-	mu      sync.Mutex
-	results []error
-	reports []HeartbeatReport
+	mu       sync.Mutex
+	results  []error
+	reports  []HeartbeatReport
+	response *HeartbeatResponse
 }
 
 func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report HeartbeatReport) (*HeartbeatResponse, error) {
@@ -34,6 +35,9 @@ func (c *scriptedHeartbeatClient) Heartbeat(_ context.Context, _ string, report 
 	c.reports = append(c.reports, report)
 	if result := c.results[min(len(c.reports), len(c.results))-1]; result != nil {
 		return nil, result
+	}
+	if c.response != nil {
+		return c.response, nil
 	}
 	return &HeartbeatResponse{}, nil
 }
