@@ -24,6 +24,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/denyhint"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
@@ -250,6 +251,7 @@ type LocalPDP struct {
 	mcpManifestRegistrar           mcpManifestSubmitter
 	modelConfigHandler             http.Handler
 	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
+	firstPartyTrace                *sessionid.Resolver
 	firstPartyStatusMu             sync.Mutex
 	firstPartyStartedAt            time.Time
 	firstPartyReceived             atomic.Uint64
@@ -734,6 +736,33 @@ func (l *LocalPDP) SetFirstPartyDiagnosticsRecorder(recorder diagnostics.FirstPa
 	l.firstPartyDiagnostics = recorder
 }
 
+// SetFirstPartyTraceResolver gives first-party diagnostics read-only access to
+// the trace session map. The resolver stays the single writer: diagnostics
+// paths only look up sessions the collector already stamped, and a miss
+// resolves to no trace attributes, never to a mint.
+func (l *LocalPDP) SetFirstPartyTraceResolver(resolver *sessionid.Resolver) {
+	l.firstPartyTrace = resolver
+}
+
+// firstPartyTraceRef resolves the trace IDs for a record's session. The
+// session reference a hook presents is the raw ks_ token it was launched with.
+// Hooks have no agent-run context of their own: the root run ships when the
+// collector already recorded one, and the parent run stays unset.
+func (l *LocalPDP) firstPartyTraceRef(sessionID string) diagnostics.TraceRef {
+	if l.firstPartyTrace == nil || sessionID == "" {
+		return diagnostics.TraceRef{}
+	}
+	s, ok := l.firstPartyTrace.Lookup(sessionid.Request{KSToken: sessionID})
+	if !ok {
+		return diagnostics.TraceRef{}
+	}
+	ref := diagnostics.TraceRef{SessionID: s.TraceSessionID.String()}
+	if run, ok := l.firstPartyTrace.LookupRun(s.TraceSessionID, sessionid.RootRun); ok {
+		ref.AgentRunID = run.String()
+	}
+	return ref
+}
+
 func (l *LocalPDP) handleDiagnosticsConfig(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -953,7 +982,7 @@ func (l *LocalPDP) handleFirstPartyToolOutcome(w http.ResponseWriter, r *http.Re
 	l.firstPartyReceived.Add(1)
 	l.firstPartyLastReceive.Store(time.Now().UTC().UnixNano())
 	if l.FirstPartyDiagnosticsEnabled() && l.firstPartyDiagnostics != nil {
-		l.firstPartyDiagnostics.RecordToolOutcomeLog(event)
+		l.firstPartyDiagnostics.RecordToolOutcomeLog(event, l.firstPartyTraceRef(session.FromRequest(r)))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

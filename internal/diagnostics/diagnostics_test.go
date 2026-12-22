@@ -220,7 +220,7 @@ func TestRecordToolOutcomeLogEmitsNoSpanContextOrDuration(t *testing.T) {
 	if exporter.RecordToolOutcome(context.Background(), ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}) {
 		t.Fatal("log-only exporter accepted a span outcome")
 	}
-	if !exporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}) {
+	if !exporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessClaudeCode, ToolName: "shell", Outcome: OutcomeSuccess}, TraceRef{}) {
 		t.Fatal("valid log-only outcome was not accepted")
 	}
 	if err := exporter.Shutdown(context.Background()); err != nil {

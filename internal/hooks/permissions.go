@@ -109,7 +109,9 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	}
 	recordDiagnosticOutcome(kind, in, cfg.Diagnostics)
 	if event, ok := diagnosticOutcome(kind, in); ok && cfg.FirstPartyDiagnostics != nil {
-		cfg.FirstPartyDiagnostics.RecordToolOutcomeLog(event)
+		// Hooks carry no trace IDs: the daemon resolves them from the session
+		// reference it already holds, so the hook always reports the zero value.
+		cfg.FirstPartyDiagnostics.RecordToolOutcomeLog(event, diagnostics.TraceRef{})
 	}
 	canonical := CanonicalJSON(in.ToolInput)
 	var argsDigest, digestKeyID string
@@ -192,7 +194,7 @@ func recordDiagnosticOutcome(kind string, in ToolInput, exporter *diagnostics.Ex
 	}
 	event, ok := diagnosticOutcome(kind, in)
 	if ok {
-		exporter.RecordToolOutcomeLog(event)
+		exporter.RecordToolOutcomeLog(event, diagnostics.TraceRef{})
 	}
 }
 

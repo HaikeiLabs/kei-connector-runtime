@@ -52,7 +52,7 @@ func TestFirstPartySocketReporterUsesTokenlessContentFreeSocketRequest(t *testin
 	defer server.Close()
 
 	reporter := NewFirstPartySocketReporter(socketPath)
-	if reporter == nil || !reporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess}) {
+	if reporter == nil || !reporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess}, TraceRef{}) {
 		t.Fatal("valid event was not accepted by local socket")
 	}
 }
@@ -63,7 +63,7 @@ func TestFirstPartySocketReporterFailsOpenWhenDaemonUnavailable(t *testing.T) {
 		t.Fatalf("expected missing socket, stat err=%v", err)
 	}
 	reporter := NewFirstPartySocketReporter(path)
-	if reporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess}) {
+	if reporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeSuccess}, TraceRef{}) {
 		t.Fatal("missing daemon accepted an event")
 	}
 }

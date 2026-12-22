@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 )
 
 type recordingFirstPartyDiagnostics struct {
 	events []diagnostics.ToolOutcome
+	traces []diagnostics.TraceRef
 }
 
 func firstPartyDiagnosticRequest(target, body string) *http.Request {
@@ -21,8 +24,9 @@ func firstPartyDiagnosticRequest(target, body string) *http.Request {
 	return request
 }
 
-func (r *recordingFirstPartyDiagnostics) RecordToolOutcomeLog(event diagnostics.ToolOutcome) bool {
+func (r *recordingFirstPartyDiagnostics) RecordToolOutcomeLog(event diagnostics.ToolOutcome, trace diagnostics.TraceRef) bool {
 	r.events = append(r.events, event)
+	r.traces = append(r.traces, trace)
 	return true
 }
 
@@ -53,6 +57,53 @@ func TestFirstPartyToolOutcomeIsTokenlessSocketOnlyAndAuditIndependent(t *testin
 	public.ServeHTTP(response, firstPartyDiagnosticRequest(diagnostics.FirstPartyToolOutcomePath, string(body)))
 	if response.Code != http.StatusNotFound || len(recorder.events) != 1 {
 		t.Fatalf("TCP handler exposed diagnostics route: status=%d events=%d", response.Code, len(recorder.events))
+	}
+}
+
+func TestFirstPartyToolOutcomeResolvesTraceFromSession(t *testing.T) {
+	recorder := &recordingFirstPartyDiagnostics{}
+	local := &LocalPDP{emit: func(json.RawMessage) {}, ownerUnavailable: true}
+	local.identity.Store(&Identity{FirstPartyDiagnosticsEnabled: true, DiagnosticsPolicyFetchedAt: time.Now().UTC()})
+	resolver := sessionid.New()
+	sess, err := resolver.Resolve(sessionid.Request{KSToken: "ks_diag"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := resolver.RunID(sess.TraceSessionID, sessionid.RootRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.SetFirstPartyDiagnosticsRecorder(recorder)
+	local.SetFirstPartyTraceResolver(resolver)
+	request := diagnostics.FirstPartyToolOutcomeRequest{Schema: diagnostics.FirstPartyToolOutcomeSchema, Harness: diagnostics.HarnessCodex, ToolName: "shell", Outcome: diagnostics.OutcomeSuccess}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
+	traced := firstPartyDiagnosticRequest(diagnostics.FirstPartyToolOutcomePath, string(body))
+	traced.Header.Set(session.Header, "ks_diag")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, traced)
+	if response.Code != http.StatusNoContent || len(recorder.traces) != 1 {
+		t.Fatalf("traced submission status=%d traces=%+v", response.Code, recorder.traces)
+	}
+	if got := recorder.traces[0]; got.SessionID != sess.TraceSessionID.String() || got.AgentRunID != run.String() || got.ParentAgentRunID != "" {
+		t.Fatalf("resolved trace = %+v", got)
+	}
+
+	// A session the resolver does not hold resolves to nothing: the record
+	// still ships, without trace attributes, and nothing is minted.
+	unknown := firstPartyDiagnosticRequest(diagnostics.FirstPartyToolOutcomePath, string(body))
+	unknown.Header.Set(session.Header, "ks_other")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, unknown)
+	if response.Code != http.StatusNoContent || len(recorder.traces) != 2 {
+		t.Fatalf("untraced submission status=%d traces=%d", response.Code, len(recorder.traces))
+	}
+	if got := recorder.traces[1]; got != (diagnostics.TraceRef{}) {
+		t.Fatalf("unknown session resolved a trace: %+v", got)
 	}
 }
 

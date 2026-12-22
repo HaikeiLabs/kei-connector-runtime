@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
 const (
@@ -18,8 +21,10 @@ const (
 
 // FirstPartyToolOutcomeRecorder accepts only the bounded first-party
 // completion projection. Implementations must not expose errors to hooks.
+// The trace argument is the daemon-resolved TraceRef; hook-side
+// implementations ignore it and pass the zero value.
 type FirstPartyToolOutcomeRecorder interface {
-	RecordToolOutcomeLog(ToolOutcome) bool
+	RecordToolOutcomeLog(ToolOutcome, TraceRef) bool
 }
 
 // FirstPartyToolOutcomeRequest is the complete local-socket wire contract.
@@ -73,7 +78,7 @@ func NewFirstPartySocketReporter(socketPath string) *FirstPartySocketReporter {
 	}}
 }
 
-func (r *FirstPartySocketReporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+func (r *FirstPartySocketReporter) RecordToolOutcomeLog(event ToolOutcome, trace TraceRef) bool {
 	if r == nil || r.client == nil {
 		return false
 	}
@@ -93,6 +98,12 @@ func (r *FirstPartySocketReporter) RecordToolOutcomeLog(event ToolOutcome) bool 
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The session reference is how the daemon resolves the trace IDs for this
+	// record (single-writer resolver, read-only lookup). The hook only ever
+	// has the session id it was launched with; trace stays daemon-owned.
+	if sessionID := strings.TrimSpace(os.Getenv("KEI_SESSION_ID")); sessionID != "" {
+		req.Header.Set(session.Header, sessionID)
+	}
 	response, err := r.client.Do(req)
 	if err != nil {
 		return false

@@ -17,7 +17,7 @@ func TestFirstPartyOpenCodeOutcomeProjection(t *testing.T) {
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			e := testFirstParty(func(r *http.Request) (*http.Response, error) { return response(200), nil })
-			if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessOpenCode, ToolName: "bash", Outcome: tc.outcome, ErrorCode: tc.code}) {
+			if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessOpenCode, ToolName: "bash", Outcome: tc.outcome, ErrorCode: tc.code}, TraceRef{}) {
 				t.Fatal("OpenCode completion callback rejected")
 			}
 			record := <-e.queue

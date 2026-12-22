@@ -35,7 +35,7 @@ func response(status int) *http.Response {
 
 func TestFirstPartyDeliveryStatusIsBoundedAndContentFree(t *testing.T) {
 	e := testFirstParty(func(*http.Request) (*http.Response, error) { return response(http.StatusCreated), nil })
-	if !e.RecordToolOutcomeLog(completion()) {
+	if !e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("completion was not queued")
 	}
 	e.sendBatch(context.Background(), <-e.queue)
@@ -54,7 +54,7 @@ func TestFirstPartyDeliveryStatusIsBoundedAndContentFree(t *testing.T) {
 	}
 
 	failed := testFirstParty(func(*http.Request) (*http.Response, error) { return response(http.StatusServiceUnavailable), nil })
-	if !failed.RecordToolOutcomeLog(completion()) {
+	if !failed.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("completion was not queued for failed delivery")
 	}
 	failed.sendBatch(context.Background(), <-failed.queue)
@@ -84,7 +84,7 @@ func TestFirstPartyEligibilityAndLocalOptOut(t *testing.T) {
 	if e == nil || cap(e.queue) != 64 || e.client.Timeout != 500*time.Millisecond {
 		t.Fatal("incorrect defaults")
 	}
-	if e.RecordToolOutcomeLog(completion()) {
+	if e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("ineligible event was enqueued")
 	}
 	if e.client.CheckRedirect(&http.Request{}, nil) != http.ErrUseLastResponse {
@@ -123,7 +123,7 @@ func TestFirstPartyExactProfile(t *testing.T) {
 	}
 	for _, event := range cases {
 		event.Duration = time.Second
-		if !e.RecordToolOutcomeLog(event) {
+		if !e.RecordToolOutcomeLog(event, TraceRef{}) {
 			t.Fatalf("rejected completion: %+v", event)
 		}
 		e.sendBatch(context.Background(), <-e.queue)
@@ -164,7 +164,7 @@ func TestFirstPartyExporterDropsQueuedEventsAfterEligibilityRevoked(t *testing.T
 		return response(200), nil
 	})
 	e.eligible = func() bool { return eligible }
-	if !e.RecordToolOutcomeLog(completion()) {
+	if !e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("eligible event was not queued")
 	}
 	eligible = false
@@ -185,7 +185,7 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 				}
 				return response(tc.status), nil
 			})
-			e.RecordToolOutcomeLog(completion())
+			e.RecordToolOutcomeLog(completion(), TraceRef{})
 			e.sendBatch(context.Background(), <-e.queue)
 			if calls != tc.calls {
 				t.Fatalf("calls=%d want=%d", calls, tc.calls)
@@ -205,11 +205,11 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 		return response(503), nil
 	})
 	for i := 0; i < 64; i++ {
-		if !e.RecordToolOutcomeLog(completion()) {
+		if !e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 			t.Fatal("early drop")
 		}
 	}
-	if e.RecordToolOutcomeLog(completion()) {
+	if e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("queue not bounded")
 	}
 	e.drain(context.Background())
@@ -217,7 +217,7 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 		t.Fatalf("retry/drop batches=%d queue=%d", batches, len(e.queue))
 	}
 	for _, event := range []ToolOutcome{{Harness: HarnessCodex, ToolName: "read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, {Harness: HarnessCursor, ToolName: "read", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "/private/path", Outcome: OutcomeSuccess}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeUnknown}, {Harness: HarnessClaudeCode, ToolName: "read", Outcome: OutcomeError, ErrorCode: "raw secret"}} {
-		if e.RecordToolOutcomeLog(event) {
+		if e.RecordToolOutcomeLog(event, TraceRef{}) {
 			t.Fatal("accepted prohibited event")
 		}
 	}
@@ -226,20 +226,20 @@ func TestFirstPartyRetryAndDrop(t *testing.T) {
 func TestFirstPartyTimeoutIsolation(t *testing.T) {
 	e := testFirstParty(func(r *http.Request) (*http.Response, error) { <-r.Context().Done(); return nil, r.Context().Err() })
 	started := time.Now()
-	e.RecordToolOutcomeLog(completion())
+	e.RecordToolOutcomeLog(completion(), TraceRef{})
 	e.sendBatch(context.Background(), <-e.queue)
 	if time.Since(started) > time.Second {
 		t.Fatal("unbounded timeout")
 	}
 	// A dead sink cannot prevent subsequent enqueueing.
-	if !e.RecordToolOutcomeLog(completion()) {
+	if !e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("failure poisoned producer")
 	}
 	go e.run()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	e.Shutdown(ctx)
-	if e.RecordToolOutcomeLog(completion()) {
+	if e.RecordToolOutcomeLog(completion(), TraceRef{}) {
 		t.Fatal("accepted after shutdown")
 	}
 }
@@ -258,9 +258,9 @@ func TestFirstPartyTokenNeverReachesCustomer(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := testFirstParty(func(*http.Request) (*http.Response, error) { return response(503), nil })
-	first.RecordToolOutcomeLog(completion())
+	first.RecordToolOutcomeLog(completion(), TraceRef{})
 	first.drain(context.Background())
-	customer.RecordToolOutcomeLog(completion())
+	customer.RecordToolOutcomeLog(completion(), TraceRef{})
 	if err := customer.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -185,8 +185,10 @@ func (e *Exporter) RecordToolOutcome(ctx context.Context, event ToolOutcome) boo
 
 // RecordToolOutcomeLog records a sampled lifecycle log without creating a span
 // or attaching trace context. It is intended for harness callbacks whose
-// verified contract exposes no trace context or duration.
-func (e *Exporter) RecordToolOutcomeLog(event ToolOutcome) bool {
+// verified contract exposes no trace context or duration. The trace argument
+// is the daemon-resolved first-party TraceRef; the customer OTLP lane does
+// not consume it and always records the zero-value projection.
+func (e *Exporter) RecordToolOutcomeLog(event ToolOutcome, traceRef TraceRef) bool {
 	if e == nil || e.logs == nil || !event.valid() || e.config.SampleRatio == 0 || rand.Float64() >= e.config.SampleRatio {
 		return false
 	}

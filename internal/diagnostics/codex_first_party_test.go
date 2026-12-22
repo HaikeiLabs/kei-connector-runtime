@@ -7,7 +7,7 @@ import (
 
 func TestFirstPartyCodexUsesSuccessOnlyProjection(t *testing.T) {
 	e := testFirstParty(func(r *http.Request) (*http.Response, error) { return response(200), nil })
-	if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "Read", Outcome: OutcomeSuccess}) {
+	if !e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "Read", Outcome: OutcomeSuccess}, TraceRef{}) {
 		t.Fatal("Codex success callback rejected")
 	}
 	record := <-e.queue
@@ -21,7 +21,7 @@ func TestFirstPartyCodexUsesSuccessOnlyProjection(t *testing.T) {
 	if attributes["kei.harness.name"] != "codex" || attributes["operation.outcome"] != "success" || attributes["kei.tool.name"] != "Read" {
 		t.Fatalf("unexpected projected attributes: %v", attributes)
 	}
-	if e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "Read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}) {
+	if e.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessCodex, ToolName: "Read", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed}, TraceRef{}) {
 		t.Fatal("Codex failure inferred without a failure callback")
 	}
 }
