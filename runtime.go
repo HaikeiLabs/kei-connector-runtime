@@ -87,6 +87,7 @@ func runRuntimeBootstrap(args []string, stdout, stderr io.Writer, cfg Config, ne
 	if cfg.ToolManifestPath != "" {
 		syncToolManifest(context.Background(), cfg, *timeout, newClient, stderr)
 	}
+	recordQueueOwner(cfg)
 	if err := SyncPolicyBundle(context.Background(), cfg, identity, *timeout); err != nil {
 		fmt.Fprintf(stderr, "runtime policy bundle bootstrap failed: %v\n", err)
 		return 1
@@ -328,7 +329,11 @@ func startHeartbeatCollector(ctx context.Context, cfg Config, stateDir heartbeat
 	if stateDir.claimed {
 		sessions = openSessionMap(cfg)
 	}
-	stopCollector := keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout,
+	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	queueOwner := newQueueOwner(ctx, cfg, auditPath)
+	queueOwner.Confirm(identity.ID)
+	queueOwner.AskBeforeEverySend()
+	stopCollector := keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
 		keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, features)))
 	if sessions == nil {
 		return stopCollector
