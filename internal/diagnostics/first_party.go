@@ -384,7 +384,7 @@ func (e *FirstPartyExporter) RecordBundleStaleLog() bool {
 }
 
 // RecordTranscriptCaptureDropsLog ships transcript_capture_drops with one
-// non-negative integer count. Transcript capture itself lands with ADR-055;
+// non-negative integer count. Transcript capture itself lands later;
 // the record shape is fixed now so the capture work cannot invent another.
 func (e *FirstPartyExporter) RecordTranscriptCaptureDropsLog(droppedCount int64) bool {
 	if droppedCount < 0 {
