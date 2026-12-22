@@ -290,18 +290,34 @@ func (r *Resolver) AdoptSession(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	changed := r.adoptSession(submitted, canonical)
+	return r.signalIf(r.adoptSession(submitted, canonical, false))
+}
+
+// AdoptSDKSession is AdoptSession for an answer to a record that names no
+// harness session. Such an answer is about the SDK session only, but a
+// harness session that holds its token submits the same ID. A session that a
+// harness key points to is therefore left as it is, with its token and runs:
+// it follows the answers to its own records.
+func (r *Resolver) AdoptSDKSession(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	return r.signalIf(r.adoptSession(submitted, canonical, true))
+}
+
+// signalIf signals the background writer if changed, and returns changed.
+func (r *Resolver) signalIf(changed bool) bool {
 	if changed {
 		r.signal()
 	}
 	return changed
 }
 
-func (r *Resolver) adoptSession(submitted, canonical uuid.UUID) bool {
+func (r *Resolver) adoptSession(submitted, canonical uuid.UUID, sdkOnly bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.sessions[submitted]
-	if !ok {
+	if !ok || sdkOnly && e.harnessKeyed {
 		return false
 	}
 	delete(r.sessions, submitted)
@@ -346,18 +362,26 @@ func (r *Resolver) AdoptRun(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	changed := r.adoptRun(submitted, canonical)
-	if changed {
-		r.signal()
-	}
-	return changed
+	return r.signalIf(r.adoptRun(submitted, canonical, false))
 }
 
-func (r *Resolver) adoptRun(submitted, canonical uuid.UUID) bool {
+// AdoptSDKRun is AdoptRun for an answer to a record that names no harness
+// session. Like AdoptSDKSession, it leaves a harness session's runs alone.
+func (r *Resolver) AdoptSDKRun(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	return r.signalIf(r.adoptRun(submitted, canonical, true))
+}
+
+func (r *Resolver) adoptRun(submitted, canonical uuid.UUID, sdkOnly bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	changed := false
 	for _, e := range r.sessions {
+		if sdkOnly && e.harnessKeyed {
+			continue
+		}
 		for k, id := range e.runs {
 			if id == submitted {
 				e.runs[k] = canonical
