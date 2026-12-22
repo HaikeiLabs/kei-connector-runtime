@@ -126,6 +126,7 @@ type RuntimeClient interface {
 	WhoAmI(ctx context.Context, token string) (*RuntimeIdentity, error)
 	Heartbeat(ctx context.Context, token string, report HeartbeatReport) (*HeartbeatResponse, error)
 	RegisterCredentialSyncKey(ctx context.Context, token, storeID, keyID, publicKey string) error
+	RegisterTranscriptSigningKey(ctx context.Context, token, publicKey string) (string, error)
 	StartIdentityClaim(ctx context.Context, token string, request IdentityClaimStartRequest) (*IdentityClaimStartResponse, error)
 	SyncTools(ctx context.Context, token string, manifest *ToolManifest) error
 }
@@ -203,6 +204,40 @@ func (c *runtimeClient) Heartbeat(ctx context.Context, token string, report Hear
 		}
 	}
 	return &HeartbeatResponse{}, nil
+}
+
+// RegisterTranscriptSigningKey registers a runtime installation's ML-DSA-65
+// public key. The catalog binds it to the installation represented by token.
+func (c *runtimeClient) RegisterTranscriptSigningKey(ctx context.Context, token, publicKey string) (string, error) {
+	body, err := json.Marshal(map[string]string{"public_key": publicKey, "alg": "ML-DSA-65"})
+	if err != nil {
+		return "", fmt.Errorf("encode transcript signing key: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/runtime/signing-keys", bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("build transcript signing-key request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := c.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("transcript signing-key request failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
+		return "", fmt.Errorf("transcript signing-key registration returned %d", response.StatusCode)
+	}
+	var result struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<10)).Decode(&result); err != nil {
+		return "", fmt.Errorf("decode transcript signing-key response: %w", err)
+	}
+	if result.KeyID == "" {
+		return "", errors.New("transcript signing-key response has no key_id")
+	}
+	return result.KeyID, nil
 }
 
 func (c *runtimeClient) RegisterCredentialSyncKey(ctx context.Context, token, storeID, keyID, publicKey string) error {

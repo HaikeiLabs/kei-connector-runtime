@@ -228,6 +228,18 @@ func TestTranscriptCaptureConfigFailureFencesUnknown(t *testing.T) {
 	}
 }
 
+func TestTranscriptCaptureFailsClosedAndCountsMissingSigningKey(t *testing.T) {
+	coordinator := NewTranscriptCaptureCoordinator(1)
+	coordinator.SetSigningKeyAvailability(func() bool { return false })
+	cfg := TranscriptCaptureConfig{State: TranscriptCaptureEnabled, Epoch: 12, ExpiresAt: time.Now().Add(time.Minute)}
+	if err := coordinator.ApplyConfig(context.Background(), cfg, &transcriptCaptureTestBacklog{}); !errors.Is(err, ErrTranscriptSigningKeyUnavailable) {
+		t.Fatalf("enabled config without signing key = %v", err)
+	}
+	if coordinator.Snapshot().State != TranscriptCaptureUnknown || coordinator.SigningKeyUnavailableDrops() != 1 {
+		t.Fatalf("capture state=%+v signing-key drops=%d", coordinator.Snapshot(), coordinator.SigningKeyUnavailableDrops())
+	}
+}
+
 func TestHeartbeatAppliesTypedTranscriptConfigAndEpoch(t *testing.T) {
 	coordinator := NewTranscriptCaptureCoordinator(1)
 	backlog := &transcriptCaptureTestBacklog{}

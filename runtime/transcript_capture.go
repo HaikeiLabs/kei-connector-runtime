@@ -12,10 +12,11 @@ import (
 const TranscriptCaptureRecordSchema = "kei.transcript-capture/v1"
 
 var (
-	ErrTranscriptCaptureUnavailable = errors.New("transcript capture configuration unavailable")
-	ErrTranscriptCaptureDisabled    = errors.New("transcript capture is not enabled")
-	ErrTranscriptCaptureStale       = errors.New("transcript capture configuration is stale")
-	ErrTranscriptCaptureLeaseLimit  = errors.New("transcript capture in-flight lease limit reached")
+	ErrTranscriptSigningKeyUnavailable = errors.New("transcript capture signing key unavailable")
+	ErrTranscriptCaptureUnavailable    = errors.New("transcript capture configuration unavailable")
+	ErrTranscriptCaptureDisabled       = errors.New("transcript capture is not enabled")
+	ErrTranscriptCaptureStale          = errors.New("transcript capture configuration is stale")
+	ErrTranscriptCaptureLeaseLimit     = errors.New("transcript capture in-flight lease limit reached")
 )
 
 type TranscriptCaptureState string
@@ -78,12 +79,14 @@ type TranscriptCaptureAdmission struct {
 }
 
 type TranscriptCaptureCoordinator struct {
-	mu              sync.Mutex
-	config          TranscriptCaptureConfig
-	maxInFlight     int
-	inFlight        int
-	now             func() time.Time
-	AppendLifecycle func(LifecycleEvent) error
+	mu                         sync.Mutex
+	config                     TranscriptCaptureConfig
+	maxInFlight                int
+	inFlight                   int
+	now                        func() time.Time
+	AppendLifecycle            func(LifecycleEvent) error
+	SigningKeyAvailable        func() bool
+	signingKeyUnavailableDrops uint64
 }
 
 func NewTranscriptCaptureCoordinator(maxInFlight int) *TranscriptCaptureCoordinator {
@@ -95,6 +98,22 @@ func NewTranscriptCaptureCoordinator(maxInFlight int) *TranscriptCaptureCoordina
 
 // Snapshot returns the currently admitted config, including unknown when no
 // authoritative snapshot has yet been applied.
+// SetSigningKeyAvailability attaches the runtime installation-key health
+// check. Enabled capture is fenced until its signing key is registered.
+func (c *TranscriptCaptureCoordinator) SetSigningKeyAvailability(available func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.SigningKeyAvailable = available
+}
+
+// SigningKeyUnavailableDrops reports enabled capture attempts rejected because
+// no healthy registered installation signing key is available.
+func (c *TranscriptCaptureCoordinator) SigningKeyUnavailableDrops() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.signingKeyUnavailableDrops
+}
+
 func (c *TranscriptCaptureCoordinator) Snapshot() TranscriptCaptureConfig {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -117,6 +136,12 @@ func (c *TranscriptCaptureCoordinator) ApplyConfig(ctx context.Context, cfg Tran
 	}
 	if c.config.Epoch > cfg.Epoch {
 		return ErrTranscriptCaptureStale
+	}
+	if cfg.State == TranscriptCaptureEnabled && c.SigningKeyAvailable != nil && !c.SigningKeyAvailable() {
+		c.signingKeyUnavailableDrops++
+		c.emitSigningKeyUnavailableLocked()
+		c.setUnknownLocked()
+		return ErrTranscriptSigningKeyUnavailable
 	}
 	if !cfg.ExpiresAt.After(c.now()) {
 		c.setUnknownLocked()
@@ -142,6 +167,12 @@ func (c *TranscriptCaptureCoordinator) AdmitSession() (TranscriptCaptureAdmissio
 	defer c.mu.Unlock()
 	if c.config.State != TranscriptCaptureEnabled {
 		return TranscriptCaptureAdmission{}, ErrTranscriptCaptureDisabled
+	}
+	if c.SigningKeyAvailable != nil && !c.SigningKeyAvailable() {
+		c.signingKeyUnavailableDrops++
+		c.emitSigningKeyUnavailableLocked()
+		c.setUnknownLocked()
+		return TranscriptCaptureAdmission{}, ErrTranscriptSigningKeyUnavailable
 	}
 	if !c.config.ExpiresAt.After(c.now()) {
 		c.setUnknownLocked()
@@ -207,6 +238,19 @@ func (c *TranscriptCaptureCoordinator) Capture(ctx context.Context, admission Tr
 		return ErrTranscriptCaptureStale
 	}
 	return spool.AppendTranscriptCapture(ctx, record)
+}
+
+func (c *TranscriptCaptureCoordinator) emitSigningKeyUnavailableLocked() {
+	if c.AppendLifecycle == nil {
+		return
+	}
+	c.config = TranscriptCaptureConfig{State: TranscriptCaptureUnknown}
+	_ = c.AppendLifecycle(LifecycleEvent{
+		EventClass: EventClassLifecycle, SchemaVersion: 1,
+		EventType: "transcript_capture_signing_key_unavailable", Outcome: HeartbeatCatalogRejected,
+		ObservedAt: c.now().UTC(),
+		Attrs:      map[string]string{"drop_count": fmt.Sprintf("%d", c.signingKeyUnavailableDrops)},
+	})
 }
 
 func (c *TranscriptCaptureCoordinator) emitLifecycleLocked(cfg TranscriptCaptureConfig) {

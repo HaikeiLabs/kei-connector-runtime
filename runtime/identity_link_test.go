@@ -33,6 +33,9 @@ func (c *identityClaimTestClient) Heartbeat(context.Context, string, HeartbeatRe
 func (c *identityClaimTestClient) RegisterCredentialSyncKey(context.Context, string, string, string, string) error {
 	return nil
 }
+func (c *identityClaimTestClient) RegisterTranscriptSigningKey(context.Context, string, string) (string, error) {
+	return "", nil
+}
 func (c *identityClaimTestClient) StartIdentityClaim(_ context.Context, token string, input IdentityClaimStartRequest) (*IdentityClaimStartResponse, error) {
 	c.token, c.input = token, input
 	return c.resp, c.err
