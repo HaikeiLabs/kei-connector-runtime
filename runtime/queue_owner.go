@@ -211,8 +211,14 @@ func (o *QueueOwner) write(installation string) error {
 	return writeFileAtomic(o.path(), data)
 }
 
+// linkFile is replaced by tests to act as a disk without hard links.
+var linkFile = os.Link
+
 // writeFirst records an owner unless there is one. The link makes the file
-// appear complete or not at all, and fails if another process was first.
+// appear complete or not at all, and fails if another process was first. On a
+// disk without hard links the file is created in place. If that stops half way,
+// the file stays: it reads as damaged, so the queue is set aside, while without
+// it the next policy sync would give the queue to another installation.
 func (o *QueueOwner) writeFirst(installation string) error {
 	data, err := json.Marshal(queueOwnerFile{InstallationID: installation})
 	if err != nil {
@@ -223,10 +229,22 @@ func (o *QueueOwner) writeFirst(installation string) error {
 	if err := writeFileAtomic(tmp, data); err != nil {
 		return err
 	}
-	if err := os.Link(tmp, o.path()); err != nil && !errors.Is(err, fs.ErrExist) {
-		return err
+	if err := linkFile(tmp, o.path()); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := createFile(o.path(), data); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
 	}
 	return syncDir(filepath.Dir(o.path()))
+}
+
+// createFile writes data to a file that must not exist yet.
+func createFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
 var folderSafeID = regexp.MustCompile(`\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z`)

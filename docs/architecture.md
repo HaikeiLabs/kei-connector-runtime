@@ -286,22 +286,22 @@ Do this only if the records belong to the current installation, for example
 after a damaged owner file. The control plane files them under the
 installation that sends them, and that cannot be undone.
 
-1. Stop `kei-proxy serve` or `kei-proxy runtime heartbeat`. Hooks may go on.
+1. Stop `kei-proxy serve`, `kei-proxy runtime heartbeat` and
+   `kei-proxy collector --poll`. Hooks may go on.
 2. Check that the folder and the queue together stay well below
    `KEI_PROXY_AUDIT_MAX_BYTES`, or raise it for the hooks and the runtime.
    Above the limit, the oldest records are deleted.
 3. Set `QUEUE` to the queue's path and `FOLDER` to the path in the warning, and
-   run:
+   run the commands below. They move the segments back without overwriting one,
+   and bring the old send position back unless the new queue has one in use.
 
 <!-- set-aside-recovery -->
 ```sh
 name=$(basename "$QUEUE")
-# Bring the segments back. Never overwrite one.
 for segment in "$FOLDER/$name".[0-9]*; do
   target="$(dirname "$QUEUE")/$(basename "$segment")"
   if [ -e "$target" ]; then echo "number in use, not moved: $segment"; else mv "$segment" "$target"; fi
 done
-# Bring the send position back, unless the new queue has one in use.
 if [ -f "$FOLDER/$name.state" ] && ! grep -q '"segment":[1-9]' "$QUEUE.state" 2>/dev/null; then
   cp "$FOLDER/$name.state" "$QUEUE.state"
 fi
@@ -312,8 +312,8 @@ fi
 
 The segments keep their numbers. A new queue goes on counting where the old one
 stopped, so the numbers do not clash. If the new queue is itself partly sent,
-the old position is left out, and records the control plane already has from the
-old queue's first segment are sent a second time.
+the old position is left out. Records that were already sent from the first
+segment of either queue are then sent a second time; none is skipped.
 
 ### Harness tool audit
 

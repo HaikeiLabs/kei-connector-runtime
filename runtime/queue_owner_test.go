@@ -397,6 +397,66 @@ func TestRecordOwnerWaitsForNoLock(t *testing.T) {
 	}
 }
 
+// TestRecordOwnerWithoutHardLinks: some disks have none. The owner is still
+// recorded, and a recorded one is still not replaced.
+func TestRecordOwnerWithoutHardLinks(t *testing.T) {
+	linkFile = func(string, string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { linkFile = os.Link })
+	q := newOwnedQueue(t)
+	q.append("a1")
+	if err := os.MkdirAll(filepath.Join(q.state, "policy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(q.state, "policy", "state.json"), []byte(`{"audience":{"installation_id":"a"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	RecordQueueOwner(q.path, q.state)
+	o := &QueueOwner{spool: NewAuditSpool(q.path, 0)}
+	if got, err := o.read(); got != "a" || err != nil {
+		t.Fatalf("owner = %q, %v, want a", got, err)
+	}
+	if err := o.writeFirst("b"); err != nil {
+		t.Errorf("an owner that is already there: %v", err)
+	}
+	if got, _ := o.read(); got != "a" {
+		t.Errorf("the owner was replaced by %q", got)
+	}
+	if files, _ := filepath.Glob(q.path + ".owner.*"); len(files) > 0 {
+		t.Errorf("left behind: %v", files)
+	}
+	if lines := q.logs.lines("owner not recorded"); len(lines) > 0 {
+		t.Errorf("warned: %v", lines)
+	}
+}
+
+// TestHalfWrittenOwnerIsDamaged: without hard links a process can die while it
+// writes the owner. Cut anywhere, the file names no installation.
+func TestHalfWrittenOwnerIsDamaged(t *testing.T) {
+	q := newOwnedQueue(t)
+	q.append("x1")
+	o := &QueueOwner{spool: NewAuditSpool(q.path, 0)}
+	if err := o.write("installation-1"); err != nil {
+		t.Fatal(err)
+	}
+	whole, err := os.ReadFile(o.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range whole {
+		if err := os.WriteFile(o.path(), whole[:n], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := o.read(); got != unknownInstallation || err != nil {
+			t.Errorf("%q names %q, %v", whole[:n], got, err)
+		}
+	}
+	q.run("installation-1") // the last cut is still there
+	q.wantFiled("installation-1")
+	if got := q.aside(unknownInstallation); !slices.Equal(got, []string{"x1"}) {
+		t.Errorf("set aside: %v", got)
+	}
+}
+
 // TestSetAsideRecordsCanBeSentAgain runs the commands of docs/architecture.md.
 // The set-aside queue was partly sent, and the new queue already has segments.
 func TestSetAsideRecordsCanBeSentAgain(t *testing.T) {
@@ -409,6 +469,9 @@ func TestSetAsideRecordsCanBeSentAgain(t *testing.T) {
 		t.Fatal("the commands are not in the docs")
 	}
 	script, _, _ = strings.Cut(script, "```")
+	if strings.Contains(script, "#") {
+		t.Error("the block has comments, which an interactive zsh runs as commands")
+	}
 	for _, newQueuePartlySent := range []bool{false, true} {
 		t.Run(fmt.Sprint("new queue partly sent: ", newQueuePartlySent), func(t *testing.T) {
 			q := newOwnedQueue(t)

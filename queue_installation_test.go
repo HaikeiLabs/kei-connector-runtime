@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
@@ -344,5 +346,63 @@ func TestInstallationSwappedWhileRunning(t *testing.T) {
 	stop() // makes one more send
 	if got := plane.filedUnder("installation-b"); len(got) > 0 {
 		t.Errorf("filed under B: %v", got)
+	}
+}
+
+// TestCleanerLeavesTheQueueAlone: the state cleaner removes an
+// old temp file, but nothing of the audit folder, however old: not the queue's
+// owner, not a set-aside queue, not a record that waits.
+func TestCleanerLeavesTheQueueAlone(t *testing.T) {
+	plane, url := newInstallationsPlane(t)
+	dir := t.TempDir()
+	queueHookRecord(t, dir, "from-a")
+	writePolicyState(t, dir, policyOfA)
+	cfg := supervisedServeConfig(url, dir)
+	cfg.RuntimeToken = "kh_live_installation-b"
+	audit := filepath.Join(dir, "audit")
+	run := startServe(t, cfg)
+	eventually(t, "A's queue to be set aside", func() bool {
+		data, _ := os.ReadFile(filepath.Join(audit, "harness-tool.jsonl.owner"))
+		return strings.Contains(string(data), "installation-b")
+	})
+	run.cancel()
+	run.exit(t)
+
+	plane.set(func(p *installationsPlane) { p.offline = true })
+	queueHookRecord(t, dir, "from-b")
+	leftover := filepath.Join(dir, "claude-decisions.tmp-1")
+	if err := os.WriteFile(leftover, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-90 * 24 * time.Hour)
+	before := map[string]bool{}
+	if err := filepath.WalkDir(audit, func(path string, _ os.DirEntry, err error) error {
+		before[path] = true
+		return errors.Join(err, os.Chtimes(path, old, old))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(leftover, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := statecleanup.Start(t.Context(), dir)
+	eventually(t, "the old temp file to go", func() bool {
+		_, err := os.Stat(leftover)
+		return os.IsNotExist(err)
+	})
+	time.Sleep(100 * time.Millisecond) // the rest of the sweep
+	stop()
+	setAside := 0
+	for path := range before {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("the cleaner removed %s", path)
+		}
+		if strings.Contains(path, "-installation-a"+string(filepath.Separator)) {
+			setAside++
+		}
+	}
+	if setAside == 0 || !before[filepath.Join(audit, "harness-tool.jsonl.owner")] {
+		t.Errorf("nothing to protect: %v", before)
 	}
 }
