@@ -209,6 +209,9 @@ func TestSaveLeavesNoTempFiles(t *testing.T) {
 	if err := r.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
+	// Save does not wait for a write the background writer still has to do,
+	// and that write has a temp file while it runs. Close stops the writer.
+	mustClose(t, r)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
