@@ -5,13 +5,13 @@ This standalone Go module implements the transcript envelope and operations from
 ## API
 
 - `GenerateRecipientKey` creates hybrid HPKE key material. The private serialized key remains with the caller.
-- `EncodeRecipientPublicKey` / `ParseRecipientPublicKey` encode and parse a `keiseal1` public key as the prefix plus unpadded base64url of HPKE's serialized hybrid public key.
+- `EncodeRecipientPublicKey` / `ParseRecipientPublicKey` encode and parse the serialized hybrid public key as lowercase extended Bech32m with HRP `keiseal`, 8-to-5 conversion with padding, and the six-symbol Bech32m checksum. The standard 90-character limit does not apply. Decode rejects uppercase/mixed case, invalid checksum or charset, wrong HRP, non-canonical padding, and wrong key size.
 - `Seal(plaintext, binding, recipients, signerKeyID, signer)` returns a complete `Envelope`.
 - `Verify(envelope, signerPublicKey)` checks the ML-DSA-65 signature.
 - `Open(envelope, recipientKeyID, recipientPrivateKey, signerPublicKey)` verifies before unwrap/decrypt/decompress and rejects plaintext over the 4 MiB chunk limit.
 - `Rewrap(envelope, sourceRecipientID, sourcePrivateKey, newRecipient, signerPublicKey)` verifies the signature and adds a wrap. It does not alter the body or signature.
 
-Callers supply parsed recipient public keys and signing keys; key registration, lifecycle, storage, upload, ingest, and CLI behavior are out of scope. Signature verification is mandatory for `Open` and `Rewrap`.
+Callers supply parsed recipient public keys and signing keys; transcript recipient policy validates the complete Bech32m key before accepting it. Key registration, lifecycle, storage, upload, ingest, and CLI behavior are out of scope. Signature verification is mandatory for `Open` and `Rewrap`.
 
 ## Cryptographic contract
 

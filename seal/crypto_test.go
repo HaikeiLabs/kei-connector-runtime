@@ -189,13 +189,67 @@ func TestSignatureMessageKnownAnswer(t *testing.T) {
 		t.Fatalf("ML-DSA-65 signature KAT = %s", got)
 	}
 	recipient, _ := testRecipient(t, "key_vector")
-	encoded := EncodeRecipientPublicKey(recipient.Key.Bytes())
+	encoded, err := EncodeRecipientPublicKey(recipient.Key.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
 	parsed, err := ParseRecipientPublicKey(recipient.KeyID, encoded)
 	if err != nil || !bytes.Equal(parsed.Key.Bytes(), recipient.Key.Bytes()) {
 		t.Fatalf("recipient public-key encoding round trip: %v", err)
 	}
-	if !strings.HasPrefix(encoded, "keiseal1") {
-		t.Fatal("recipient encoding prefix changed")
+	if !strings.HasPrefix(encoded, "keiseal1") || len(encoded) <= 90 || strings.ToLower(encoded) != encoded {
+		t.Fatal("recipient encoding is not canonical lowercase long-form Bech32m")
+	}
+}
+
+func TestBech32mStandardKnownAnswer(t *testing.T) {
+	decoded, err := decodeBech32m("a1lqfn3a", "a")
+	if err != nil || len(decoded) != 0 {
+		t.Fatalf("BIP-350 Bech32m vector decode: %x, %v", decoded, err)
+	}
+	encoded, err := encodeBech32m("a", nil)
+	if err != nil || encoded != "a1lqfn3a" {
+		t.Fatalf("BIP-350 Bech32m vector encode: %q, %v", encoded, err)
+	}
+}
+
+func TestRecipientKeyBech32mRejectsMalformedKeys(t *testing.T) {
+	pub, _, err := GenerateRecipientKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid, err := EncodeRecipientPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipChecksum := valid[:len(valid)-1] + string(bech32Charset[(int(bech32Reverse[valid[len(valid)-1]])+1)%len(bech32Charset)])
+	badCharset := valid[:len(valid)-1] + "b"
+	shortKey, err := encodeBech32m(keyHRP, []byte{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPadding := encodeBech32mWords(keyHRP, []byte{0})
+	wrongHRP, err := encodeBech32m("other", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"uppercase":         strings.ToUpper(valid),
+		"mixed case":        valid[:1] + strings.ToUpper(valid[1:2]) + valid[2:],
+		"checksum":          flipChecksum,
+		"charset":           badCharset,
+		"wrong HRP":         wrongHRP,
+		"wrong key size":    shortKey,
+		"non-canonical pad": badPadding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseRecipientPublicKey("key_vector", value); err == nil {
+				t.Fatal("malformed recipient key accepted")
+			}
+		})
+	}
+	if _, err := EncodeRecipientPublicKey([]byte{1, 2, 3}); err == nil {
+		t.Fatal("encoder accepted wrong serialized key size")
 	}
 }
 

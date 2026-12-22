@@ -44,20 +44,34 @@ func GenerateRecipientKey() (publicKey, privateKey []byte, err error) {
 	return append([]byte(nil), priv.PublicKey().Bytes()...), privateKey, nil
 }
 
-// EncodeRecipientPublicKey returns the canonical textual key representation.
-func EncodeRecipientPublicKey(key []byte) string {
-	return "keiseal1" + base64.RawURLEncoding.EncodeToString(key)
+// EncodeRecipientPublicKey returns the canonical lowercase Bech32m encoding
+// of Go HPKE's serialized MLKEM768P256 public key.
+func EncodeRecipientPublicKey(key []byte) (string, error) {
+	if len(key) != hybridPublicKeySize {
+		return "", errors.New("invalid hybrid recipient key size")
+	}
+	if _, err := hpkeKEM.NewPublicKey(key); err != nil {
+		return "", fmt.Errorf("invalid hybrid recipient key: %w", err)
+	}
+	return encodeBech32m(keyHRP, key)
 }
 
-// ParseRecipientPublicKey validates and parses a keiseal1 hybrid public key.
+// ParseRecipientPublicKey validates and parses a lowercase keiseal1 Bech32m
+// hybrid public key. Bech32's 90-character limit does not apply to this key.
 func ParseRecipientPublicKey(keyID, encoded string) (RecipientPublicKey, error) {
 	var out RecipientPublicKey
-	if !identifierRE.MatchString(keyID) || len(encoded) <= len("keiseal1") || encoded[:len("keiseal1")] != "keiseal1" {
-		return out, errors.New("invalid kei-seal recipient key")
+	if !identifierRE.MatchString(keyID) {
+		return out, errors.New("invalid kei-seal recipient key ID")
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded[len("keiseal1"):])
+	if len(encoded) != hybridKeyEncodedSize {
+		return out, errors.New("invalid hybrid recipient key size")
+	}
+	raw, err := decodeBech32m(encoded, keyHRP)
 	if err != nil {
-		return out, errors.New("invalid kei-seal recipient key encoding")
+		return out, err
+	}
+	if len(raw) != hybridPublicKeySize {
+		return out, errors.New("invalid hybrid recipient key size")
 	}
 	key, err := hpkeKEM.NewPublicKey(raw)
 	if err != nil {

@@ -117,16 +117,32 @@ func TestHeaderRejectsVersionSuiteWrapAndBindingErrors(t *testing.T) {
 }
 
 func TestTranscriptRecipientPolicyFailsClosed(t *testing.T) {
+	validKey := func(id string) Recipient {
+		t.Helper()
+		pub, _, err := GenerateRecipientKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := EncodeRecipientPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Recipient{KeyID: id, Key: encoded}
+	}
+	r1, r1Duplicate := validKey("r1"), validKey("r1")
+	r2 := validKey("r2")
 	for _, tc := range []struct {
 		name    string
 		keys    []Recipient
 		wantErr bool
 	}{
-		{name: "hybrid recipient", keys: []Recipient{{KeyID: "r1", Key: "keiseal1public"}}},
+		{name: "hybrid recipient", keys: []Recipient{r1}},
 		{name: "empty", wantErr: true},
 		{name: "legacy key", keys: []Recipient{{KeyID: "r1", Key: "age1legacy"}}, wantErr: true},
-		{name: "mixed", keys: []Recipient{{KeyID: "r1", Key: "keiseal1public"}, {KeyID: "r2", Key: "age1legacy"}}, wantErr: true},
-		{name: "duplicate", keys: []Recipient{{KeyID: "r1", Key: "keiseal1a"}, {KeyID: "r1", Key: "keiseal1b"}}, wantErr: true},
+		{name: "malformed hybrid key", keys: []Recipient{{KeyID: "r1", Key: "keiseal1public"}}, wantErr: true},
+		{name: "mixed", keys: []Recipient{r1, Recipient{KeyID: "r2", Key: "age1legacy"}}, wantErr: true},
+		{name: "duplicate", keys: []Recipient{r1, r1Duplicate}, wantErr: true},
+		{name: "multiple valid", keys: []Recipient{r1, r2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := staticPolicy{keys: tc.keys}

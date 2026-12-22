@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"strings"
 )
 
 const (
@@ -250,8 +249,8 @@ func TranscriptRecipients(policy RecipientPolicy) ([]Recipient, error) {
 	}
 	seen := make(map[string]struct{}, len(recipients))
 	for _, recipient := range recipients {
-		if !identifierRE.MatchString(recipient.KeyID) || !strings.HasPrefix(recipient.Key, "keiseal1") {
-			return nil, errors.New("transcript recipient is not a kei-seal/v1 hybrid key")
+		if _, err := ParseRecipientPublicKey(recipient.KeyID, recipient.Key); err != nil {
+			return nil, errors.New("transcript recipient is not a valid kei-seal/v1 hybrid key")
 		}
 		if _, ok := seen[recipient.KeyID]; ok {
 			return nil, errors.New("duplicate transcript recipient key ID")
