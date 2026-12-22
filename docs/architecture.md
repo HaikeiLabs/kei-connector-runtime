@@ -600,6 +600,19 @@ process refreshes policy and ships audit for a state directory:
   `runtime_state_dir_unavailable` and exits `1`, instead of serving without an
   identity. Stop the heartbeat process.
 
+The process that owns the state directory also cleans it, at start and every
+hour. It removes only temp files older than one hour that a killed process left
+(`claude-decisions.tmp-*`, `active-skills.tmp-*`, `.sessions.json.*`,
+`.harness-resync-*`, `policy/.policy-state-*`) and `nudge/` files older than 24
+hours, which limit how often the sign-in notice is shown. It never follows
+links, and it leaves the `audit/` folder, lock files and every file it does not
+know. When it removed something, or could not, it logs one
+`runtime_state_cleaned` line with the counts.
+
+A state directory that is itself a symbolic link is not cleaned. The process
+logs one `runtime_state_not_cleaned` warning at start; set
+`KEI_RUNTIME_STATE_DIR` to the real directory to have it cleaned.
+
 `kei-proxy runtime heartbeat` remains for runtimes that do not run the
 authorize socket (for example a harness that only calls the one-shot CLI).
 

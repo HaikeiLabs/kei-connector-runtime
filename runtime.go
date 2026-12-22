@@ -18,6 +18,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/crypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/synckey"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
@@ -136,6 +137,7 @@ func runRuntimeHeartbeat(ctx context.Context, args []string, stdin io.Reader, st
 		return heartbeatExitTransient
 	}
 	defer stateDir.release()
+	defer stateDir.startCleaner(ctx, cfg.RuntimeStateDir)()
 	identity, err := bootstrapRuntimeWithClient(ctx, cfg, *timeout, newClient, stderr)
 	if err != nil {
 		if IsRuntimeRevocation(err) {
@@ -205,6 +207,7 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 		return heartbeatExitConfig
 	}
 	defer stateDir.release()
+	defer stateDir.startCleaner(ctx, cfg.RuntimeStateDir)()
 	if attached {
 		if envelope == nil {
 			envelope = &keiruntime.HarnessEnvelope{}
@@ -299,6 +302,14 @@ func (d heartbeatStateDir) refresherOptions() []keiruntime.RefresherOption {
 		return nil
 	}
 	return []keiruntime.RefresherOption{keiruntime.WithClaimedStateDir()}
+}
+
+// startCleaner starts the state cleaner if this process claimed dir.
+func (d heartbeatStateDir) startCleaner(ctx context.Context, dir string) (stop func()) {
+	if !d.claimed {
+		return func() {}
+	}
+	return statecleanup.Start(ctx, dir)
 }
 
 // startHeartbeatCollector starts the audit collector of `runtime heartbeat`,
