@@ -6,6 +6,7 @@ package delegatedcredentials
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 )
 
@@ -19,17 +20,20 @@ var ErrUnavailable = errors.New("delegated credential scope has no value")
 // Scope per independently authorized lifecycle; this type does not enforce
 // that ownership rule or create identity keys for callers.
 //
-// Retire is permanent. It waits for active With callbacks, disposes the
-// currently held value, and makes subsequent With calls fail. Loads run
-// without holding the lifecycle lock; if Retire wins while a load is pending,
-// the late value is disposed and never published. A credential already copied
-// or used by a callback cannot be recalled. Callers must perform all identity,
-// lease, policy, action, and credential-release checks separately.
+// Retire is permanent. It waits for active With and Load operations, detaches
+// and disposes the held value, and makes subsequent With calls fail. A
+// credential already copied or used by a callback cannot be recalled. Callers
+// must perform all identity, lease, policy, action, and credential-release
+// checks separately. With passes a shallow copy; pointer, map, slice, and
+// other reference aliases may outlive the callback. This is not secure erasure
+// and does not guarantee safety for copies or aliases retained outside it.
 type Scope[T any] struct {
 	loadMu sync.Mutex
-	mu     sync.RWMutex
+	mu     sync.Mutex
+	cond   *sync.Cond
 
 	retired bool
+	active  int
 	value   T
 	has     bool
 }
@@ -39,9 +43,13 @@ type Scope[T any] struct {
 func New[T any]() *Scope[T] { return &Scope[T]{} }
 
 // Load obtains a value and publishes it only while this scope is active.
-// Concurrent loads are serialized. dispose must safely destroy the value and
-// must not call back into this Scope. If a load completes after retirement,
-// its value is disposed before Load returns and ErrRetired is returned.
+// Concurrent loads are serialized. Ownership of the returned value transfers
+// to Scope even when load returns an error; a non-zero returned value on error
+// is disposed before Load returns. A nil disposer is allowed. load and dispose
+// must not call Load or Retire on this scope: Load is serialized, and Retire
+// waits for the active Load operation. With is safe from these callbacks.
+// If retirement wins while a load is pending, the loaded value is disposed
+// and never published.
 func (s *Scope[T]) Load(
 	ctx context.Context,
 	load func(context.Context) (T, error),
@@ -50,22 +58,25 @@ func (s *Scope[T]) Load(
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
 
-	s.mu.RLock()
-	retired := s.retired
-	s.mu.RUnlock()
-	if retired {
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
 		return ErrRetired
 	}
+	s.active++
+	s.mu.Unlock()
+	defer s.endOperation()
 
 	value, err := load(ctx)
 	if err != nil {
+		disposeNonZero(value, dispose)
 		return err
 	}
 
 	s.mu.Lock()
 	if s.retired {
 		s.mu.Unlock()
-		dispose(value)
+		disposeValue(value, dispose)
 		return ErrRetired
 	}
 	old, hadOld := s.value, s.has
@@ -73,41 +84,82 @@ func (s *Scope[T]) Load(
 	s.mu.Unlock()
 
 	if hadOld {
-		dispose(old)
+		disposeValue(old, dispose)
 	}
 	return nil
 }
 
-// With calls fn with the currently published value while holding a read lock.
-// Retire waits for callbacks already in progress; after Retire returns no With
-// callback can still be using the scope. This is a lifecycle gate only, not a
-// policy decision. fn must not call Retire on this scope.
+// With calls fn with a copy of the currently published value. The callback
+// runs without the scope mutex; concurrent Retire waits for it to finish. fn
+// may call With again, but must not call Load or Retire on this scope. In
+// particular, calling Retire from fn would wait for fn itself.
 func (s *Scope[T]) With(fn func(T) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
 	if s.retired {
+		s.mu.Unlock()
 		return ErrRetired
 	}
 	if !s.has {
+		s.mu.Unlock()
 		return ErrUnavailable
 	}
-	return fn(s.value)
+	value := s.value
+	s.active++
+	s.mu.Unlock()
+	defer s.endOperation()
+	return fn(value)
 }
 
-// Retire permanently closes this scope and disposes its held value. It is
-// idempotent. It cannot recall values previously copied outside With or undo
-// provider-side effects. It does not retire any other Scope.
+// Retire permanently closes the scope and disposes its held value. It is
+// idempotent. The held reference is cleared before calling dispose, including
+// when dispose panics. With after retirement is safe and returns ErrRetired.
+// The disposer called by Load must not call Load or Retire on this scope;
+// Retire's disposer may call With or Retire. Retire cannot recall values
+// previously copied outside With or undo provider-side effects. It does not
+// retire any other Scope.
 func (s *Scope[T]) Retire(dispose func(T)) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.retired {
+		s.mu.Unlock()
 		return
 	}
 	s.retired = true
-	if s.has {
-		dispose(s.value)
-		var zero T
-		s.value = zero
-		s.has = false
+	if s.cond == nil {
+		s.cond = sync.NewCond(&s.mu)
+	}
+	for s.active != 0 {
+		s.cond.Wait()
+	}
+	value, has := s.value, s.has
+	var zero T
+	s.value, s.has = zero, false
+	s.mu.Unlock()
+	if has {
+		disposeValue(value, dispose)
+	}
+}
+
+func (s *Scope[T]) endOperation() {
+	s.mu.Lock()
+	s.active--
+	if s.active == 0 && s.cond != nil {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func disposeValue[T any](value T, dispose func(T)) {
+	if dispose != nil {
+		dispose(value)
+	}
+}
+
+func disposeNonZero[T any](value T, dispose func(T)) {
+	if dispose == nil {
+		return
+	}
+	reflected := reflect.ValueOf(value)
+	if reflected.IsValid() && !reflected.IsZero() {
+		dispose(value)
 	}
 }
