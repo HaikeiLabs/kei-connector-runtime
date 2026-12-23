@@ -301,17 +301,17 @@ func TestLimitUnderLoad(t *testing.T) {
 // ID, and takes the old one back when the control plane answers with it.
 func TestResumeAfterExpiry(t *testing.T) {
 	c := newClock()
-	r, err := Open(t.TempDir(), 7*day, c.now)
+	r, err := Open(t.TempDir(), day, c.now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	old := mustResolve(t, r, harnessReq("s")).TraceSessionID
-	c.set(c.now().Add(7 * day))
+	c.set(c.now().Add(day))
 	if got := mustResolve(t, r, harnessReq("s")).TraceSessionID; got != old {
-		t.Fatalf("resumed after 7 days: ID %s, want %s", got, old)
+		t.Fatalf("resumed after a day: ID %s, want %s", got, old)
 	}
-	c.set(c.now().Add(7*day + time.Second))
+	c.set(c.now().Add(day + time.Second))
 	fresh := mustResolve(t, r, harnessReq("s")).TraceSessionID
 	if fresh == old {
 		t.Fatal("the entry did not expire")
