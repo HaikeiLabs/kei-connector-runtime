@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMainForLogFile is not a test: it is the process the tests below start.
@@ -41,16 +43,22 @@ func TestMainForLogFile(t *testing.T) {
 // control plane listens on the address it gets.
 func startLogFile(t *testing.T, args, logFile string) (string, int) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestMainForLogFile$")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainForLogFile$")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "LOG_FILE_TEST_ARGS=" + args,
 		"KEI_RUNTIME_STATE_DIR=" + t.TempDir(), "KEI_RUNTIME_CONTROL_PLANE_URL=http://127.0.0.1:1", "KEI_RUNTIME_TOKEN=kh_live_test",
-		"KEI_RUNTIME_SOCKET_PATH=/nonexistent/kei/runtime.sock"}
+		// No one can create a socket below a file, not even root, so serve ends.
+		"KEI_RUNTIME_SOCKET_PATH=/dev/null/runtime.sock"}
 	if logFile != "" {
 		cmd.Env = append(cmd.Env, "KEI_LOG_FILE="+logFile)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("%q did not end; stderr %q", args, &stderr)
+	}
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
 		t.Fatal(err)
