@@ -912,7 +912,13 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 				return err
 			}
 			skipped.moveQuarantined(st)
-			return c.writeState(*st)
+			st.NoRecipient += int64(b.noRecipient)
+			if err := c.writeState(*st); err != nil {
+				return err
+			}
+			skipped.noRecipient += b.noRecipient
+			skipped.noRecipientTotal = st.NoRecipient
+			return nil
 		})
 		skipped.unsent = nil
 		batch = batch[:0]
@@ -990,6 +996,10 @@ type skippedRecords struct {
 	decisionQuarantined map[string]int
 	// unsent holds the current batch's records to keep on disk.
 	unsent []UnsentRecord
+	// noRecipient counts this run's records without a customer key, and
+	// noRecipientTotal is the saved total.
+	noRecipient      int
+	noRecipientTotal int64
 }
 
 func (s *skippedRecords) addQuarantined(counts map[string]int) {
@@ -1062,6 +1072,10 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 	if s.credential > 0 {
 		logger.Warn("audit collector skipped credential records; no credential flush route is configured or the catalog has none", "path", path, "records", s.credential)
+	}
+	if s.noRecipient > 0 {
+		// Normal for an organization that registered no key, so no warning.
+		logger.Info("audit records carry only a digest of their arguments; there was no customer key to encrypt to", "path", path, "records", s.noRecipient, "total", s.noRecipientTotal)
 	}
 }
 
@@ -1274,6 +1288,8 @@ type parsedBatch struct {
 	credential  []json.RawMessage
 	// unsent holds the lines that this release cannot send.
 	unsent []UnsentRecord
+	// noRecipient counts the records that had no customer key to encrypt to.
+	noRecipient int
 
 	// decisionKS is each decision's raw ks_ session (spool session_id),
 	// parallel to decisions. It is read only to resolve the trace session and
@@ -1325,13 +1341,31 @@ func parseBatch(lines []string) parsedBatch {
 		case EventClassHarnessTool:
 			out.order = append(out.order, batchRef{harness: true, i: len(out.harnessTool)})
 			out.harnessTool = append(out.harnessTool, json.RawMessage(raw))
+			out.noRecipient += noRecipient(raw)
 		case EventClassCredential:
 			out.credential = append(out.credential, json.RawMessage(raw))
+			out.noRecipient += noRecipient(raw)
 		default:
 			out.unsent = append(out.unsent, UnsentRecord{Reason: unsentUnknownClass, Record: raw})
 		}
 	}
 	return out
+}
+
+// noRecipient returns 1 if the arguments of a record were not encrypted because
+// there was no customer key. The digest key comes in the same answer as the
+// customer keys, so digest_key_id says that the list was loaded. A record with
+// args_status gives another reason itself.
+func noRecipient(record []byte) int {
+	var r struct {
+		DigestKeyID    string `json:"digest_key_id"`
+		ArgsCiphertext string `json:"args_ciphertext"`
+		ArgsStatus     string `json:"args_status"`
+	}
+	if json.Unmarshal(record, &r) != nil || r.DigestKeyID == "" || r.ArgsCiphertext != "" || r.ArgsStatus != "" {
+		return 0
+	}
+	return 1
 }
 
 func parseRetryAfter(value string, now time.Time) time.Duration {

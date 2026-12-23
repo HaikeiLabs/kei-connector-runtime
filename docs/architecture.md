@@ -230,9 +230,10 @@ is not recorded. The spool is bounded:
 
 Writers, rotation, eviction, and the collector's sealing of the active file
 are serialized by an `flock` on `<path>.lock`. The collector records its
-position as `{segment, lines_sent}` in `<path>.state`, deletes a segment once
-every line in it is acknowledged, never sees a segment number twice, and migrates the older `<path>.offset` line
-count on first run. Flushes stay idempotent: the catalog dedupes on `span_id`.
+position as `{segment, lines_sent}` in `<path>.state`. It deletes a segment once
+every line in it is acknowledged. Segment numbers are never reused, so a saved
+position always belongs to one segment. On its first run the collector migrates
+the older `<path>.offset` line count. Flushes stay idempotent: the catalog dedupes on `span_id`.
 
 ### One queue, one installation
 
@@ -367,6 +368,14 @@ The collector sends each `harness_tool` record to two places:
   `[changed:<hash>]`, with a hash of the original, so shortening does not make
   two names the same. A name that already ends like that is marked too. See [Incomplete arguments](#incomplete-arguments) for
   `args_status`.
+  Without an active customer key a record carries only the digest of its
+  arguments. That is normal for an organization that registered no key. The
+  collector counts these hook and `kei-proxy run` records in `no_recipient` in
+  `<path>.state` and logs the number at info level. Records without a
+  `digest_key_id` are not in this count: the key list could not be loaded, or it
+  had no digest key. Neither are records with `args_status`, which name their own
+  reason. The count can be too high when two collectors send the same queue with
+  different `--batch-size` values.
   A request holds at most 100 records and 1 MiB, the catalog's limits, so a
   large batch goes out in several requests. A record the catalog does not take
   as it is does not hold up the others; see
@@ -417,9 +426,8 @@ is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
 
 Lines that are `unreadable`, or JSON but no audit record (`malformed`), are kept
 here whatever their class. A line that was cut short never damages the record
-after it. Up to 0.22, kei-proxy only logs the number of `unknown_class` records
-and does not keep them. When several processes share a queue, upgrade the one
-that sends it first.
+after it. When several processes share a queue, upgrade the one that sends it
+first, so that it knows every class the others write.
 
 A `400` or `422` for a whole request never counts against a record: the catalog
 gives the same answer for one bad record and for a request it cannot read at
