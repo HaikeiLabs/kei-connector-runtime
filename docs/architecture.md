@@ -361,8 +361,10 @@ The collector sends each `harness_tool` record to two places:
   policy is explanatory attribution, not proof of the exact Claude-native
   rule applied at event time. Raw tool input is never sent.
   `args_ciphertext` is passed through unchanged; Kei cannot decrypt it.
-  Batches hold at most 100 records. A record that is missing a required
-  contract field is dropped rather than left to block the spool.
+  A request holds at most 100 records and 1 MiB, the catalog's limits, so a
+  large batch goes out in several requests. A record the catalog does not take
+  as it is does not hold up the others; see
+  [Records that cannot be sent](#records-that-cannot-be-sent).
 
 Both routes authenticate with `KEI_RUNTIME_TOKEN` and need
 `KEI_RUNTIME_CONTROL_PLANE_URL`. Delivery is at least once. The collector
@@ -370,6 +372,37 @@ advances its `<path>.state` cursor only after every route has acknowledged a
 batch. A `429` waits for `Retry-After` (capped at 5 minutes); any other error,
 including other 4xx (such as `401`) and 5xx responses, keeps the spool and retries with
 exponential backoff (1 second to 15 minutes, with jitter).
+
+#### Records that cannot be sent
+
+This applies to `harness_tool` records on their way to `audit:flush`, and to the
+`credential` records of `kei-proxy run`. Requests stay within the catalog's
+limits. A `413` answer, for example from a proxy with a lower limit, splits the
+batch until the large record stands alone. A record that cannot be sent as it is
+is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
+`catalog_error` and the `record`:
+
+| `reason` | What happened |
+|---|---|
+| `ciphertext_not_sent` | The ciphertext is not base64, or over the limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
+| `too_large` | The record is too large even without ciphertext. It was not sent |
+| `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
+| `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
+
+A `400` or `422` for a whole request never counts against a record: the catalog
+gives the same answer for one bad record and for a request it cannot read at
+all, for example after a catalog rollback. The queue keeps its position, logs
+the answer, and is retried with backoff. So a record that the catalog refuses for
+a reason the runtime does not check holds the queue until the catalog takes it.
+
+`unsent` in `<path>.state` counts the kept records by reason. Each batch that
+adds some logs a warning with the file's path and size. The file is readable by
+its owner only and leaves out the session token. It is not sent again by itself,
+does not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, and is never deleted
+automatically. From 10 MiB each addition logs a second warning: move the file
+away or delete it when you no longer need it. If the file cannot be written, the
+queue waits. After a crash a record can be in the file twice, and a line cut
+short by the crash can stay in it.
 
 There are two ways to run the collector, for example from the local heartbeat
 service. Both use the same spool default as the hook:

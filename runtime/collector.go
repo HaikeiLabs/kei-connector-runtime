@@ -252,7 +252,7 @@ func (r *HarnessToolFlushResult) quarantine(reason string, n int) {
 }
 
 type CredentialFlushClient interface {
-	FlushCredential(ctx context.Context, records []json.RawMessage) (int, error)
+	FlushCredential(ctx context.Context, records []json.RawMessage) (CredentialFlushResult, error)
 }
 
 type lifecycleFlushClient struct {
@@ -286,10 +286,6 @@ func lifecycleRetryDelay(err error) (time.Duration, bool) {
 	var harnessErr *harnessToolFlushHTTPError
 	if errors.As(err, &harnessErr) {
 		return throttleDelay(harnessErr.statusCode, harnessErr.retryAfter)
-	}
-	var auditErr *harnessAuditFlushHTTPError
-	if errors.As(err, &auditErr) {
-		return throttleDelay(auditErr.statusCode, auditErr.retryAfter)
 	}
 	var decisionErr *decisionFlushHTTPError
 	if errors.As(err, &decisionErr) {
@@ -911,10 +907,16 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		if err != nil {
 			return err
 		}
-		st.Segment, st.LinesSent = seg.seq, lineNo
-		skipped.moveQuarantined(st)
+		err = c.advance(seg, lineNo, st, func() error {
+			if err := c.keepUnsent(skipped.unsent, st); err != nil {
+				return err
+			}
+			skipped.moveQuarantined(st)
+			return c.writeState(*st)
+		})
+		skipped.unsent = nil
 		batch = batch[:0]
-		return c.writeState(*st)
+		return err
 	}
 	for {
 		line, err := nextSpoolLine(r)
@@ -941,14 +943,39 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		}
 	}
 
-	st.Segment, st.LinesSent = 0, 0
-	if err := c.writeState(*st); err != nil {
-		return sent, err
-	}
-	if err := removeFile(seg.path); err != nil {
-		return sent, fmt.Errorf("delete shipped audit segment: %w", err)
-	}
-	return sent, nil
+	return sent, c.advance(seg, 0, st, func() error {
+		// The position first, so that no crash leaves it on a deleted segment.
+		if err := c.writeState(*st); err != nil {
+			return err
+		}
+		if err := removeFile(seg.path); err != nil {
+			return fmt.Errorf("delete shipped audit segment: %w", err)
+		}
+		return nil
+	})
+}
+
+// advance sets st to the position after line of seg, or to none for line 0, and
+// runs record, which saves it. Another sender may be working on the same queue:
+// under the queue's lock, and from the state on disk, only the first to get
+// here records a batch.
+func (c *Collector) advance(seg spoolSegment, line int, st *collectorState, record func() error) error {
+	return c.spool.withLock(func() error {
+		if saved, err := readCollectorState(c.statePath); err == nil {
+			*st = *saved
+		}
+		if _, err := os.Stat(seg.path); os.IsNotExist(err) {
+			return nil // sent, set aside or evicted meanwhile
+		}
+		if line > 0 && st.Segment == seg.seq && st.LinesSent >= line {
+			return nil
+		}
+		st.Segment, st.LinesSent = seg.seq, line
+		if line == 0 {
+			st.Segment = 0
+		}
+		return record()
+	})
 }
 
 type skippedRecords struct {
@@ -963,6 +990,8 @@ type skippedRecords struct {
 	// decisionQuarantined holds decision records dropped since the collector
 	// state was last written, by reason code.
 	decisionQuarantined map[string]int
+	// unsent holds the current batch's records to keep on disk.
+	unsent []UnsentRecord
 }
 
 func (s *skippedRecords) addQuarantined(counts map[string]int) {
@@ -1086,12 +1115,13 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 			return len(b.decisions), err
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		skipped.unsent = append(skipped.unsent, res.Unsent...)
 		c.trace.adopt(res.Canonical)
 	}
 	credentialShipped := c.CredentialClient != nil
 	if len(b.credential) > 0 && c.CredentialClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.credential})
-		n, err := c.CredentialClient.FlushCredential(ctx, b.credential)
+		res, err := c.CredentialClient.FlushCredential(ctx, b.credential)
 		switch {
 		case errors.Is(err, ErrCredentialRouteUnavailable):
 			// An older catalog without the route: drop the records as when
@@ -1100,7 +1130,8 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		case err != nil:
 			return len(b.decisions), err
 		default:
-			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", n, "payload_bytes", len(payload))
+			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", res.Stored, "payload_bytes", len(payload))
+			skipped.unsent = append(skipped.unsent, res.Unsent...)
 		}
 	}
 	skipped.add(b, c.LifecycleClient != nil, c.HarnessToolClient != nil || c.HarnessAuditClient != nil, credentialShipped)

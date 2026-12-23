@@ -274,7 +274,7 @@ func (o *QueueOwner) setAside(owner string) error {
 		return err
 	}
 	var records, bytes int64
-	files := []string{s.path + ".offset"}
+	files := []string{s.path + ".offset", s.path + unsentSuffix}
 	for _, seg := range segs {
 		lines, err := countSpoolLines(seg.path)
 		if err != nil {
