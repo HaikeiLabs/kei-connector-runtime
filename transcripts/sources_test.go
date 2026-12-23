@@ -1,0 +1,161 @@
+package transcripts
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestFileSourceRotationAndLostCursorReread(t *testing.T) {
+	home, cwd := t.TempDir(), "/work/project"
+	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
+	writeLocatorFixture(t, transcript, `{"type":"user","message":{"role":"user","content":"first"}}`+"\n")
+	loc := locator(t, "claude", LocatorDeps{HomeDir: home, Cwd: cwd})
+	source, err := NewSource("claude", SourceConfig{Locator: loc, SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || len(first.Records) != 1 {
+		t.Fatalf("first read = %+v, %v", first, err)
+	}
+	lostCursor, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || lostCursor.SourceID != first.SourceID || len(lostCursor.Records) != 1 {
+		t.Fatalf("lost-cursor reread = %+v, %v; source ID must remain stable", lostCursor, err)
+	}
+
+	replacement := transcript + ".new"
+	writeLocatorFixture(t, replacement, `{"type":"user","message":{"role":"user","content":"rotated"}}`+"\n")
+	if err := os.Rename(replacement, transcript); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := source.Read(context.Background(), first.Cursor)
+	if err != nil || len(rotated.Records) != 1 {
+		t.Fatalf("rotation read = %+v, %v", rotated, err)
+	}
+	if rotated.SourceID == first.SourceID {
+		t.Fatalf("rotation reused source ID %q", rotated.SourceID)
+	}
+	if !strings.Contains(string(rotated.Records[0].Raw), "rotated") {
+		t.Fatalf("rotation did not reread new source: %s", rotated.Records[0].Raw)
+	}
+}
+
+func TestFileSourceTruncationChangesAndKeepsSourceID(t *testing.T) {
+	home, cwd := t.TempDir(), "/work/project"
+	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
+	writeLocatorFixture(t, transcript, `{"type":"user","message":{"role":"user","content":"a longer original line"}}`+"\n")
+	source, err := NewClaudeSource(locator(t, "claude", LocatorDeps{HomeDir: home, Cwd: cwd}), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte(`{}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := source.Read(context.Background(), first.Cursor)
+	if err != nil || rotated.SourceID == first.SourceID || len(rotated.Records) != 1 {
+		t.Fatalf("truncation read = %+v, %v; expected a new source ID and reread", rotated, err)
+	}
+	again, err := source.Read(context.Background(), rotated.Cursor)
+	if err != nil || again.SourceID != rotated.SourceID || len(again.Records) != 0 {
+		t.Fatalf("subsequent truncation read = %+v, %v; source ID must remain stable", again, err)
+	}
+}
+
+func TestFileCursorStorePersistsAndSeparatesSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "cursors.json")
+	store := NewFileCursorStore(path)
+	if err := store.Save(SourceCursor{SourceID: "src_a", Offset: 123}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(SourceCursor{SourceID: "src_b", MessageID: "msg-b"}); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewFileCursorStore(path)
+	got, ok, err := reopened.Load("src_a")
+	if err != nil || !ok || got.Offset != 123 || got.MessageID != "" {
+		t.Fatalf("source A cursor = %+v, %t, %v", got, ok, err)
+	}
+	got, ok, err = reopened.Load("src_b")
+	if err != nil || !ok || got.MessageID != "msg-b" || got.Offset != 0 {
+		t.Fatalf("source B cursor = %+v, %t, %v", got, ok, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("cursor permissions = %v, %v; want 0600", info, err)
+	}
+}
+
+func TestOpenCodeMessageIDCursorIsSourceLocal(t *testing.T) {
+	cache := t.TempDir()
+	locator := locator(t, "opencode", LocatorDeps{Cwd: "/work", CacheDir: cache, RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) != 2 || args[0] != "export" {
+			return nil, os.ErrNotExist
+		}
+		return []byte(`{"info":{"id":"` + args[1] + `"},"messages":[{"info":{"id":"` + args[1] + `-m1","role":"user"},"parts":[]},{"info":{"id":"` + args[1] + `-m2","role":"assistant"},"parts":[]}]}`), nil
+	}})
+	one, err := NewSource("opencode", SourceConfig{Locator: locator, SessionID: "session-one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := NewSource("opencode", SourceConfig{Locator: locator, SessionID: "session-two"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := one.Read(context.Background(), SourceCursor{})
+	if err != nil || len(first.Records) != 2 || first.Cursor.MessageID != "session-one-m2" {
+		t.Fatalf("OpenCode source one = %+v, %v", first, err)
+	}
+	// Passing source one's position to source two must not skip source two's
+	// messages; message IDs are meaningful only within one OpenCode source.
+	second, err := two.Read(context.Background(), first.Cursor)
+	if err != nil || len(second.Records) != 2 || second.SourceID == first.SourceID {
+		t.Fatalf("OpenCode source two = %+v, %v", second, err)
+	}
+	for _, record := range second.Records {
+		if strings.Contains(string(record.Raw), "session-one") {
+			t.Fatalf("source-local cursor leaked across source: %s", record.Raw)
+		}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(second.Records[0].Raw, &raw); err != nil || raw["info"].(map[string]any)["id"] != "session-two-m1" {
+		t.Fatalf("second source first message = %s, %v", second.Records[0].Raw, err)
+	}
+}
+
+func TestHarnessNormalizerPreservesNativeTimestampAndRedactsWithoutReasoning(t *testing.T) {
+	trace := json.RawMessage(`{"trace_session_id":"s","agent_run_id":"r","linkage":"none"}`)
+	normalizer := HarnessNormalizer{}
+	record, include, err := normalizer.Normalize("codex", "src_test", 1, NativeRecord{Raw: json.RawMessage(`{"type":"assistant","timestamp":"2026-12-16T18:04:11.532Z","reasoning_content":"private chain","message":"password=topsecret"}`)}, NormalizeContext{Trace: trace})
+	if err != nil || !include {
+		t.Fatalf("normalize = %+v, %t, %v", record, include, err)
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "private chain") || strings.Contains(string(encoded), "topsecret") {
+		t.Fatalf("normalizer leaked excluded or unredacted content: %s", encoded)
+	}
+	if record.ObservedAt == nil || *record.ObservedAt != "2026-12-16T18:04:11.532Z" {
+		t.Fatalf("observed_at = %v; want native timestamp", record.ObservedAt)
+	}
+	if record.Role != "agent" || record.Kind != "message" {
+		t.Fatalf("classification = %s/%s", record.Role, record.Kind)
+	}
+	if _, include, err := normalizer.Normalize("codex", "src_test", 2, NativeRecord{Raw: json.RawMessage(`{"type":"reasoning","reasoning":"hidden"}`)}, NormalizeContext{Trace: trace}); err != nil || include {
+		t.Fatalf("reasoning record include=%t err=%v", include, err)
+	}
+	withoutTime, include, err := normalizer.Normalize("codex", "src_test", 3, NativeRecord{Raw: json.RawMessage(`{"type":"user","message":"no timestamp"}`)}, NormalizeContext{Trace: trace})
+	if err != nil || !include || withoutTime.ObservedAt != nil {
+		t.Fatalf("missing source timestamp = %v, include=%t err=%v; want null", withoutTime.ObservedAt, include, err)
+	}
+}

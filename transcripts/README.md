@@ -24,9 +24,17 @@ locators preserve the CLI's current path selection: Claude's encoded project
 path and latest-file selection, Codex rollout metadata and cwd matching, and
 OpenCode session-list/export commands. Pi is intentionally not supported.
 
-This package does not read or redact transcript contents on behalf of callers,
-or upload/store transcript records. The CLI migration should replace its
-private locator implementations and locator behavior tests with this API while
-retaining CLI-specific export, redaction, and upload behavior. That migration
-can translate its existing path fields and injectable callbacks to
-`LocatorDeps`; no public CLI behavior or Pi path is part of this module change.
+`NewClaudeSource`, `NewCodexSource`, and `NewOpenCodeSource` adapt a public
+locator for a session already known to the caller. Sources return native JSON
+records and source-local cursors; they do not discover sessions or write
+transcript content. File cursor identity includes the file path and inode, and
+same-inode truncation starts a new source identity. OpenCode cursors use message
+IDs scoped to one session. `FileCursorStore` persists cursor metadata through
+an atomic rename with owner-only permissions; losing it makes a source reread
+from the beginning with its deterministic source ID.
+
+`HarnessNormalizer` wraps each supported native record in the transcript v1
+record contract, applies the shared redactor, uses only native timestamps (or
+null), and removes model reasoning before returning records. It does not seal,
+upload, or write transcript plaintext to disk. The source and normalizer
+interfaces leave those later pipeline stages to their callers.
