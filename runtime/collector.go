@@ -878,6 +878,12 @@ func (c *Collector) reportLoss(st *collectorState, loss spoolLoss) error {
 			"refused_records", loss.OversizeRefused-prev.OversizeRefused,
 			"refused_records_total", loss.OversizeRefused)
 	}
+	if loss.CutRecords > prev.CutRecords {
+		c.logger.Warn("audit spool lost records that were only partly written",
+			"path", c.jsonlPath,
+			"cut_records", loss.CutRecords-prev.CutRecords,
+			"cut_records_total", loss.CutRecords)
+	}
 	st.ReportedLoss = loss
 	return c.writeState(*st)
 }
