@@ -30,6 +30,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -54,6 +55,10 @@ func runServe(args []string) int {
 	defer stop()
 	cfg := configFromEnv()
 	hidePlaceholderFromChildren(cfg)
+	if _, err := newSessionCredentialStore(cfg); err == nil { // else serve ends with this error
+		_, done := useLogFile(os.Stderr)
+		defer done()
+	}
 	return runServeContext(ctx, cfg, runtimeSocketPathFromEnv(), envOr("KEI_PROXY_LISTEN_ADDR", defaultListenAddr))
 }
 
@@ -83,7 +88,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// win the refresher lock and leave the daemon without an identity.
 	releaseStateDir, err := keiruntime.ClaimStateDir(cfg.RuntimeStateDir)
 	if err != nil {
-		slog.Error("runtime_state_dir_unavailable", "dir", cfg.RuntimeStateDir, "error", err,
+		logFatal("runtime_state_dir_unavailable", "dir", cfg.RuntimeStateDir, "error", err,
 			"hint", "kei-proxy serve runs the heartbeat, policy refresher and audit collector itself; stop any kei-proxy runtime heartbeat on this state directory")
 		return 1
 	}
@@ -91,7 +96,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	auditCrypto := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
 	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto})
 	if err != nil {
-		slog.Error("runtime_credential_release_invalid", "error", err)
+		logFatal("runtime_credential_release_invalid", "error", err)
 		return 1
 	}
 	defer local.Close()
@@ -115,7 +120,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	})
 	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
 	if err != nil {
-		slog.Error("runtime_unix_listener_failed", "path", socketPath, "error", err)
+		logFatal("runtime_unix_listener_failed", "path", socketPath, "error", err)
 		return 1
 	}
 	defer func() {
@@ -128,7 +133,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	tcpListener, err := net.Listen("tcp", addr)
 	if err != nil {
-		slog.Error("runtime_http_listener_failed", "addr", addr, "error", err)
+		logFatal("runtime_http_listener_failed", "addr", addr, "error", err)
 		return 1
 	}
 	newServer := func(h http.Handler) *http.Server {
@@ -164,6 +169,8 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			}
 		}()
 	}
+	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	queueOwner := newQueueOwner(ctx, cfg, auditPath) // before the first policy sync
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
 		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownFlushTimeout)
@@ -175,6 +182,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		local.SweepSessions(ctx)
 		return nil
 	})
+	children.GoService(func(ctx context.Context) func() { return statecleanup.Start(ctx, cfg.RuntimeStateDir) })
 	children.GoService(func(ctx context.Context) func() {
 		return keiruntime.StartPolicyRefresher(ctx, cfg,
 			func() (*keiruntime.Identity, error) {
@@ -182,6 +190,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 				if err != nil {
 					return nil, err
 				}
+				queueOwner.Confirm(id.ID)
 				return identityFromRoot(id), nil
 			},
 			func(identity *keiruntime.Identity) error {
@@ -225,7 +234,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.GoService(auditCrypto.KeepFresh)
 	}
 	children.GoService(func(ctx context.Context) func() {
-		return keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout,
+		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
 			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features)))
 	})
 	if sessions != nil {
@@ -238,7 +247,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
 
 	if err := children.Wait(); err != nil {
-		slog.Error("runtime_serve_stopped", "error", err)
+		logFatal("runtime_serve_stopped", "error", err)
 		return 1
 	}
 	return 0
@@ -311,6 +320,10 @@ func openSessionMap(cfg Config) *sessionid.Resolver {
 		slog.Warn("runtime_session_map_unavailable", "dir", cfg.RuntimeStateDir, "error", err,
 			"hint", "audit records ship without trace session IDs until the state directory is writable")
 		return nil
+	}
+	if t := sessions.Trimmed(); t.Expired+t.OverLimit > 0 {
+		slog.Info("runtime_session_map_trimmed", "expired", t.Expired, "over_limit", t.OverLimit, "kept", t.Kept,
+			"max_unused", ttl.String(), "limit", sessionid.MaxSessions)
 	}
 	return sessions
 }

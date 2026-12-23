@@ -297,6 +297,11 @@ type HeartbeatLoop struct {
 	// (the catalog's contract features).
 	OnResponse   func(*HeartbeatResponse)
 	PolicyBundle func() *policybundlehealth.Health
+
+	// TranscriptCaptureCoordinator applies the typed config in the successful
+	// heartbeat response. HeartbeatClient remains the catalog transport seam.
+	TranscriptCaptureCoordinator *TranscriptCaptureCoordinator
+	TranscriptCaptureBacklog     TranscriptCaptureBacklog
 }
 
 func (l *HeartbeatLoop) retryDelay() time.Duration {
@@ -364,10 +369,36 @@ func (l *HeartbeatLoop) send(ctx context.Context) *HeartbeatFailure {
 	if err != nil {
 		return ClassifyHeartbeatError(err)
 	}
+	if l.TranscriptCaptureCoordinator != nil {
+		if err := l.applyTranscriptCaptureResponse(ctx, resp); err != nil && l.Warn != nil {
+			fmt.Fprintf(l.Warn, "runtime heartbeat: transcript capture fenced: %s\n", err)
+		}
+	}
 	if l.OnResponse != nil && resp != nil {
 		l.OnResponse(resp)
 	}
 	return nil
+}
+
+func (l *HeartbeatLoop) applyTranscriptCaptureResponse(ctx context.Context, resp *HeartbeatResponse) error {
+	if resp == nil || resp.Features == nil || resp.Features.TranscriptCapture == nil {
+		l.TranscriptCaptureCoordinator.fenceUnknown()
+		return ErrTranscriptCaptureUnavailable
+	}
+	feature := resp.Features.TranscriptCapture
+	if feature.CaptureEpoch == 0 {
+		l.TranscriptCaptureCoordinator.fenceUnknown()
+		return ErrTranscriptCaptureUnavailable
+	}
+	freshFor := 2 * l.Interval
+	if freshFor <= 0 {
+		freshFor = 2 * time.Minute
+	}
+	config := TranscriptCaptureConfig{
+		State: feature.State, Epoch: feature.CaptureEpoch,
+		ExpiresAt: l.Now().Add(freshFor),
+	}
+	return l.TranscriptCaptureCoordinator.ApplyConfig(ctx, config, l.TranscriptCaptureBacklog)
 }
 
 func (l *HeartbeatLoop) Record(failure *HeartbeatFailure, next time.Duration) {

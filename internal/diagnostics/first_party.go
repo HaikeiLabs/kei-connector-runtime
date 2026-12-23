@@ -155,7 +155,21 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome, trace Trace
 		record.Attributes = append(record.Attributes, stringKeyValue("error.category", "tool_execution"), stringKeyValue("error.code", string(event.ErrorCode)))
 	}
 	record.Attributes = appendTraceAttributes(record.Attributes, trace)
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 func validFirstPartyOutcome(event ToolOutcome) bool {
@@ -292,7 +306,21 @@ func (e *FirstPartyExporter) RecordDecisionLog(d FirstPartyDecision) bool {
 		Body:       stringValue(harnessName + ".policy_decision"),
 		Attributes: attrs,
 	}
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 // RecordPolicyCheckErrorLog queues the bounded authorization-runtime failure
@@ -328,7 +356,21 @@ func (e *FirstPartyExporter) RecordPolicyCheckErrorLog(harness Harness, toolName
 		Body:       stringValue(harnessName + ".policy_check_error"),
 		Attributes: attrs,
 	}
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 func ValidFirstPartyHarness(h Harness) bool {
@@ -368,7 +410,21 @@ func (e *FirstPartyExporter) recordFirstPartyLifecycle(eventName string, attrs .
 		Body:       stringValue(eventName),
 		Attributes: append([]*commonpb.KeyValue{stringKeyValue("event.name", eventName)}, attrs...),
 	}
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 // RecordHeartbeatFailedLog ships heartbeat_failed once per OK-to-failed
@@ -399,26 +455,6 @@ func (e *FirstPartyExporter) RecordTranscriptCaptureDropsLog(droppedCount int64)
 // int64KeyValue builds one integer attribute.
 func int64KeyValue(key string, value int64) *commonpb.KeyValue {
 	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: value}}}
-}
-
-// enqueue stores record under the exporter lock, counting queue and closed
-// drops. Callers must not hold e.mu.
-func (e *FirstPartyExporter) enqueue(record *logspb.LogRecord) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		e.delivery.eventDropped("closed")
-		return false
-	}
-	enqueuedAt := time.Now().UTC()
-	select {
-	case e.queue <- record:
-		e.delivery.eventQueuedAt(enqueuedAt)
-		return true
-	default:
-		e.delivery.eventDropped("queue_full")
-		return false
-	}
 }
 
 func (e *FirstPartyExporter) run() {

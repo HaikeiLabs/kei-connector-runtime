@@ -53,6 +53,10 @@ func runCollector(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: invalid collector configuration: %v\n", err)
 		return 1
 	}
+	if *poll {
+		_, done := useLogFile(os.Stderr)
+		defer done()
+	}
 
 	client := keiruntime.NewABACFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
 	lifecycleClient := keiruntime.NewLifecycleFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
@@ -63,6 +67,8 @@ func runCollector(args []string) int {
 	collector.HarnessToolClient = harnessToolClient
 	collector.HarnessAuditClient = keiruntime.NewHarnessAuditFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
 	collector.CredentialClient = credentialClient
+	collector.Owner = newQueueOwner(context.Background(), cfg, *jsonlPath)
+	collector.Owner.AskBeforeEverySend()
 	if *poll {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

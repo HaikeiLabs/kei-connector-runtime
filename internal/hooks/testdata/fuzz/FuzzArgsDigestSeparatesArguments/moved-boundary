@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("[\"ab\",\"c\"]")
+[]byte("[\"a\",\"bc\"]")

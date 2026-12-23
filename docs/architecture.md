@@ -233,6 +233,88 @@ position as `{segment, lines_sent}` in `<path>.state`, deletes a segment once
 every line in it is acknowledged, and migrates the older `<path>.offset` line
 count on first run. Flushes stay idempotent: the catalog dedupes on `span_id`.
 
+### One queue, one installation
+
+Queued records do not name their installation, and the control plane files
+them under the one that sends them. `<path>.owner` therefore names the
+installation the queue belongs to. The collector asks the control plane which
+installation its credential belongs to before the first send, and compares:
+
+- **Same installation**, also with a new key: it sends as usual.
+- **Another installation:** it moves the whole queue to
+  `<path>.set-aside/<time>-<installation>/` and starts an empty one. The
+  runtime neither sends nor deletes that folder. One warning, `audit queue of another
+  installation set aside`, gives its path, the number of unsent records and the
+  size of everything set aside so far. Later starts log that size once. It does
+  not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, so remove folders you no longer
+  need yourself.
+- **Not known yet:** it sends nothing, also not at shutdown. Each attempt logs
+  an error that says so and how much is waiting.
+
+A queue without an owner file comes from an older release, or from hooks that
+ran before the first start. It belongs to the installation named in
+`policy/state.json`, or to the current one if that file names none. If the
+owner file is damaged, the runtime does not guess: it sets the queue aside
+under `unknown-installation`.
+
+Limits when a state directory changes installation:
+
+- **Kept but not sent:** records written after the credential changed and before
+  the control plane confirmed the new installation are set aside with the old
+  queue. So are records that an older release queued for the new installation
+  if you went back to it in between.
+- **Your own records set aside at an upgrade:** if the current installation
+  never synced a policy, `policy/state.json` can still name an earlier one, and
+  the queue goes to that one. This happens at most once. See
+  [Send set-aside records after all](#send-set-aside-records-after-all).
+- **Filed under the new installation:** the queue of an older release, if the
+  old installation never synced a policy, or if the older release had already
+  synced the new installation's policy.
+- **The installation changes behind an unchanged token** while the runtime
+  runs, for example behind a credential placeholder. `serve` asks again at each
+  policy refresh (every 30 to 300 seconds), `runtime heartbeat` and
+  `kei-proxy collector --poll` before each send. Records sent between the
+  change and that answer are filed under the new installation. If whoami fails,
+  the last answer holds.
+
+Do not let processes with different installations share one queue: each would
+set the other's records aside.
+
+#### Send set-aside records after all
+
+Do this only if the records belong to the current installation, for example
+after a damaged owner file. The control plane files them under the
+installation that sends them, and that cannot be undone.
+
+1. Stop `kei-proxy serve`, `kei-proxy runtime heartbeat` and
+   `kei-proxy collector --poll`. Hooks may go on.
+2. Check that the folder and the queue together stay well below
+   `KEI_PROXY_AUDIT_MAX_BYTES`, or raise it for the hooks and the runtime.
+   Above the limit, the oldest records are deleted.
+3. Set `QUEUE` to the queue's path and `FOLDER` to the path in the warning, and
+   run the commands below. They move the segments back without overwriting one,
+   and bring the old send position back unless the new queue has one in use.
+
+<!-- set-aside-recovery -->
+```sh
+name=$(basename "$QUEUE")
+for segment in "$FOLDER/$name".[0-9]*; do
+  target="$(dirname "$QUEUE")/$(basename "$segment")"
+  if [ -e "$target" ]; then echo "number in use, not moved: $segment"; else mv "$segment" "$target"; fi
+done
+if [ -f "$FOLDER/$name.state" ] && ! grep -q '"segment":[1-9]' "$QUEUE.state" 2>/dev/null; then
+  cp "$FOLDER/$name.state" "$QUEUE.state"
+fi
+```
+
+4. Start the runtime again. It sends the old records first. When `$QUEUE.*`
+   has no old segments left, delete the folder.
+
+The segments keep their numbers. A new queue goes on counting where the old one
+stopped, so the numbers do not clash. If the new queue is itself partly sent,
+the old position is left out. Records that were already sent from the first
+segment of either queue are then sent a second time; none is skipped.
+
 ### Harness tool audit
 
 `kei-proxy hook <claude|codex|opencode> --harness <agent-id>` records each
@@ -518,6 +600,19 @@ process refreshes policy and ships audit for a state directory:
   `runtime_state_dir_unavailable` and exits `1`, instead of serving without an
   identity. Stop the heartbeat process.
 
+The process that owns the state directory also cleans it, at start and every
+hour. It removes only temp files older than one hour that a killed process left
+(`claude-decisions.tmp-*`, `active-skills.tmp-*`, `.sessions.json.*`,
+`.harness-resync-*`, `policy/.policy-state-*`) and `nudge/` files older than 24
+hours, which limit how often the sign-in notice is shown. It never follows
+links, and it leaves the `audit/` folder, lock files and every file it does not
+know. When it removed something, or could not, it logs one
+`runtime_state_cleaned` line with the counts.
+
+A state directory that is itself a symbolic link is not cleaned. The process
+logs one `runtime_state_not_cleaned` warning at start; set
+`KEI_RUNTIME_STATE_DIR` to the real directory to have it cleaned.
+
 `kei-proxy runtime heartbeat` remains for runtimes that do not run the
 authorize socket (for example a harness that only calls the one-shot CLI).
 
@@ -559,6 +654,51 @@ Agentware `RuntimeLink`:
 Without `--output jsonl` the legacy contract is unchanged: one identity line on
 stdout, the v1 body `{"runtime_version": ...}`, and exit `1` on a failure that
 a retry cannot clear.
+
+## Log files
+
+kei-proxy logs to stderr, and whatever started it decides where that goes:
+journald, a container log, or a file named by launchd. launchd never shortens
+its file. To let kei-proxy keep its own log small, set `KEI_LOG_FILE` to an
+absolute path. A `~` is not expanded.
+
+| | |
+| --- | --- |
+| Commands that use it | `serve`, `runtime heartbeat` and `collector --poll`. All others, hooks included, stay on stderr |
+| Files | `<path>`, then `<path>.1` and `<path>.2`, the oldest. Each holds at most 5 MiB, so 15 MiB per process. A single longer line is kept whole |
+| Mode | `0600`, also for a file that was there before. A missing folder is created with `0700` |
+| Not set | Nothing changes: everything goes to stderr |
+
+- **One process per file.** The process holds a lock on `<path>.lock`. A second
+  one with the same path logs `kei_log_file_unavailable` and stays on stderr, so
+  give `serve` and `runtime heartbeat` different paths. Do not use a hard link to
+  another process's log: kei-proxy does not notice that both are one file.
+- **The file cannot be used** at start: the folder is read-only, the path is a
+  link or not absolute, it ends in `.1`, `.2` or `.lock`, which are the files
+  beside a log, or stderr or stdout already goes to that file. kei-proxy logs
+  `kei_log_file_unavailable` with the reason and runs on stderr.
+- **The file cannot be written later,** for example on a full disk. That line
+  and the next ones go to stderr, after one `kei_log_file_unavailable` warning.
+  kei-proxy tries the file again after a minute.
+- **The file is deleted or renamed by something else.** kei-proxy notices within
+  a minute of logging and starts a new one. Lines written in between go to the old
+  file, so they are lost if it was deleted. To make space, stop kei-proxy first or
+  delete only `<path>.1` and `<path>.2`.
+- **Still on stderr:** a crash report, and what the command says when it cannot
+  start as asked: `--help`, a wrong argument, or, for `runtime heartbeat` and
+  `collector --poll`, a missing or invalid token or control plane URL. When
+  `serve` ends with an error, for example because of a bad
+  `KEI_PROXY_LISTEN_ADDR`, that error is on stderr and in the file. `serve` runs
+  on without a valid token, and its warnings about that are only in the file.
+  Output on stdout never moves. Keep sending stderr and stdout somewhere.
+- **At the end** the command waits as long as lines still reach the file, so a
+  slow disk costs time but no lines. A service manager may kill it first:
+  launchd waits 20 seconds by default. If the disk hangs completely, the command
+  can stay until it is killed, as it does when stderr goes to a disk that hangs.
+
+The lock file is empty and stays after kei-proxy stops. Do not delete it while
+kei-proxy runs: a second process could then use the same log. The state cleaner
+does not touch log files.
 
 ## Releases
 

@@ -277,7 +277,7 @@ func customerMetadataReceiver(t *testing.T, inspect func(context.Context)) (stri
 		inspect(ctx)
 		return handler(ctx, req)
 	}))
-	collectlogs.RegisterLogsServiceServer(server, &logReceiver{state: &otlpReceiver{}})
+	collectlogs.RegisterLogsServiceServer(server, &logReceiver{state: &otlpReceiver{t: t}})
 	go server.Serve(listener)
 	return "http://" + listener.Addr().String(), server.Stop
 }

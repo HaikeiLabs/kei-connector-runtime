@@ -33,18 +33,34 @@ func (c *CanonicalIDs) add(more CanonicalIDs) {
 // stamped after this flush carry them (I6). Sessions go first, so a run is
 // found under its session's canonical ID. A pair that breaks the §1 wire
 // rule is skipped. A nil stamper, or one without a resolver, adopts nothing.
+//
+// Use it for answers to harness_tool records, which always name their harness
+// session. Answers to decision records go to adoptSDK.
 func (s *TraceStamper) adopt(ids CanonicalIDs) {
-	if s == nil || s.sessions == nil || len(ids.Sessions)+len(ids.Runs) == 0 {
+	if s == nil || s.sessions == nil {
 		return
 	}
+	adoptWith(ids, s.sessions.AdoptSession, s.sessions.AdoptRun)
+}
+
+// adoptSDK is adopt for answers to decision records. They are stamped by
+// token alone and name no harness session, so their answers never move one.
+func (s *TraceStamper) adoptSDK(ids CanonicalIDs) {
+	if s == nil || s.sessions == nil {
+		return
+	}
+	adoptWith(ids, s.sessions.AdoptSDKSession, s.sessions.AdoptSDKRun)
+}
+
+func adoptWith(ids CanonicalIDs, session, run func(submitted, canonical uuid.UUID) bool) {
 	for _, p := range ids.Sessions {
 		if submitted, canonical, ok := parseCanonical(p); ok {
-			s.sessions.AdoptSession(submitted, canonical)
+			session(submitted, canonical)
 		}
 	}
 	for _, p := range ids.Runs {
 		if submitted, canonical, ok := parseCanonical(p); ok {
-			s.sessions.AdoptRun(submitted, canonical)
+			run(submitted, canonical)
 		}
 	}
 }
