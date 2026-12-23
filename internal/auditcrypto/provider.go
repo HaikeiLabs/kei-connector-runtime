@@ -72,7 +72,8 @@ func NewProvider(baseURL, token string) *Provider {
 }
 
 // SetEscrowEnabled controls whether escrow-kind recipients are included in
-// encryption (default off). This is plumbing only; escrow is opt-in.
+// encryption (default off). This is plumbing only; escrow is opt-in, and only
+// ever beside a customer recipient.
 func (p *Provider) SetEscrowEnabled(enabled bool) { p.escrowEnabled = enabled }
 
 // Digest computes a keyed HMAC-SHA256 digest of canonicalJSON using the
@@ -101,7 +102,8 @@ func (p *Provider) Digest(canonicalJSON []byte) (digest, keyID string) {
 // Encrypt encrypts canonicalJSON to all active (customer + optionally escrow)
 // recipients using age multi-recipient X25519 encryption. Returns the
 // base64-encoded age-armored ciphertext and the list of recipient key IDs.
-// If no recipients are available, both values are empty (digest-only mode).
+// Without a customer recipient both values are empty (digest-only mode), whatever
+// escrow recipients there are.
 func (p *Provider) Encrypt(canonicalJSON []byte) (ciphertext string, keyIDs []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -123,12 +125,14 @@ func (p *Provider) EncryptCached(canonicalJSON []byte) (ciphertext string, keyID
 	}
 
 	active := make([]Recipient, 0, len(cached.recipients))
+	hasCustomer := false
 	for _, r := range cached.recipients {
 		if r.Kind == "customer" || (p.escrowEnabled && r.Kind == "escrow") {
 			active = append(active, r)
+			hasCustomer = hasCustomer || r.Kind == "customer"
 		}
 	}
-	if len(active) == 0 {
+	if !hasCustomer {
 		return "", nil
 	}
 

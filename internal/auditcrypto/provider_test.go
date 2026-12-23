@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,6 +79,48 @@ func TestEncryptWithNoCustomerRecipientsReturnsEmpty(t *testing.T) {
 	ciphertext, keyIDs := p.Encrypt([]byte(`{"a":1}`))
 	if ciphertext != "" || keyIDs != nil {
 		t.Fatalf("expected empty when no customer recipients, got ciphertext=%q keyIDs=%v", ciphertext, keyIDs)
+	}
+}
+
+// An escrow key is a recovery copy beside a customer key, never a reader on its
+// own.
+func TestEncryptNeedsACustomerKey(t *testing.T) {
+	customer := Recipient{KeyID: "customer-1", PublicKey: newTestIdentity(t).Recipient().String(), Kind: "customer"}
+	unusable := Recipient{KeyID: "customer-2", PublicKey: "age1not-valid", Kind: "customer"}
+	unknown := Recipient{KeyID: "other-1", PublicKey: newTestIdentity(t).Recipient().String(), Kind: "other"}
+	escrow := Recipient{KeyID: "escrow-1", PublicKey: newTestIdentity(t).Recipient().String(), Kind: "escrow"}
+	escrow2 := Recipient{KeyID: "escrow-2", PublicKey: newTestIdentity(t).Recipient().String(), Kind: "escrow"}
+	tests := []struct {
+		name       string
+		escrowOn   bool
+		recipients []Recipient
+		want       []string
+	}{
+		{"no key", true, nil, nil},
+		{"escrow key only", true, []Recipient{escrow}, nil},
+		{"two escrow keys", true, []Recipient{escrow, escrow2}, nil},
+		{"escrow key and a key of unknown kind", true, []Recipient{unknown, escrow}, nil},
+		{"escrow key and an unusable customer key", true, []Recipient{escrow, unusable}, nil},
+		{"customer and escrow key", true, []Recipient{escrow, customer}, []string{"escrow-1", "customer-1"}},
+		{"customer key", true, []Recipient{customer}, []string{"customer-1"}},
+		{"customer and escrow key, escrow off", false, []Recipient{escrow, customer}, []string{"customer-1"}},
+		{"escrow key only, escrow off", false, []Recipient{escrow}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServer(t, make([]byte, 32), "dk-1", tt.recipients)
+			defer srv.Close()
+			p := NewProvider(srv.URL, "test-token")
+			p.SetEscrowEnabled(tt.escrowOn)
+
+			ciphertext, keyIDs := p.Encrypt([]byte(`{"a":1}`))
+			if !slices.Equal(keyIDs, tt.want) || (ciphertext != "") != (len(tt.want) > 0) {
+				t.Errorf("encrypted to %v (ciphertext %v), want %v", keyIDs, ciphertext != "", tt.want)
+			}
+			if digest, keyID := p.Digest([]byte(`{"a":1}`)); !strings.HasPrefix(digest, "hmac-sha256:") || keyID != "dk-1" {
+				t.Errorf("digest %q with key %q, want the keyed digest in every case", digest, keyID)
+			}
+		})
 	}
 }
 
