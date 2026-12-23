@@ -46,6 +46,8 @@ jobs:
 
       - name: Arguments appear only encrypted
         if: ${{ !cancelled() }}
+        env:
+          KEI_FORMAL_ALL_TOOLS: "1"
         run: go test . -run '^(TestArgumentsAppearOnlyEncrypted|TestConnectorPlanArgumentsAreNotRecorded)$' -count 10 -timeout 12m
 
       - name: Show the failing inputs

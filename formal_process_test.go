@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -42,11 +43,24 @@ func newProxyProcess(t *testing.T, binary, controlPlaneURL, stateDir, socketPath
 	}, env...)}
 }
 
+var formalBinary struct {
+	once sync.Once
+	path string
+}
+
+// formalProxyBinary builds kei-proxy once for all formal tests, in the
+// directory that TestMain removes at the end.
 func formalProxyBinary(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kei-proxy")
-	buildKeiProxy(t, path, "netgo")
-	return path
+	formalBinary.once.Do(func() {
+		path := filepath.Join(filepath.Dir(os.Getenv("KEI_RUNTIME_STATE_DIR")), "kei-proxy-formal")
+		buildKeiProxy(t, path, "netgo")
+		formalBinary.path = path
+	})
+	if formalBinary.path == "" {
+		t.Fatal("kei-proxy did not build")
+	}
+	return formalBinary.path
 }
 
 func (p proxyProcess) with(env ...string) proxyProcess {

@@ -46,7 +46,9 @@ import (
 // The first word of a shell command is recorded on purpose (argv0), and so is
 // the name of a skill. The generator never puts the canary there.
 //
-// Set KEI_FORMAL_SEED to repeat a run; a failure prints its seed.
+// Every run covers all harnesses and phases with a random choice of tools.
+// KEI_FORMAL_ALL_TOOLS=1 runs every tool in each, as the nightly job does. Set
+// KEI_FORMAL_SEED to repeat a run; a failure prints its seed.
 
 func formalSeed(t *testing.T) uint64 {
 	t.Helper()
@@ -280,8 +282,8 @@ type recordingPlane struct {
 	recipients []auditcrypto.Recipient
 	// refuse answers the flush routes with this status and the request itself.
 	refuse int
-	// brief runs two kinds of tool instead of all.
-	brief bool
+	// tools is how many kinds of tool to run, chosen at random; 0 is all.
+	tools int
 
 	mu      sync.Mutex
 	records []map[string]any
@@ -407,18 +409,21 @@ func TestArgumentsAppearOnlyEncrypted(t *testing.T) {
 		name       string
 		recipients []auditcrypto.Recipient
 		refuse     int
+		tools      int
 	}{
-		{"customer key", customer, 0},
-		{"no key", nil, 0},
-		{"unusable key", []auditcrypto.Recipient{{KeyID: "customer-1", PublicKey: "not-a-key", Kind: "customer"}}, 0},
-		{"records refused", customer, http.StatusBadRequest},
-		{"control plane down", customer, http.StatusServiceUnavailable},
+		{"customer key", customer, 0, 2},
+		{"no key", nil, 0, 1},
+		{"unusable key", []auditcrypto.Recipient{{KeyID: "customer-1", PublicKey: "not-a-key", Kind: "customer"}}, 0, 1},
+		{"records refused", customer, http.StatusBadRequest, 1},
+		{"control plane down", customer, http.StatusServiceUnavailable, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			seed := seed + uint64(i)
-			g, seen := newArgsGenerator(seed), newEvidence()
-			plane := &recordingPlane{evidence: seen, recipients: tc.recipients, refuse: tc.refuse, brief: i > 1}
+			g, seen := newArgsGenerator(seed+uint64(i)), newEvidence()
+			plane := &recordingPlane{evidence: seen, recipients: tc.recipients, refuse: tc.refuse, tools: tc.tools}
+			if os.Getenv("KEI_FORMAL_ALL_TOOLS") != "" {
+				plane.tools = 0
+			}
 			runGeneratedCalls(t, binary, g, seen, plane)
 			for _, leak := range seen.leaks(g.canary) {
 				t.Errorf("seed %d: %s", seed, leak)
@@ -466,9 +471,9 @@ func runGeneratedCalls(t *testing.T, binary string, g *argsGenerator, seen *evid
 
 	stop := process.with("KEI_RUNTIME_SOCKET_PATH="+socketPath).serve(t, socketPath)
 	calls := g.calls()
-	if plane.brief {
+	if plane.tools > 0 {
 		g.r.Shuffle(len(calls), func(i, j int) { calls[i], calls[j] = calls[j], calls[i] })
-		calls = calls[:2]
+		calls = calls[:plane.tools]
 	}
 	for _, run := range g.hookRuns(calls) {
 		do(process, run.stdin, "hook", run.kind, "--harness", "agent-1", "--session", "ks_test")

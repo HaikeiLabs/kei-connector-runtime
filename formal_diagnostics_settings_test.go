@@ -113,25 +113,37 @@ func TestDiagnosticsTableIsComplete(t *testing.T) {
 	}
 }
 
-// TestDiagnosticsFollowTheSettings runs all 72 cells against real processes:
-// for each row and daemon setting one daemon, and for each hook setting one
-// hook that reports a finished tool call.
+// TestDiagnosticsFollowTheSettings compares all 72 cells with what real
+// processes send. The admin settings reach the runtime as one flag, so it can
+// tell only six daemons apart: two answers times three opt-out settings. Each
+// runs once, with one hook for each hook setting that reports a finished call.
 func TestDiagnosticsFollowTheSettings(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs kei-proxy")
 	}
 	binary := formalProxyBinary(t)
+	var sent [2][3][3]bool // by the control plane's answer, daemon, hook
+	t.Run("processes", func(t *testing.T) {
+		for answer := range sent {
+			for d, setting := range localSettings {
+				t.Run(fmt.Sprintf("covered=%v daemon=%s", answer == 1, setting.name), func(t *testing.T) {
+					t.Parallel()
+					sent[answer][d] = sendsDiagnostics(t, binary, answer == 1, setting.env)
+				})
+			}
+		}
+	})
+	if t.Failed() {
+		return
+	}
 	for _, row := range diagnosticsTable {
-		t.Run(row.String(), func(t *testing.T) {
-			t.Parallel()
-			var sent [3][3]bool
-			for d := range localSettings {
-				sent[d] = sendsDiagnostics(t, binary, row.adminCovers, localSettings[d].env)
-			}
-			for _, problem := range diagnosticsMismatches(row, func(d, h int) bool { return sent[d][h] }) {
-				t.Error(problem)
-			}
-		})
+		answer := 0
+		if row.adminCovers {
+			answer = 1
+		}
+		for _, problem := range diagnosticsMismatches(row, func(d, h int) bool { return sent[answer][d][h] }) {
+			t.Error(problem)
+		}
 	}
 }
 
@@ -184,7 +196,7 @@ func sendsDiagnostics(t *testing.T, binary string, adminCovers bool, daemonEnv [
 		// The hook gives the daemon 100ms and then drops the event, so on a
 		// slow machine try again. One that opted out never reports.
 		received := telemetryStatus(socketPath).RecordsReceived
-		for try := 0; try < 5 && telemetryStatus(socketPath).RecordsReceived == received; try++ {
+		for try := 0; try < 3 && telemetryStatus(socketPath).RecordsReceived == received; try++ {
 			code, _, stderr := process.with(setting.env...).run(t,
 				`{"hook_event_name":"PostToolUse","session_id":"s-1","tool_use_id":"u-1","tool_name":"Read","tool_input":{}}`, "hook", "claude")
 			if code != 0 || stderr != "" {
