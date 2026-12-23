@@ -75,6 +75,25 @@ func NewOpenCodeSource(locator Locator, sessionID string) (Source, error) {
 	return NewSource("opencode", SourceConfig{Locator: locator, SessionID: sessionID})
 }
 
+// NewPiSource creates a source for the exact Pi session file reported by a
+// session already observed by Kei. It does not search for Pi sessions.
+func NewPiSource(sessionFilePath, sessionID string) (Source, error) {
+	if !filepath.IsAbs(sessionFilePath) {
+		return nil, errors.New("Pi transcript source requires an absolute session file path")
+	}
+	return NewSource("pi", SourceConfig{Locator: piFileLocator{path: sessionFilePath}, SessionID: sessionID})
+}
+
+type piFileLocator struct{ path string }
+
+func (piFileLocator) Kind() string { return "pi" }
+func (l piFileLocator) Locate(_ context.Context, sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", errors.New("Pi transcript source requires a known session ID")
+	}
+	return l.path, nil
+}
+
 // NewSource returns an adapter for a supported public transcript locator.
 func NewSource(kind string, config SourceConfig) (Source, error) {
 	if config.Locator == nil {
@@ -87,7 +106,7 @@ func NewSource(kind string, config SourceConfig) (Source, error) {
 		return nil, errors.New("transcript source requires a known session ID")
 	}
 	switch kind {
-	case "claude", "codex":
+	case "claude", "codex", "pi":
 		return fileSource{kind: kind, config: config}, nil
 	case "opencode":
 		return openCodeSource{config: config}, nil
