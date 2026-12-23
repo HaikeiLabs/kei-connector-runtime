@@ -396,9 +396,9 @@ type fakeCredentialClient struct {
 	records []json.RawMessage
 }
 
-func (f *fakeCredentialClient) FlushCredential(ctx context.Context, records []json.RawMessage) (int, error) {
+func (f *fakeCredentialClient) FlushCredential(ctx context.Context, records []json.RawMessage) (CredentialFlushResult, error) {
 	f.records = append(f.records, records...)
-	return len(records), nil
+	return CredentialFlushResult{Stored: len(records)}, nil
 }
 
 type mixedLifecycleClient struct {

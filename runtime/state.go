@@ -16,6 +16,8 @@ type collectorState struct {
 	// DecisionQuarantined totals the decision records dropped because the
 	// catalog will never accept them, by reason code.
 	DecisionQuarantined map[string]int64 `json:"decision_quarantined,omitempty"`
+	// Unsent totals the records kept in <queue>.unsent, by reason code.
+	Unsent map[string]int64 `json:"unsent,omitempty"`
 }
 
 func readCollectorState(path string) (*collectorState, error) {

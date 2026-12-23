@@ -308,7 +308,7 @@ func TestHarnessAuditFlushThrottleIsRetryable(t *testing.T) {
 	if delay, ok := lifecycleRetryDelay(err); !ok || delay != 7*time.Second {
 		t.Fatalf("retry delay = %v ok=%v err=%v", delay, ok, err)
 	}
-	var httpErr *harnessAuditFlushHTTPError
+	var httpErr *decisionFlushHTTPError
 	if !errors.As(err, &httpErr) || httpErr.statusCode != http.StatusTooManyRequests {
 		t.Fatalf("err = %v", err)
 	}

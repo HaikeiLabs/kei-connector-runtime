@@ -252,7 +252,7 @@ func (r *HarnessToolFlushResult) quarantine(reason string, n int) {
 }
 
 type CredentialFlushClient interface {
-	FlushCredential(ctx context.Context, records []json.RawMessage) (int, error)
+	FlushCredential(ctx context.Context, records []json.RawMessage) (CredentialFlushResult, error)
 }
 
 type lifecycleFlushClient struct {
@@ -286,10 +286,6 @@ func lifecycleRetryDelay(err error) (time.Duration, bool) {
 	var harnessErr *harnessToolFlushHTTPError
 	if errors.As(err, &harnessErr) {
 		return throttleDelay(harnessErr.statusCode, harnessErr.retryAfter)
-	}
-	var auditErr *harnessAuditFlushHTTPError
-	if errors.As(err, &auditErr) {
-		return throttleDelay(auditErr.statusCode, auditErr.retryAfter)
 	}
 	var decisionErr *decisionFlushHTTPError
 	if errors.As(err, &decisionErr) {
@@ -911,6 +907,10 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		if err != nil {
 			return err
 		}
+		if err := c.keepUnsent(skipped.unsent, st); err != nil {
+			return err
+		}
+		skipped.unsent = nil
 		st.Segment, st.LinesSent = seg.seq, lineNo
 		skipped.moveQuarantined(st)
 		batch = batch[:0]
@@ -963,6 +963,8 @@ type skippedRecords struct {
 	// decisionQuarantined holds decision records dropped since the collector
 	// state was last written, by reason code.
 	decisionQuarantined map[string]int
+	// unsent holds the current batch's records to keep on disk.
+	unsent []UnsentRecord
 }
 
 func (s *skippedRecords) addQuarantined(counts map[string]int) {
@@ -1086,12 +1088,13 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 			return len(b.decisions), err
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		skipped.unsent = append(skipped.unsent, res.Unsent...)
 		c.trace.adopt(res.Canonical)
 	}
 	credentialShipped := c.CredentialClient != nil
 	if len(b.credential) > 0 && c.CredentialClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.credential})
-		n, err := c.CredentialClient.FlushCredential(ctx, b.credential)
+		res, err := c.CredentialClient.FlushCredential(ctx, b.credential)
 		switch {
 		case errors.Is(err, ErrCredentialRouteUnavailable):
 			// An older catalog without the route: drop the records as when
@@ -1100,7 +1103,8 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		case err != nil:
 			return len(b.decisions), err
 		default:
-			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", n, "payload_bytes", len(payload))
+			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", res.Stored, "payload_bytes", len(payload))
+			skipped.unsent = append(skipped.unsent, res.Unsent...)
 		}
 	}
 	skipped.add(b, c.LifecycleClient != nil, c.HarnessToolClient != nil || c.HarnessAuditClient != nil, credentialShipped)
