@@ -457,15 +457,6 @@ func int64KeyValue(key string, value int64) *commonpb.KeyValue {
 	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: value}}}
 }
 
-func ValidFirstPartyHarness(h Harness) bool {
-	switch h {
-	case HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi:
-		return true
-	default:
-		return false
-	}
-}
-
 func (e *FirstPartyExporter) run() {
 	defer close(e.done)
 	for {
