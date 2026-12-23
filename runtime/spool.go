@@ -44,7 +44,6 @@ type spoolLoss struct {
 	HarnessToolRefused int64 `json:"harness_tool_refused"`
 	CredentialRefused  int64 `json:"credential_refused"`
 	OversizeRefused    int64 `json:"oversize_refused"`
-	CutRecords         int64 `json:"cut_records"`
 }
 
 type spoolMeta struct {
@@ -170,7 +169,7 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 	if err != nil {
 		return err
 	}
-	activeSize, err := s.endCutLine(&meta)
+	activeSize, err := s.endCutLine()
 	if err != nil {
 		return err
 	}
@@ -245,10 +244,9 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 
 // endCutLine returns the size of the active file. A write that stopped part way,
 // for example on a full disk, left a last line without its newline: endCutLine
-// ends it, so that the next record gets a line of its own. If the record on it
-// is not whole, it is lost. It is counted first, so that a crash here can only
-// count it twice.
-func (s *AuditSpool) endCutLine(meta *spoolMeta) (int64, error) {
+// ends it, so that the next record gets a line of its own. The collector reports
+// the line if the record on it is not whole.
+func (s *AuditSpool) endCutLine() (int64, error) {
 	size, err := fileSize(s.path)
 	if err != nil || size == 0 {
 		return 0, err
@@ -264,16 +262,6 @@ func (s *AuditSpool) endCutLine(meta *spoolMeta) (int64, error) {
 	}
 	if last[0] == '\n' {
 		return size, nil
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return 0, err
-	}
-	if !json.Valid(data[bytes.LastIndexByte(data, '\n')+1:]) {
-		meta.Loss.CutRecords++
-		if err := s.writeMeta(*meta); err != nil {
-			return 0, err
-		}
 	}
 	if _, err := f.Write([]byte{'\n'}); err != nil {
 		return 0, err
@@ -324,7 +312,7 @@ func (s *AuditSpool) sealActiveLocked(meta *spoolMeta, floorSeq uint64) (uint64,
 	if meta.NextSeq < floorSeq {
 		meta.NextSeq = floorSeq
 	}
-	activeSize, err := s.endCutLine(meta)
+	activeSize, err := s.endCutLine()
 	if err != nil || activeSize == 0 {
 		return 0, err
 	}

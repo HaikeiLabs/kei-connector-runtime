@@ -1,9 +1,7 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,19 +9,21 @@ import (
 )
 
 // TestCutLineCostsOneRecord: a write that stopped part way, for example on a
-// full disk, must not damage the record after it.
+// full disk, must not damage the record after it. What was written of it is
+// kept, without the session token.
 func TestCutLineCostsOneRecord(t *testing.T) {
-	r2 := string(decisionRecord(t, "r2", 60))
+	r2 := string(sizedRecord(t, `"span_id":"r2","decision":"allow","session_id":"ks_secret"`, 100))
 	for name, tc := range map[string]struct {
-		cut   string
-		next  int // size of the record after it, 0 for none
-		sent  string
-		count int64
+		cut  string
+		next int // size of the record after it, 0 for none
+		sent string
+		kept string // the record in .unsent
 	}{
-		"half a record":               {r2[:30], 60, "r1,r3", 1},
-		"half a record, then rotates": {r2[:30], 200, "r1,r3", 1},
-		"half a record, then nothing": {r2[:30], 0, "r1", 1},
-		"only the newline is missing": {r2, 60, "r1,r2,r3", 0},
+		"half a record":               {r2[:90], 60, "r1,r3", `span_id`},
+		"half a record, then rotates": {r2[:90], 200, "r1,r3", `span_id`},
+		"half a record, then nothing": {r2[:90], 0, "r1", `span_id`},
+		"cut in the session token":    {r2[:strings.Index(r2, "ks_secret")+5], 60, "r1,r3", `span_id`},
+		"only the newline is missing": {r2, 60, "r1,r2,r3", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -43,21 +43,29 @@ func TestCutLineCostsOneRecord(t *testing.T) {
 				mustAppend(t, s, decisionRecord(t, "r3", tc.next))
 			}
 
-			var logs bytes.Buffer
 			client := &failAfterFlushClient{okBatches: -1}
-			c := NewCollector(path, client, 10)
-			c.logger = slog.New(slog.NewJSONHandler(&logs, nil))
-			if _, err := c.Run(context.Background()); err != nil {
+			if _, err := NewCollector(path, client, 10).Run(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if got := strings.Join(client.spans(), ","); got != tc.sent {
 				t.Errorf("sent %s, want %s", got, tc.sent)
 			}
-			if got := lossCount(t, s, "cut_records"); got != tc.count {
-				t.Errorf("cut_records = %d, want %d", got, tc.count)
+			data, err := os.ReadFile(path + unsentSuffix)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
 			}
-			if logged := strings.Contains(logs.String(), "only partly written"); logged != (tc.count > 0) {
-				t.Errorf("logged the lost record: %t\n%s", logged, logs.String())
+			kept, want := string(data), 1
+			if tc.kept == "" {
+				want = 0
+			}
+			if strings.Count(kept, "\n") != want || strings.Count(kept, `"reason":"unreadable"`) != want || !strings.Contains(kept, tc.kept) {
+				t.Errorf("kept %q, want %d record with %s", kept, want, tc.kept)
+			}
+			if strings.Contains(kept, "ks_") {
+				t.Errorf("kept a session token: %s", kept)
+			}
+			if st, err := readCollectorState(path + ".state"); err != nil || st.Unsent["unreadable"] != int64(want) {
+				t.Errorf("counted %v, %v, want %d unreadable", st.Unsent, err, want)
 			}
 		})
 	}
