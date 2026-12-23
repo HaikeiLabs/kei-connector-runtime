@@ -31,6 +31,11 @@ const (
 	// parent process ID. Such a session cannot be resumed, so it is never
 	// persisted.
 	SourcePIDFallback = "pid_fallback"
+	// SourceParent: a trace session known only by its ID — the parent
+	// session a spawned harness's records join. It was minted elsewhere, so
+	// the Resolver holds no key for it and nothing can resolve to it by
+	// mistake; it is persisted so a restart keeps the runs.
+	SourceParent = "parent"
 )
 
 // kindCustom is the harness kind reported for ks-only sessions (ADR-054 D8):
@@ -61,7 +66,8 @@ type Session struct {
 	// ks-only session reports kind "custom" and "ks:" + hex(sha256(token)[:16]).
 	Kind             string
 	HarnessSessionID string
-	// Source is one of SourceHarness, SourceKS or SourcePIDFallback.
+	// Source is one of SourceHarness, SourceKS, SourcePIDFallback or
+	// SourceParent.
 	Source string
 }
 
@@ -237,6 +243,53 @@ func (r *Resolver) runID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bo
 	id := newV7()
 	e.runs[runKey] = id
 	return id, e.session.Source != SourcePIDFallback, nil
+}
+
+// SpawnedRunID returns the agent run ID for runKey in the parent trace
+// session's map, minting a UUIDv7 the first time the pair is seen. It is
+// RunID for a spawned harness's records, which join their parent's trace
+// session instead of one of their own.
+//
+// When the Resolver does not hold the parent session (never resolved in this
+// process, or expired), a bare entry is minted for the ID alone: SourceParent,
+// no harness or ks key, persisted like every other session and subject to the
+// same TTL and limit. The Resolver never re-mints a known parent ID.
+func (r *Resolver) SpawnedRunID(parentTraceSession uuid.UUID, runKey string) (uuid.UUID, error) {
+	if runKey == "" {
+		return uuid.Nil, ErrNoRunKey
+	}
+	if parentTraceSession == uuid.Nil {
+		return uuid.Nil, ErrUnknownSession
+	}
+	id, changed, err := r.spawnedRunID(parentTraceSession, runKey)
+	if changed {
+		r.signal()
+	}
+	return id, err
+}
+
+func (r *Resolver) spawnedRunID(parentTraceSession uuid.UUID, runKey string) (uuid.UUID, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	e := r.live(parentTraceSession, now)
+	changed := false
+	if e == nil {
+		e = &entry{session: Session{TraceSessionID: parentTraceSession, Source: SourceParent}}
+		r.touch(e, now)
+		r.sessions[parentTraceSession] = e
+		changed = true
+	}
+	r.touch(e, now)
+	if id, ok := e.runs[runKey]; ok {
+		return id, false, nil
+	}
+	if e.runs == nil {
+		e.runs = make(map[string]uuid.UUID)
+	}
+	id := newV7()
+	e.runs[runKey] = id
+	return id, changed || e.session.Source != SourcePIDFallback, nil
 }
 
 // Lookup returns the trace session for req without minting one. It is the

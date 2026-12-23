@@ -234,7 +234,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	children.GoService(func(ctx context.Context) func() {
 		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
-			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features)))
+			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features, keiruntime.WithInstallationSource(func() string {
+				// A spawned harness joins its parent only when the parent ran
+				// on this installation (eng spec spawned-harness-subagent §6).
+				if id := identity.Load(); id != nil {
+					return id.ID
+				}
+				return ""
+			}))))
 	})
 	if sessions != nil {
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
