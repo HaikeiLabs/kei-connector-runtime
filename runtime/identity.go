@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
+	"github.com/google/uuid"
 )
 
 // RuntimeIdentity is the authoritative installation scope returned for a
@@ -230,12 +231,16 @@ func (c *runtimeClient) RegisterTranscriptSigningKey(ctx context.Context, token,
 	}
 	var result struct {
 		KeyID string `json:"key_id"`
+		State string `json:"state"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<10)).Decode(&result); err != nil {
 		return "", fmt.Errorf("decode transcript signing-key response: %w", err)
 	}
-	if result.KeyID == "" {
-		return "", errors.New("transcript signing-key response has no key_id")
+	if _, err := uuid.Parse(result.KeyID); err != nil {
+		return "", errors.New("transcript signing-key response has invalid key_id")
+	}
+	if result.State != "ACTIVE" {
+		return "", errors.New("transcript signing-key response is not active")
 	}
 	return result.KeyID, nil
 }

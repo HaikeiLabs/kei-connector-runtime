@@ -161,11 +161,30 @@ func TestRegisterTranscriptSigningKeyHTTPContractDoesNotSendPrivateMaterial(t *t
 		received = true
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = io.WriteString(w, `{"key_id":"catalog-key-1","state":"ACTIVE"}`)
+		_, _ = io.WriteString(w, `{"key_id":"7d21ea4e-b9b4-4fb8-b19b-197474d9f7cc","state":"ACTIVE"}`)
 	}))
 	defer server.Close()
 	keyID, err := NewRuntimeClient(server.URL, time.Second).RegisterTranscriptSigningKey(context.Background(), "runtime-secret", "BASE64-PUBLIC")
-	if err != nil || keyID != "catalog-key-1" || !received {
+	if err != nil || keyID != "7d21ea4e-b9b4-4fb8-b19b-197474d9f7cc" || !received {
 		t.Fatalf("keyID=%q received=%v err=%v", keyID, received, err)
+	}
+}
+
+func TestRegisterTranscriptSigningKeyRejectsInvalidCatalogResponse(t *testing.T) {
+	for name, response := range map[string]string{
+		"invalid ID":    `{"key_id":"not-a-uuid","state":"ACTIVE"}`,
+		"inactive":      `{"key_id":"7d21ea4e-b9b4-4fb8-b19b-197474d9f7cc","state":"RETIRED"}`,
+		"missing state": `{"key_id":"7d21ea4e-b9b4-4fb8-b19b-197474d9f7cc"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, response)
+			}))
+			defer server.Close()
+			if _, err := NewRuntimeClient(server.URL, time.Second).RegisterTranscriptSigningKey(context.Background(), "runtime-secret", "BASE64-PUBLIC"); err == nil {
+				t.Fatal("invalid registration response unexpectedly accepted")
+			}
+		})
 	}
 }

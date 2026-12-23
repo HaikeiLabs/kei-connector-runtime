@@ -207,6 +207,30 @@ func TestTranscriptCaptureLeaseBoundAndEpochChangeInvalidatesInFlight(t *testing
 	}
 }
 
+func TestTranscriptCaptureFinalFenceRejectsSigningKeyLoss(t *testing.T) {
+	coordinator := NewTranscriptCaptureCoordinator(1)
+	available := true
+	coordinator.SetSigningKeyAvailability(func() bool { return available })
+	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCaptureEnabled, Epoch: 11, ExpiresAt: time.Now().Add(time.Minute)}, &transcriptCaptureTestBacklog{}); err != nil {
+		t.Fatal(err)
+	}
+	admission, err := coordinator.AdmitSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool := &transcriptCaptureTestSpool{}
+	redactor := transcriptCaptureTestRedactor(func(_ context.Context, in []byte) ([]byte, string, error) {
+		available = false
+		return in, "test-redactor-v1", nil
+	})
+	if err := coordinator.Capture(context.Background(), admission, []byte(`{}`), redactor, spool); !errors.Is(err, ErrTranscriptSigningKeyUnavailable) {
+		t.Fatalf("capture after signing-key loss = %v", err)
+	}
+	if len(spool.records) != 0 || coordinator.Snapshot().State != TranscriptCaptureUnknown || coordinator.SigningKeyUnavailableDrops() != 1 {
+		t.Fatalf("signing-key final fence: records=%d state=%q drops=%d", len(spool.records), coordinator.Snapshot().State, coordinator.SigningKeyUnavailableDrops())
+	}
+}
+
 func TestTranscriptCaptureConfigFailureFencesUnknown(t *testing.T) {
 	coordinator := NewTranscriptCaptureCoordinator(1)
 	var lifecycle []LifecycleEvent

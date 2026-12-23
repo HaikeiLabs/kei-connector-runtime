@@ -237,14 +237,19 @@ func (c *TranscriptCaptureCoordinator) Capture(ctx context.Context, admission Tr
 	if c.config.State != TranscriptCaptureEnabled || c.config.Epoch != leaseEpoch || !leaseExpiry.After(c.now()) || !c.config.ExpiresAt.After(c.now()) {
 		return ErrTranscriptCaptureStale
 	}
+	if c.SigningKeyAvailable != nil && !c.SigningKeyAvailable() {
+		c.signingKeyUnavailableDrops++
+		c.emitSigningKeyUnavailableLocked()
+		return ErrTranscriptSigningKeyUnavailable
+	}
 	return spool.AppendTranscriptCapture(ctx, record)
 }
 
 func (c *TranscriptCaptureCoordinator) emitSigningKeyUnavailableLocked() {
+	c.config = TranscriptCaptureConfig{State: TranscriptCaptureUnknown}
 	if c.AppendLifecycle == nil {
 		return
 	}
-	c.config = TranscriptCaptureConfig{State: TranscriptCaptureUnknown}
 	_ = c.AppendLifecycle(LifecycleEvent{
 		EventClass: EventClassLifecycle, SchemaVersion: 1,
 		EventType: "transcript_capture_signing_key_unavailable", Outcome: HeartbeatCatalogRejected,
