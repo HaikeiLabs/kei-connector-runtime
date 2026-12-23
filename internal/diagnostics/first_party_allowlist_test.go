@@ -35,6 +35,66 @@ func captureFirstPartyBodies(t *testing.T) (*FirstPartyExporter, func() []string
 	}
 }
 
+// decodeFirstPartyBatch parses one captured OTLP/JSON request body.
+func decodeFirstPartyBatch(t *testing.T, raw string) struct {
+	ResourceLogs []struct {
+		Resource struct {
+			Attributes []struct {
+				Key string `json:"key"`
+			} `json:"attributes"`
+		} `json:"resource"`
+		ScopeLogs []struct {
+			Scope struct {
+				Name string `json:"name"`
+			} `json:"scope"`
+			LogRecords []struct {
+				Body struct {
+					StringValue string `json:"stringValue"`
+				} `json:"body"`
+				SeverityText string `json:"severityText"`
+				Attributes   []struct {
+					Key   string `json:"key"`
+					Value struct {
+						StringValue string `json:"stringValue"`
+					} `json:"value"`
+				} `json:"attributes"`
+			} `json:"logRecords"`
+		} `json:"scopeLogs"`
+	} `json:"resourceLogs"`
+} {
+	t.Helper()
+	var wire struct {
+		ResourceLogs []struct {
+			Resource struct {
+				Attributes []struct {
+					Key string `json:"key"`
+				} `json:"attributes"`
+			} `json:"resource"`
+			ScopeLogs []struct {
+				Scope struct {
+					Name string `json:"name"`
+				} `json:"scope"`
+				LogRecords []struct {
+					Body struct {
+						StringValue string `json:"stringValue"`
+					} `json:"body"`
+					SeverityText string `json:"severityText"`
+					Attributes   []struct {
+						Key   string `json:"key"`
+						Value struct {
+							StringValue string `json:"stringValue"`
+						} `json:"value"`
+					} `json:"attributes"`
+				} `json:"logRecords"`
+			} `json:"scopeLogs"`
+		} `json:"resourceLogs"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		t.Fatalf("wire body does not parse: %v", err)
+	}
+	return wire
+}
+
 func readAllowlist(t *testing.T) (resource, record, events map[string]bool) {
 	t.Helper()
 	var allowlist struct {
@@ -92,9 +152,21 @@ func TestFirstPartyEmittedKeysAreAllowlisted(t *testing.T) {
 		t.Fatal("traced event was not queued")
 	}
 	e.sendBatch(context.Background(), <-e.queue)
+	// One decision and one check-error per harness exercise the policy event
+	// names and keys so the exact-set property covers them.
+	for _, harness := range []Harness{HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi} {
+		if !e.RecordDecisionLog(FirstPartyDecision{Harness: harness, ToolName: "shell", Decision: "deny", ReasonCode: "policy_deny", DenySource: "policy", SyntaxCode: "command_substitution"}) {
+			t.Fatalf("decision was not queued for %s", harness)
+		}
+		e.sendBatch(context.Background(), <-e.queue)
+		if !e.RecordPolicyCheckErrorLog(harness, "shell") {
+			t.Fatalf("check error was not queued for %s", harness)
+		}
+		e.sendBatch(context.Background(), <-e.queue)
+	}
 	sent := bodies()
-	if len(sent) != len(events)+1 {
-		t.Fatalf("sent %d batches for %d events", len(sent), len(events)+1)
+	if len(sent) != len(events)+1+8 {
+		t.Fatalf("sent %d batches for %d events", len(sent), len(events)+1+8)
 	}
 	emittedResource := map[string]bool{}
 	emittedRecord := map[string]bool{}

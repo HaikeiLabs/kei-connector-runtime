@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/pkg/denyhint"
+	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	collectlogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -190,6 +192,191 @@ func validFirstPartyOutcome(event ToolOutcome) bool {
 			return event.ErrorCode == ErrorExecutionFailed
 		}
 		return (event.Outcome == OutcomeSuccess || event.Outcome == OutcomeUnknown) && event.ErrorCode == ""
+	default:
+		return false
+	}
+}
+
+// ValidFirstPartyToolName reports whether a tool name is safe to ship as
+// kei.tool.name. Callers use it to omit a name rather than drop a record.
+func ValidFirstPartyToolName(tool string) bool {
+	return firstPartyToolName.MatchString(tool)
+}
+
+// FirstPartyDecision is the bounded decision projection a runtime may ship
+// about one authorize call. ReasonCode and DenySource are shipped only when
+// they are in the shared diagnostics vocabulary; runtime-only codes are
+// omitted, never translated. SyntaxCode ships only when the deny-hint catalog
+// knows it. Decisions carry no operation.outcome and no error fields, and a
+// permit ships none of the deny-only fields.
+type FirstPartyDecision struct {
+	Harness    Harness
+	ToolName   string
+	Decision   string // policybundle.DecisionPermit | deny | unmatched
+	ReasonCode string
+	DenySource string
+	SyntaxCode string
+}
+
+// FirstPartyDecisionRecorder accepts bounded decision projections and the
+// daemon's authorization-runtime check errors. Only the daemon implements it:
+// hooks never send decisions.
+type FirstPartyDecisionRecorder interface {
+	RecordDecisionLog(FirstPartyDecision) bool
+	RecordPolicyCheckErrorLog(harness Harness, toolName string) bool
+}
+
+// firstPartyPolicyReasonCodes is the shared bounded reason-code vocabulary the
+// diagnostics catalog accepts for policy.reason_code. Codes outside it — the
+// runtime-only ones — are omitted from the record.
+var firstPartyPolicyReasonCodes = map[string]bool{
+	"policy_deny": true, "no_matching_policy": true, "unsupported_shell_syntax": true,
+	"tool_not_registered": true, "tool_action_mismatch": true, "operation_plan_invalid": true,
+	"agent_not_assigned": true, "agent_not_bound_to_connector": true, "model_not_assigned": true,
+	"subject_resolution_unavailable": true, "subject_unlinked": true, "subject_pending": true,
+	"subject_revoked": true, "subject_cross_workspace": true, "subject_snapshot_stale": true,
+	"session_required": true, "session_not_found": true, "session_revalidation_required": true,
+	"policy_bundle_missing": true, "policy_bundle_expired": true, "policy_bundle_invalid": true,
+	"policy_bundle_unsupported": true, "installation_revoked": true, "startup_config_invalid": true,
+	"preflight_required": true, "owner_session_required": true, "access_grant_expired": true,
+}
+
+// firstPartyDenySources is the shared bounded deny-source vocabulary.
+var firstPartyDenySources = map[string]bool{
+	"policy": true, "identity": true, "registry": true, "runtime_state": true,
+}
+
+func validFirstPartyDecision(d FirstPartyDecision) bool {
+	if !ValidFirstPartyHarness(d.Harness) || (d.ToolName != "" && !firstPartyToolName.MatchString(d.ToolName)) {
+		return false
+	}
+	switch d.Decision {
+	case policybundle.DecisionPermit, "deny", "unmatched":
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordDecisionLog queues one bounded decision projection. The record body
+// is <harness>.policy_decision and every attribute is gated by the embedded
+// allowlist before send, like tool outcomes.
+func (e *FirstPartyExporter) RecordDecisionLog(d FirstPartyDecision) bool {
+	if e == nil {
+		return false
+	}
+	if !validFirstPartyDecision(d) {
+		e.delivery.eventDropped("invalid_event")
+		return false
+	}
+	if !e.eligibleNow() {
+		e.delivery.eventDropped("ineligible")
+		return false
+	}
+	harnessName := string(d.Harness)
+	severity, severityText := logspb.SeverityNumber_SEVERITY_NUMBER_INFO, "INFO"
+	if d.Decision == "deny" {
+		severity, severityText = logspb.SeverityNumber_SEVERITY_NUMBER_WARN, "WARN"
+	}
+	attrs := []*commonpb.KeyValue{
+		stringKeyValue("event.name", "policy_decision"),
+		stringKeyValue("event.phase", "completed"),
+		stringKeyValue("kei.harness.name", harnessName),
+		stringKeyValue("policy.decision", d.Decision),
+	}
+	if d.ToolName != "" {
+		attrs = append(attrs, stringKeyValue("kei.tool.name", d.ToolName))
+	}
+	if d.Decision != policybundle.DecisionPermit {
+		// Vocabulary is an attribute-level gate: an out-of-vocabulary code is
+		// omitted, never translated, and the decision still ships.
+		if d.ReasonCode != "" && firstPartyPolicyReasonCodes[d.ReasonCode] {
+			attrs = append(attrs, stringKeyValue("policy.reason_code", d.ReasonCode))
+		}
+		if d.DenySource != "" && firstPartyDenySources[d.DenySource] {
+			attrs = append(attrs, stringKeyValue("policy.deny_source", d.DenySource))
+		}
+		if d.SyntaxCode != "" && denyhint.ShellSyntaxHint(d.SyntaxCode) != "" {
+			attrs = append(attrs, stringKeyValue("policy.syntax_code", d.SyntaxCode))
+		}
+	}
+	record := &logspb.LogRecord{
+		TimeUnixNano:   uint64(time.Now().UnixNano()),
+		SeverityNumber: severity, SeverityText: severityText,
+		Body:       stringValue(harnessName + ".policy_decision"),
+		Attributes: attrs,
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
+}
+
+// RecordPolicyCheckErrorLog queues the bounded authorization-runtime failure
+// record the daemon emits when a policy check cannot complete. The daemon
+// never surfaces partial evaluation results, so policy.decision is absent.
+func (e *FirstPartyExporter) RecordPolicyCheckErrorLog(harness Harness, toolName string) bool {
+	if e == nil {
+		return false
+	}
+	if !ValidFirstPartyHarness(harness) || (toolName != "" && !firstPartyToolName.MatchString(toolName)) {
+		e.delivery.eventDropped("invalid_event")
+		return false
+	}
+	if !e.eligibleNow() {
+		e.delivery.eventDropped("ineligible")
+		return false
+	}
+	harnessName := string(harness)
+	attrs := []*commonpb.KeyValue{
+		stringKeyValue("event.name", "policy_check_error"),
+		stringKeyValue("event.phase", "error"),
+		stringKeyValue("kei.harness.name", harnessName),
+		stringKeyValue("operation.outcome", "error"),
+		stringKeyValue("error.category", "authorization_runtime"),
+		stringKeyValue("error.code", "local_policy_check_failed"),
+	}
+	if toolName != "" {
+		attrs = append(attrs, stringKeyValue("kei.tool.name", toolName))
+	}
+	record := &logspb.LogRecord{
+		TimeUnixNano:   uint64(time.Now().UnixNano()),
+		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR, SeverityText: "ERROR",
+		Body:       stringValue(harnessName + ".policy_check_error"),
+		Attributes: attrs,
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
+}
+
+func ValidFirstPartyHarness(h Harness) bool {
+	switch h {
+	case HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi:
+		return true
 	default:
 		return false
 	}
