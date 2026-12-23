@@ -302,6 +302,8 @@ type recordingPlane struct {
 	records []map[string]any
 }
 
+var catalogFeatures = []string{"trace_ref_v1", "subagent_fields_v1", "outcome_v1", "args_status_v1"}
+
 func (p *recordingPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	p.evidence.add("request "+r.URL.Path, []byte(fmt.Sprintf("%s %s %v\n%s", r.Method, r.URL, r.Header, body)))
@@ -309,9 +311,10 @@ func (p *recordingPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/runtime/whoami":
 		_ = json.NewEncoder(w).Encode(RuntimeIdentity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"),
 			Platform: "local", Status: "active", BindingStatus: "verified", FirstPartyDiagnosticsEnabled: true,
-			ContractFeatures: []string{"trace_ref_v1", "subagent_fields_v1", "outcome_v1", "args_status_v1"}})
+			ContractFeatures: catalogFeatures})
 	case "/api/v1/runtime:heartbeat":
-		w.WriteHeader(http.StatusNoContent)
+		// As the catalog does: an answer without the features withdraws them.
+		_ = json.NewEncoder(w).Encode(keiruntime.HeartbeatResponse{ContractFeatures: catalogFeatures})
 	case "/api/v1/runtime/audit-encryption-recipients":
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"recipients": p.recipients, "digest_key_id": "digest-key-test",
