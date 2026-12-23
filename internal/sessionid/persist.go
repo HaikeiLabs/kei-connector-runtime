@@ -1,12 +1,15 @@
 package sessionid
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +37,21 @@ type fileSession struct {
 	KSKeys []string             `json:"ks_keys,omitempty"`
 	Runs   map[string]uuid.UUID `json:"runs,omitempty"`
 }
+
+// MaxSessions is the most sessions a persisted Resolver keeps. Every write
+// first drops the ones unused the longest above it.
+const MaxSessions = 5000
+
+// maxPIDSessions is the most process ID sessions kept, beside MaxSessions. They
+// live in memory only; 100 is more harness processes than one machine is
+// likely to run at once.
+const maxPIDSessions = 100
+
+// Trim counts what Open dropped from the file, and what it kept.
+type Trim struct{ Expired, OverLimit, Kept int }
+
+// Trimmed reports what Open dropped from the file.
+func (r *Resolver) Trimmed() Trim { return r.trimmed }
 
 // Open returns a Resolver persisted at <dir>/sessions.json. Entries expire
 // ttl after their last use. A missing, corrupt or unknown-version file loads
@@ -76,10 +94,14 @@ func openWith(dir string, ttl time.Duration, now func() time.Time, write func(pa
 		r.load(m, now())
 	}
 	r.startWriter()
+	if r.trimmed.Expired+r.trimmed.OverLimit > 0 {
+		r.signal()
+	}
 	return r, nil
 }
 
 func (r *Resolver) load(m fileMap, now time.Time) {
+	slices.SortFunc(m.Sessions, func(a, b fileSession) int { return a.LastUsed.Compare(b.LastUsed) })
 	for _, fs := range m.Sessions {
 		if fs.TraceSessionID.Version() != 7 || fs.Source == SourcePIDFallback {
 			continue
@@ -91,10 +113,12 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 				HarnessSessionID: fs.HarnessSessionID,
 				Source:           fs.Source,
 			},
-			lastUsed: fs.LastUsed,
-			runs:     fs.Runs,
+			runs: fs.Runs,
 		}
+		r.touch(e, fs.LastUsed)
+		e.capLastUsed(now)
 		if r.expired(e, now) {
+			r.trimmed.Expired++
 			continue
 		}
 		r.sessions[fs.TraceSessionID] = e
@@ -110,6 +134,10 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 			}
 		}
 	}
+	loaded := len(r.sessions)
+	r.prune(now)
+	r.trimmed.Kept = len(r.sessions)
+	r.trimmed.OverLimit = loaded - r.trimmed.Kept
 }
 
 // Save writes the map now, with current last-use times, and drops expired
@@ -242,11 +270,40 @@ func (r *Resolver) snapshotLocked() fileMap {
 	return m
 }
 
-// prune drops expired sessions and every key pointing at them.
+// capLastUsed limits a last use ahead of the clock to now, so the entry does
+// not expire late.
+func (e *entry) capLastUsed(now time.Time) {
+	if e.lastUsed.After(now) {
+		e.lastUsed = now
+	}
+}
+
+// prune drops expired sessions, then those unused the longest above
+// MaxSessions, and every key pointing at a dropped one. Process ID sessions
+// are never saved, so they have their own limit, maxPIDSessions.
 func (r *Resolver) prune(now time.Time) {
+	pids := 0
 	for id, e := range r.sessions {
+		e.capLastUsed(now)
 		if r.expired(e, now) {
 			delete(r.sessions, id)
+		} else if e.session.Source == SourcePIDFallback {
+			pids++
+		}
+	}
+	if saved := len(r.sessions) - pids; saved > MaxSessions || pids > maxPIDSessions {
+		newestFirst := slices.SortedFunc(maps.Values(r.sessions), func(a, b *entry) int {
+			return cmp.Compare(b.used, a.used)
+		})
+		saved, pids = 0, 0
+		for _, e := range newestFirst {
+			kept, limit := &saved, MaxSessions
+			if e.session.Source == SourcePIDFallback {
+				kept, limit = &pids, maxPIDSessions
+			}
+			if *kept++; *kept > limit {
+				delete(r.sessions, e.session.TraceSessionID)
+			}
 		}
 	}
 	for k, id := range r.harness {

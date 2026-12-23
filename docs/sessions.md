@@ -72,21 +72,54 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 - **Permissions:** the file has mode `0600`. kei-proxy creates the state directory with mode `0700`.
 - **Writes:** kei-proxy writes a temporary file beside it and renames it into place, so a reader never sees half a file. It writes soon after a session or run is added, every five minutes to save `last_used`, and at shutdown.
 - **One writer:** only the process that owns the state directory uses the file. That is `kei-proxy serve`, or `kei-proxy runtime heartbeat` where no `serve` runs. A second one on the same directory refuses to start.
-- **Expiry:** an entry expires when it has not been used for 30 days. `KEI_SESSION_MAP_TTL` changes that and takes a Go duration such as `720h`; days (`30d`) are not accepted. A value that is not valid, zero or negative is ignored without a warning, and the 30 days apply. This is not `KEI_SESSION_IDLE_TTL`, which is about daemon sessions.
+- **Expiry:** an entry expires when it has not been used for 24 hours (30 days in earlier releases). `KEI_SESSION_MAP_TTL` changes that; see [Keep sessions longer](#keep-sessions-longer).
+- **Size:** the file holds at most 5,000 sessions, whatever `KEI_SESSION_MAP_TTL` says. Above that, kei-proxy drops the ones unused the longest. Sessions known only by a process ID are never saved and do not count toward it: kei-proxy keeps the 100 used most recently in memory. No setting changes these limits.
+
+### Keep sessions longer
+
+A conversation resumed more than 24 hours after its last use gets a new trace session ID. Kei's first answer gives the old one back, so the trace stays whole. With a control plane too old to send that answer, the conversation splits into two traces. To avoid that, or to keep the same ID locally from the start, set `KEI_SESSION_MAP_TTL` for the process that owns the file, usually `kei-proxy serve`, and restart it.
+
+The value is a Go duration such as `168h` for 7 days; days (`7d`) are not accepted. There is no maximum. A value that is not valid, zero or negative is ignored without a warning, and the 24 hours apply. Keep it at `8h` or more: a daemon session can live that long, and its calls can end up in another trace if the entry expires first. This is not `KEI_SESSION_IDLE_TTL`, which is about daemon sessions.
+
+In a terminal:
+
+```sh
+KEI_SESSION_MAP_TTL=168h kei-proxy serve
+```
+
+For the macOS LaunchAgent from [unix-socket.md](unix-socket.md#install-a-macos-launchagent), add the variable to the plist and load it again. A shell `export` does not reach it:
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist"
+plutil -replace EnvironmentVariables.KEI_SESSION_MAP_TTL -string 168h "$PLIST"
+launchctl bootout "gui/$(id -u)/com.haikeilabs.kei-proxy-serve"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+```
+
+For a systemd unit, add `Environment=KEI_SESSION_MAP_TTL=168h` under `[Service]`, then reload systemd and restart the unit.
+
+For a container, pass the variable, and keep the file on a volume (see [Containers](#containers)):
+
+```sh
+docker run -e KEI_SESSION_MAP_TTL=168h -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
+```
 
 ### After a restart, or when the file is gone
 
 | What happened | Result |
 | --- | --- |
-| Clean restart | Every entry that has not expired is loaded. A resumed harness conversation keeps its trace session ID, with one exception: if Kei put two harness sessions in one trace, only one of them keeps the ID. The other gets a new one, until Kei's next answer about it |
+| Clean restart | Every entry that has not expired is loaded, up to the 5,000 used most recently. A resumed harness conversation keeps its trace session ID, with one exception: if Kei put two harness sessions in one trace, only one of them keeps the ID. The other gets a new one, until Kei's next answer about it |
 | kei-proxy was killed | The same, but up to five minutes of `last_used` times can be lost, and so can a session added just before the kill |
+| A conversation is resumed after its entry expired or was dropped | It gets a new trace session ID. If Kei kept the old one, its first answer gives it back, as described below. The trace splits in two if the control plane is too old to answer |
+| First start after an upgrade from a release that kept entries for 30 days | The file is loaded, and older or extra entries are dropped once. To keep 30 days, set `KEI_SESSION_MAP_TTL=720h` before the upgrade, as shown under [Keep sessions longer](#keep-sessions-longer) |
+| Return to an earlier release | It reads the file. Entries already dropped do not come back |
 | File missing | kei-proxy starts with an empty map |
 | File corrupt, or in a version it does not know | kei-proxy starts with an empty map, logs nothing, and replaces the file at its next write. Copy the file first if you want to look into it |
 | File deleted while kei-proxy runs | Nothing is lost. The next write puts it back from memory |
 | File exists but cannot be read | kei-proxy logs `runtime_session_map_unavailable` and ships audit records without trace session IDs until you fix the file and restart it |
 | State directory cannot be created or opened | `serve` logs `runtime_state_dir_unavailable` and exits |
 
-With an empty map, each conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy then uses the kept ID for the session the answer is about. Audit records that were already sent are not changed by losing the file.
+Without its entry, a conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy then uses the kept ID for the session the answer is about. A control plane that sends no such answer leaves the conversation with two traces: one before the gap and one after it. No audit record is lost, and records that were already sent are not changed.
 
 An SDK program known only by its token is different. Daemon sessions end when `serve` exits, so the program creates a new one with a new token, and gets a new trace session ID even when the file was kept.
 
@@ -131,11 +164,12 @@ jq -r '.sessions[] | [.trace_session_id, .kind, .harness_session_id, .source, .l
 
 Do not edit the file while kei-proxy runs: its next write replaces your change.
 
-kei-proxy logs JSON lines to stderr. Two are about this file:
+kei-proxy logs JSON lines to stderr. Three are about this file:
 
 | `msg` | Meaning |
 | --- | --- |
 | `runtime_session_map_unavailable` | The map could not be opened at startup. `dir` and `error` say where and why |
+| `runtime_session_map_trimmed` | Entries were dropped at start: how many had `expired`, how many were `over_limit`, and how many it `kept`. Entries dropped while kei-proxy runs are not logged |
 | `runtime_session_map_save_failed` | A regular or shutdown write failed. kei-proxy keeps working from memory and tries again within five minutes, but a restart before a write succeeds loses the changes |
 
 A missing file, or one with no sessions, is normal until the first audit record with a session ships. If it stays that way while records ship, the control plane may not accept trace session IDs yet.
