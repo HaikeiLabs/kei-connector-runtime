@@ -182,7 +182,7 @@ func (rig *socketRig) startSession(t *testing.T) {
 // group:members may use (policy pol-github-read). A v2 bundle decides
 // connector credential references only through preflight, so a kei://connectors
 // reference through the daemon's commands:run route is denied preflight_required.
-func connectorTestBundle(t *testing.T) []byte {
+func connectorTestBundle(t testing.TB) []byte {
 	t.Helper()
 	now := time.Now().UTC()
 	raw, err := json.Marshal(map[string]any{
