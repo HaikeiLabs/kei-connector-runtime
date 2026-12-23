@@ -32,8 +32,9 @@ type pendingCall struct {
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
 	// ArgsStatus is why the arguments are incomplete; empty when they are not.
 	ArgsStatus string `json:"args_status,omitempty"`
-	// Lost is set when an event came in that may have said how this call
-	// ended, but did not say which call it was about.
+	// Lost is set when an event that may say how this call ended cannot be
+	// matched to it: that event, or the call's own first one, did not say
+	// which call it was about.
 	Lost bool `json:"lost,omitempty"`
 	// Argv0 and ResourcesTouched are the pre record's: the shell executable
 	// and home-relative directory, never arguments. The closing record
@@ -460,7 +461,8 @@ type claudeEventContext struct {
 	argsStatus       string
 	recipientKeyIDs  []string
 	resourcesTouched []string
-	// namesNoCall is set when the event was cut short before its tool_use_id.
+	// namesNoCall is set when the event's session or tool_use_id could not be
+	// read.
 	namesNoCall bool
 }
 
@@ -563,6 +565,7 @@ func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writ
 			ResourcesTouched: ctx.resourcesTouched,
 			AgentID:          ctx.agentID,
 			AgentType:        ctx.agentType,
+			Lost:             ctx.namesNoCall,
 			CreatedAt:        time.Now().UTC(),
 		}
 		if len(call.ArgsCiphertext) > maxPendingCiphertext {
@@ -597,6 +600,8 @@ func handleClaudePostToolUse(in ToolInput, ctx claudeEventContext, cfg Config) i
 	closeStaleSessions(store, ctx, cfg)
 	if ctx.namesNoCall {
 		markCallsLost(in.SessionID, ctx.sessionSource, cfg)
+		_ = writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+		return 0
 	}
 
 	call := pendingCall{ToolUseID: in.ToolUseID}

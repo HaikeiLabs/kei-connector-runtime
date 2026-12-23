@@ -10,7 +10,12 @@ no encrypted arguments.
 advertises `args_status_v1`. Any other one gets the record without it.
 
 Names and IDs that the control plane cannot store are changed before a record is
-sent. They keep their start and end in `[changed:<hash>]`.
+sent. They keep their start and end in `[changed:<hash>]`, and so does a name
+that already ends like that.
 
 When Claude Code's session ends, an open call is recorded as `unknown` instead
-of `deny` if an event came in that may have said how the call ended.
+of `deny` if an event came in that may have said how the call ended, or if the
+call's own input did not say which call it is.
+
+A hook stops reading after 1.5 seconds, also when the harness stops writing
+without closing the input, and records what it has read.

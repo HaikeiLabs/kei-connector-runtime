@@ -363,7 +363,8 @@ The collector sends each `harness_tool` record to two places:
   `args_ciphertext` is passed through unchanged; Kei cannot decrypt it.
   Names and IDs that the catalog cannot store (a tool over 255 characters,
   a session ID over 650, or a NUL character) keep their start and end in
-  `[changed:<hash>]`, with a hash of the original. See [Incomplete arguments](#incomplete-arguments) for
+  `[changed:<hash>]`, with a hash of the original, so shortening does not make
+  two names the same. A name that already ends like that is marked too. See [Incomplete arguments](#incomplete-arguments) for
   `args_status`.
   A request holds at most 100 records and 1 MiB, the catalog's limits, so a
   large batch goes out in several requests. A record the catalog does not take
@@ -385,7 +386,7 @@ arguments cannot be recorded in full still gets a record, without
 
 | `args_status` | What happened |
 |---|---|
-| `input_unreadable` | The input ended early, is not valid JSON, or took longer than 1.5 seconds to read. The digest covers the bytes that were read, and the tool is `unknown` if its name could not be read |
+| `input_unreadable` | The input ended early, is not valid JSON, or was not complete after 1.5 seconds, also when the harness stops writing without closing it. The digest covers the bytes that were read, and the tool is `unknown` if its name could not be read |
 | `input_too_large` | The arguments are over 4 MiB. The digest covers their raw bytes |
 | `ciphertext_too_large` | The arguments were read and digested as usual, but their ciphertext does not fit in a request |
 

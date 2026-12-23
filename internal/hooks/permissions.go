@@ -204,7 +204,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		ctx.sessionSource = sessionSource
 		ctx.spawnedBy = spawnedBy
 		ctx.argsStatus = read.argsStatus
-		ctx.namesNoCall = read.incomplete && in.ToolUseID == ""
+		ctx.namesNoCall = read.incomplete && (in.ToolUseID == "" || sessionSource == pidFallbackSource)
 		return handleClaudeEvent(in, ctx, stdout, cfg)
 	}
 	if kind == "claude" && read.incomplete {

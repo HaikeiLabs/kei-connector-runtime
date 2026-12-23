@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -89,10 +90,11 @@ const (
 
 // storableText is s as the control plane can store it: without NUL characters
 // and at most limit characters long. Text that had to be changed keeps its start
-// and ends in a mark with a hash of the original, so that two values never
-// become the same.
+// and ends in a mark with a hash of the original, so that shortening does not
+// make two values the same. Text that already ends like that gets a mark too,
+// or it could pass for the changed form of another.
 func storableText(s string, limit int) string {
-	if !strings.Contains(s, "\x00") && utf8.RuneCountInString(s) <= limit {
+	if !strings.Contains(s, "\x00") && utf8.RuneCountInString(s) <= limit && !changedMark.MatchString(s) {
 		return s
 	}
 	sum := sha256.Sum256([]byte(s))
@@ -100,6 +102,8 @@ func storableText(s string, limit int) string {
 	start := []rune(strings.ReplaceAll(s, "\x00", "\ufffd"))
 	return string(start[:min(len(start), limit-len(mark))]) + mark
 }
+
+var changedMark = regexp.MustCompile(`\[changed:[0-9a-f]{16}\]$`)
 
 func storableTexts(list []string) []string {
 	var out []string

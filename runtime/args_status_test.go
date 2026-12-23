@@ -244,7 +244,8 @@ func (c *columnCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // TestRecordsHoldOnlyStorableText: whatever a harness calls its tool or its
 // session, both routes get text that the control plane can store. Changed text
-// says so, and two different values stay different.
+// says so, and no two values become the same by it, not even if one already looks
+// changed.
 func TestRecordsHoldOnlyStorableText(t *testing.T) {
 	catalog := &columnCatalog{}
 	server := httptest.NewServer(catalog)
@@ -252,8 +253,9 @@ func TestRecordsHoldOnlyStorableText(t *testing.T) {
 	cfg := fakeCollectorConfig{isRuntime: true, token: "tok", controlPlane: server.URL}
 	path := HarnessAuditPath(t.TempDir())
 	long, fits := strings.Repeat("é", 5000), strings.Repeat("é", 255)
-	values := []string{"Bash", fits, long, long + "1", fits + "é", "a\x00b", "a\ufffdb", "a\x00\x00b"}
-	changed := []bool{false, false, true, true, true, true, false, true}
+	values := []string{"Bash", fits, long, long + "1", fits + "é", "a\x00b", "a\ufffdb", "a\x00\x00b",
+		storableText(long, maxToolNameChars), "Bash[changed:1]"}
+	changed := []bool{false, false, true, true, true, true, false, true, true, false}
 	for i, v := range values {
 		line, _ := json.Marshal(map[string]any{"event_class": "harness_tool", "harness_kind": "claude", "phase": "pre", "native_decision": "unknown",
 			"args_digest": fmt.Sprintf("sha256:%d", i), "observed_at": "2026-10-06T12:00:00Z",
@@ -278,7 +280,7 @@ func TestRecordsHoldOnlyStorableText(t *testing.T) {
 			continue // the other route
 		}
 		tool, session := rec["tool"].(string), rec["harness_session_id"].(string)
-		if (tool != values[n]) != changed[n] || strings.Contains(tool, "[changed:") != changed[n] {
+		if (tool != values[n]) != changed[n] || changedMark.MatchString(tool) != changed[n] {
 			t.Errorf("value %d: arrived as %.40q... (%d characters), want changed = %v", n, tool, utf8.RuneCountInString(tool), changed[n])
 		}
 		if rec["tool_use_id"] != values[n] {

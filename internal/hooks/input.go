@@ -52,7 +52,8 @@ type hookInput struct {
 	argsStatus string
 	raw        *auditcrypto.Digester
 	// incomplete is set when the payload ended early or is not one JSON
-	// object, so fields may be missing that the harness sent.
+	// object, or when the event's name or an ID in it is no usable text, so
+	// fields may be missing that the harness sent.
 	incomplete bool
 }
 
@@ -70,7 +71,7 @@ func (in *hookInput) isCall(namesTool, hasArgs bool) bool {
 // neither a tool call nor one the hooks act on. newDigest starts a digest.
 func readInput(r io.Reader, newDigest func() *auditcrypto.Digester) (hookInput, bool) {
 	whole := newDigest()
-	s := &payloadScanner{r: r, all: whole, deadline: time.Now().Add(maxReadTime), buf: make([]byte, 64<<10)}
+	s := &payloadScanner{r: r, all: whole, deadline: time.Now().Add(maxReadTime), timeout: time.After(maxReadTime), buf: make([]byte, 64<<10)}
 	args := &capture{limit: maxArgsBytes}
 	fields := map[string]*capture{}
 	complete := s.object(func(name string) io.Writer {
@@ -89,17 +90,18 @@ func readInput(r io.Reader, newDigest func() *auditcrypto.Digester) (hookInput, 
 	s.drain()
 
 	in := hookInput{incomplete: !complete}
-	field := func(name string, to any) {
-		if c := fields[name]; c != nil && c.done && !c.over {
-			_ = json.Unmarshal(c.buf, to)
-		}
+	field := func(name string, to any) (ok bool) {
+		c := fields[name]
+		return c == nil || c.done && !c.over && json.Unmarshal(c.buf, to) == nil
 	}
 	for name, to := range map[string]*string{
 		"tool_name": &in.ToolName, "session_id": &in.SessionID, "tool_use_id": &in.ToolUseID, "cwd": &in.CWD,
 		"hook_event_name": &in.EventName, "phase": &in.Phase, "execution_outcome": &in.ExecutionOutcome,
 		"native_decision": &in.NativeDecision, "agent_id": &in.AgentID, "agent_type": &in.AgentType,
 	} {
-		field(name, to)
+		if !field(name, to) && (name == "session_id" || name == "tool_use_id" || name == "hook_event_name") {
+			in.incomplete = true
+		}
 	}
 	field("is_interrupt", &in.IsInterrupt)
 	// Decoding a fraction into a pointer field would leave a zero behind.
@@ -184,7 +186,8 @@ type payloadScanner struct {
 	r        io.Reader
 	all      io.Writer // gets every byte read
 	deadline time.Time
-	buf      []byte
+	timeout  <-chan time.Time // fires at the deadline
+	buf      []byte           // not used again once a read is given up on
 	pos, end int
 	stopped  bool
 }
@@ -196,9 +199,25 @@ func (s *payloadScanner) peek() (byte, bool) {
 			s.stopped = true
 			return 0, false
 		}
-		n, err := s.r.Read(s.buf)
-		s.pos, s.end, s.stopped = 0, n, err != nil
-		_, _ = s.all.Write(s.buf[:n])
+		// A read cannot be cancelled. One that a stalled writer holds up is
+		// left behind, and ends with the process.
+		type result struct {
+			n   int
+			err error
+		}
+		read := make(chan result, 1)
+		go func() {
+			n, err := s.r.Read(s.buf)
+			read <- result{n, err}
+		}()
+		select {
+		case got := <-read:
+			s.pos, s.end, s.stopped = 0, got.n, got.err != nil
+			_, _ = s.all.Write(s.buf[:got.n])
+		case <-s.timeout:
+			s.stopped = true
+			return 0, false
+		}
 	}
 	return s.buf[s.pos], true
 }
