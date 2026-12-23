@@ -18,6 +18,9 @@ type collectorState struct {
 	DecisionQuarantined map[string]int64 `json:"decision_quarantined,omitempty"`
 	// Unsent totals the records kept in <queue>.unsent, by reason code.
 	Unsent map[string]int64 `json:"unsent,omitempty"`
+	// NoRecipient totals the records without args_ciphertext because the
+	// organization had no active customer key.
+	NoRecipient int64 `json:"no_recipient,omitempty"`
 }
 
 func readCollectorState(path string) (*collectorState, error) {
