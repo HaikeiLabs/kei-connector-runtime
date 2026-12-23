@@ -561,15 +561,8 @@ func recordProblems(records []map[string]any, canary string, key *age.X25519Iden
 			continue
 		}
 		delete(missing, class)
-		// Known gap: a run refused because --connector names another connector
-		// is recorded without its command. If that is fixed, this fails: remove
-		// the exception.
-		gap := record["outcome"] == "credential_reference_mismatch"
-		if gap && record["command"] != "" {
-			out = append(out, "a refused run now names its command; remove the exception")
-		}
 		for _, field := range readable {
-			if s, _ := record[field].(string); s == "" && !(gap && field == "command") {
+			if s, _ := record[field].(string); s == "" {
 				out = append(out, fmt.Sprintf("%s record without a readable %s: %v", class, field, record))
 			}
 		}

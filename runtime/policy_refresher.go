@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/harnessresync"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
@@ -50,6 +51,11 @@ type PolicyRefresher struct {
 	// HarnessResync, when set, runs beside the loop while it holds the
 	// refresher lock and is told about each successful refresh (HAI-432).
 	HarnessResync *harnessresync.Resyncer
+	// FirstPartyLifecycle, when set, receives one bounded bundle_stale
+	// first-party record per non-stale-to-stale transition of the policy
+	// store. The audit lane keeps per-poll failure logging; the first-party
+	// lane stays transition-only so a long outage cannot flood the queue.
+	FirstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder
 	// lastFailureState is the store state the last failure was logged at;
 	// used to detect state transitions for rate-limited logging.
 	lastFailureState policybundle.State
@@ -145,6 +151,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 			afterState := store.State()
 			if err != nil && ctx.Err() == nil {
 				r.logSyncFailure(err, beforeState, afterState)
+				r.recordFirstPartyBundleStale(beforeState, afterState)
 			} else if err == nil {
 				// Sync succeeded or returned nil (409). Check if the store
 				// state indicates a failure (e.g. 409 on cold start).
@@ -192,6 +199,17 @@ func seedIdentityFromStore(store *policybundle.Store, now time.Time) *Identity {
 		// AgentID is unknown without whoami; it is not needed for
 		// evaluator construction or for policy decisions.
 	}
+}
+
+// recordFirstPartyBundleStale ships one bundle_stale first-party record when
+// a failed sync leaves the store transitioning into stale_but_valid. Repeated
+// failures while the store is already stale stay silent; a successful sync
+// resets the transition.
+func (r *PolicyRefresher) recordFirstPartyBundleStale(before, after policybundle.State) {
+	if r.FirstPartyLifecycle == nil || after != policybundle.Stale || before == after {
+		return
+	}
+	r.FirstPartyLifecycle.RecordBundleStaleLog()
 }
 
 // logSyncFailure logs a policy sync failure with rate-limiting and structured
@@ -310,6 +328,12 @@ func WithBootstrapResult(callback func(error)) RefresherOption {
 // WithHarnessResync runs r beside the refresher (nil is a no-op).
 func WithHarnessResync(r *harnessresync.Resyncer) RefresherOption {
 	return func(p *PolicyRefresher) { p.HarnessResync = r }
+}
+
+// WithFirstPartyLifecycle wires a first-party lifecycle recorder into the
+// refresher (nil is a no-op).
+func WithFirstPartyLifecycle(recorder diagnostics.FirstPartyLifecycleRecorder) RefresherOption {
+	return func(p *PolicyRefresher) { p.FirstPartyLifecycle = recorder }
 }
 
 // WithClaimedStateDir tells the refresher that its caller already holds the
