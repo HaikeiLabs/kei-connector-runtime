@@ -57,6 +57,17 @@ func TestBootstrapRuntimeResolvesInstallationAndReportsHeartbeat(t *testing.T) {
 			}
 			requests++
 			json.NewEncoder(w).Encode(RuntimeIdentity{ID: "installation-1", OrgID: "org-1", AgentID: "agent-1", Platform: "teams", Status: "pending", BindingStatus: "unverified"})
+		case "/api/v1/runtime/signing-keys":
+			if r.Method != http.MethodPost {
+				t.Fatalf("signing-key method = %s", r.Method)
+			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["alg"] != "ML-DSA-65" || body["public_key"] == "" {
+				t.Fatalf("signing-key request = %v err=%v", body, err)
+			}
+			requests++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"key_id":"signing-key-1"}`)
 		case "/api/v1/runtime:heartbeat":
 			if r.Method != http.MethodPost {
 				t.Fatalf("heartbeat method = %s", r.Method)
@@ -76,14 +87,14 @@ func TestBootstrapRuntimeResolvesInstallationAndReportsHeartbeat(t *testing.T) {
 	}))
 	defer server.Close()
 
-	identity, err := bootstrapRuntime(context.Background(), Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: server.URL}, time.Second, io.Discard)
+	identity, err := bootstrapRuntime(context.Background(), Config{RuntimeToken: "kh_live_runtime_test_token_1234567890", RuntimeControlPlaneURL: server.URL, RuntimeStateDir: t.TempDir()}, time.Second, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if identity.OrgID != "org-1" || identity.AgentID != "agent-1" || identity.Platform != "teams" {
 		t.Fatalf("unexpected runtime identity: %#v", identity)
 	}
-	if requests != 2 {
-		t.Fatalf("runtime requests = %d, want 2", requests)
+	if requests != 3 {
+		t.Fatalf("runtime requests = %d, want 3", requests)
 	}
 }

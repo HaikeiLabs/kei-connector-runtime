@@ -265,9 +265,26 @@ const defaultTranscriptCaptureMaxInFlight = 4
 // newRuntimeHeartbeatLoop builds the control-plane heartbeat loop shared by
 // `runtime heartbeat` and `serve`. Callers set the report, its version, and
 // where beats and warnings go.
+type transcriptSigningHeartbeatClient struct {
+	keiruntime.HeartbeatClient
+	registrar transcriptSigningKeyRegistrar
+	cfg       Config
+}
+
+func (c transcriptSigningHeartbeatClient) Heartbeat(ctx context.Context, token string, report HeartbeatReport) (*keiruntime.HeartbeatResponse, error) {
+	reconcileTranscriptSigningKey(ctx, c.cfg.RuntimeStateDir, token, c.registrar, time.Now(), os.Stderr)
+	return c.HeartbeatClient.Heartbeat(ctx, token, report)
+}
+
 func newRuntimeHeartbeatLoop(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration) *keiruntime.HeartbeatLoop {
+	if registrar, ok := client.(transcriptSigningKeyRegistrar); ok {
+		client = transcriptSigningHeartbeatClient{HeartbeatClient: client, registrar: registrar, cfg: cfg}
+	}
 	auditPath, auditMax := cfg.AuditPath, cfg.AuditMaxBytes
 	capture := keiruntime.NewTranscriptCaptureCoordinator(defaultTranscriptCaptureMaxInFlight)
+	capture.SetSigningKeyAvailability(func() bool {
+		return TranscriptSigningKeyStatus(cfg.RuntimeStateDir).CaptureAvailable
+	})
 	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
 		return appendLifecycleEvent(auditPath, auditMax, e)
 	}
@@ -437,6 +454,10 @@ func bootstrapRuntimeWithClient(ctx context.Context, cfg Config, timeout time.Du
 	if err := registerCredentialSyncKey(ctx, client, cfg, warn); err != nil {
 		return nil, err
 	}
+	// Transcript signing is optional to the rest of runtime bootstrap, but
+	// capture remains unavailable unless the key is persisted and registered.
+	// Reconciliation rotates on credential change and after the annual limit.
+	reconcileTranscriptSigningKey(ctx, cfg.RuntimeStateDir, cfg.RuntimeToken, client, time.Now(), warn)
 	return identity, nil
 }
 
