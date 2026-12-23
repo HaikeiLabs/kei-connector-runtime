@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +34,10 @@ func TestRunArgumentsAppearOnlyEncrypted(t *testing.T) {
 	var random [16]byte
 	_, _ = rand.Read(random[:])
 	canary := "canary" + hex.EncodeToString(random[:])
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("TMPDIR", root)
+	t.Chdir(root)
 	identity, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
@@ -80,5 +86,14 @@ func TestRunArgumentsAppearOnlyEncrypted(t *testing.T) {
 			}
 		}
 		server.Close()
+	}
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && path != root {
+			t.Errorf("run left a file: %s", entry.Name())
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

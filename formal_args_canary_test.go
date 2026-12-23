@@ -39,8 +39,9 @@ import (
 // key there is no ciphertext and no arguments either.
 //
 // The test puts a random canary in the arguments of generated calls, runs them
-// through the compiled kei-proxy, and searches every byte it wrote or sent: the
-// state directory, the output streams and logs, the requests to the control
+// through the compiled kei-proxy, and searches what it wrote or sent: every file
+// it leaves in its state, home, temporary, working and socket directories, with
+// the file's name, the output streams and logs, the requests to the control
 // plane, the socket traffic to the daemon, and the customer's log exporter.
 //
 // The first word of a shell command is recorded on purpose (argv0), and so is
@@ -253,6 +254,18 @@ func (e *evidence) add(where string, data []byte) {
 	e.seen[where] = append(append(e.seen[where], data...), '\n')
 }
 
+// addFiles adds every file under dir, with its path.
+func (e *evidence) addFiles(t *testing.T, dir string) {
+	t.Helper()
+	for path, data := range readTree(t, dir) {
+		name, err := filepath.Rel(dir, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.add("file "+name, append([]byte(name+"\n"), data...))
+	}
+}
+
 // leaks names every place that shows the canary, as text or in an encoding
 // that anyone can undo.
 func (e *evidence) leaks(canary string) []string {
@@ -430,7 +443,7 @@ func TestArgumentsAppearOnlyEncrypted(t *testing.T) {
 			}
 			if tc.refuse != 0 {
 				// The queue stops at the first refusal, so not every kind is
-				// sent. The unsent records were searched in the state files.
+				// sent. The unsent records were searched in the files.
 				if len(plane.records) == 0 {
 					t.Error("no record was sent, so no refusal was tested")
 				}
@@ -453,8 +466,8 @@ func runGeneratedCalls(t *testing.T, binary string, g *argsGenerator, seen *evid
 	t.Helper()
 	controlPlane := httptest.NewServer(plane)
 	defer controlPlane.Close()
-	stateDir, socketPath := t.TempDir(), filepath.Join(shortSocketTempDir(t), "runtime.sock")
-	process := newProxyProcess(t, binary, controlPlane.URL, stateDir, tapSocket(t, seen, socketPath),
+	socketPath := filepath.Join(shortSocketTempDir(t), "runtime.sock")
+	process := newProxyProcess(t, binary, controlPlane.URL, tapSocket(t, seen, socketPath),
 		"KEI_DIAGNOSTICS_OTLP_ENDPOINT="+startLogSink(t, seen), "HTTPS_PROXY=http://127.0.0.1:1")
 	do := func(process proxyProcess, stdin string, args ...string) {
 		_, stdout, stderr := process.run(t, stdin, args...)
@@ -464,7 +477,7 @@ func runGeneratedCalls(t *testing.T, binary string, g *argsGenerator, seen *evid
 	// With an expired policy and no daemon yet, a call also gets an
 	// entries_expired record.
 	expired := time.Now().Add(-48 * time.Hour)
-	mustActivateTestBundle(t, stateDir, expired)
+	mustActivateTestBundle(t, process.stateDir(), expired)
 	for _, kind := range []string{"claude", "codex"} {
 		do(process, g.hookEvent(g.calls()[0], "call-expired-"+kind, map[string]any{"hook_event_name": "PreToolUse"}), "hook", kind, "--harness", "agent-1")
 	}
@@ -496,7 +509,7 @@ func runGeneratedCalls(t *testing.T, binary string, g *argsGenerator, seen *evid
 	}
 	// kei-proxy run records its command line, also when it refuses to run it.
 	// It queues that record only with an explicit queue path.
-	process = process.with("KEI_PROXY_AUDIT=" + keiruntime.HarnessAuditPath(stateDir))
+	process = process.with("KEI_PROXY_AUDIT=" + keiruntime.HarnessAuditPath(process.stateDir()))
 	reference := "TOOL_TOKEN=kei://connectors/connector-1/token"
 	do(process, "", "run", "--", "tool", g.canary)
 	do(process.with(reference), "", "run", "--", "tool", "--flag="+g.canary)
@@ -506,26 +519,40 @@ func runGeneratedCalls(t *testing.T, binary string, g *argsGenerator, seen *evid
 	seen.add("daemon log", []byte(stop()))
 	// A second sender, as in an installation without the daemon.
 	do(process, "", "collector")
-	for path, data := range readTree(t, stateDir) {
-		seen.add("state file "+filepath.Base(path), data)
-	}
+	seen.addFiles(t, process.root)
+	seen.addFiles(t, filepath.Dir(socketPath))
 }
 
-// recordProblems checks the shipped records themselves: every kind is there,
-// what must stay readable is, and with a customer key the arguments can be
+// harnessPhases are the phases that hookRuns reaches in each harness.
+var harnessPhases = map[string][]string{
+	"claude":   {"pre", "post", "decision", "permission_reply", "entries_expired"},
+	"codex":    {"pre", "post", "entries_expired"},
+	"opencode": {"pre", "post", "permission_reply", "entries_expired"},
+	"cursor":   {"pre", "post", "entries_expired"},
+	"pi":       {"pre", "post", "entries_expired"},
+}
+
+// recordProblems checks the shipped records themselves: each harness has one in
+// each of its phases, what must stay readable is, and with a customer key the arguments can be
 // recovered from args_ciphertext and nowhere else.
 func recordProblems(records []map[string]any, canary string, key *age.X25519Identity) []string {
 	var out []string
-	missing := map[string]bool{
-		"harness_tool pre": true, "harness_tool post": true, "harness_tool decision": true,
-		"harness_tool permission_reply": true, "harness_tool entries_expired": true, "credential": true, "decision": true,
+	missing := map[string]bool{"credential": true, "decision": true}
+	for kind, phases := range harnessPhases {
+		for _, phase := range phases {
+			missing[kind+" "+phase] = true
+		}
 	}
 	for _, record := range records {
 		class, _ := record["event_class"].(string)
 		readable := []string{"tool", "native_decision", "args_digest", "digest_key_id", "observed_at", "harness_kind", "harness_agent_id", "tool_use_id"}
 		switch {
 		case class == "harness_tool":
-			class += " " + fmt.Sprint(record["phase"])
+			kind, phase := fmt.Sprint(record["harness_kind"]), fmt.Sprint(record["phase"])
+			class = kind + " " + phase
+			if !slices.Contains(harnessPhases[kind], phase) {
+				out = append(out, class+" is not in harnessPhases; add it, so that it is required")
+			}
 		case class == "credential":
 			readable = []string{"command", "outcome", "args_digest", "digest_key_id", "observed_at"}
 		case record["span_id"] != nil:
@@ -573,6 +600,11 @@ func TestConnectorPlanArgumentsAreNotRecorded(t *testing.T) {
 	g := newArgsGenerator(seed)
 	rig := newSocketRigWithBundle(t, connectorPlanBundle(t), nil)
 	name := rig.startNamedSession(t)
+	// This daemon runs inside the test, so move the test's own directories.
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("TMPDIR", root)
+	t.Chdir(root)
 	seen := newEvidence()
 	reasons := map[string]bool{}
 	for _, body := range []string{
@@ -610,14 +642,14 @@ func TestConnectorPlanArgumentsAreNotRecorded(t *testing.T) {
 	if !reasons["operation_plan_invalid"] || len(reasons) < 2 {
 		t.Fatalf("reasons %v: want a refused plan and a decided one", reasons)
 	}
-	files := readTree(t, rig.cfg.RuntimeStateDir)
-	maps.Copy(files, readTree(t, filepath.Dir(rig.cfg.AuditPath)))
-	spooled := 0
-	for path, data := range files {
-		seen.add("state file "+filepath.Base(path), data)
-		spooled += bytes.Count(data, []byte(`"tool_name":"tracker.get_item"`))
+	for _, dir := range []string{root, rig.cfg.RuntimeStateDir, filepath.Dir(rig.cfg.AuditPath)} {
+		seen.addFiles(t, dir)
 	}
-	if spooled != 4 {
+	queue, err := os.ReadFile(rig.cfg.AuditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spooled := bytes.Count(queue, []byte(`"tool_name":"tracker.get_item"`)); spooled != 4 {
 		t.Fatalf("%d records in the queue, want 4", spooled)
 	}
 	for _, leak := range seen.leaks(g.canary) {
@@ -708,6 +740,51 @@ func TestCanarySearchCatchesBrokenVariants(t *testing.T) {
 		delete(broken, field)
 		if len(recordProblems([]map[string]any{broken}, g.canary, identity)) <= baseline {
 			t.Errorf("not caught: a record without %s", field)
+		}
+	}
+}
+
+// TestFileSearchCoversEveryDirectory runs a shell in place of kei-proxy. It
+// leaves the canary where a careless change could: under the home, temporary,
+// working and state directories, in a file or in its name.
+func TestFileSearchCoversEveryDirectory(t *testing.T) {
+	g := newArgsGenerator(formalSeed(t))
+	for _, script := range []string{
+		"true",
+		"echo C > $HOME/.x", "mkdir -p $HOME/.cache/a && echo C > $HOME/.cache/a/b", "echo C > $TMPDIR/x",
+		"echo C > x", "echo C > $KEI_RUNTIME_STATE_DIR/x", "touch $TMPDIR/C",
+	} {
+		process, seen := newProxyProcess(t, "/bin/sh", "", ""), newEvidence()
+		if code, _, stderr := process.run(t, "", "-c", strings.ReplaceAll(script, "C", g.canary)); code != 0 {
+			t.Fatalf("%s: exit %d: %s", script, code, stderr)
+		}
+		seen.addFiles(t, process.root)
+		if found := len(seen.leaks(g.canary)) > 0; found != (script != "true") {
+			t.Errorf("%s: found = %v", script, found)
+		}
+	}
+}
+
+// TestRecordCheckRequiresEveryHarnessPhase leaves out one harness's records in
+// one phase at a time.
+func TestRecordCheckRequiresEveryHarnessPhase(t *testing.T) {
+	records := func(skip string) (out []map[string]any) {
+		for kind, phases := range harnessPhases {
+			for _, phase := range phases {
+				if name := kind + " " + phase; name != skip {
+					out = append(out, map[string]any{"event_class": "harness_tool", "harness_kind": kind, "phase": phase})
+				}
+			}
+		}
+		return out
+	}
+	report := func(skip string) string { return strings.Join(recordProblems(records(skip), "", nil), "\n") }
+	for kind, phases := range harnessPhases {
+		for _, phase := range phases {
+			name := kind + " " + phase
+			if want := "no " + name + " record was shipped"; strings.Contains(report(""), want) || !strings.Contains(report(name), want) {
+				t.Errorf("not caught: no %s record", name)
+			}
 		}
 	}
 }

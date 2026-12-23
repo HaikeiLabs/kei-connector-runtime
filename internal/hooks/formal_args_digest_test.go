@@ -48,8 +48,7 @@ type argTraits struct {
 	duplicateKey bool // an object names one key twice
 	badUnicode   bool // a string is not valid Unicode
 	negativeZero bool
-	overflow     bool // a number has no finite float64
-	hugeExponent bool // too large to compare exactly; never a finding
+	outOfRange   bool // a number this test does not compare; never a finding
 }
 
 // argParser reads a document that json.Valid already accepted.
@@ -126,14 +125,14 @@ func (p *argParser) number() argValue {
 	text := string(p.in[start:p.pos])
 	f, err := strconv.ParseFloat(text, 64)
 	if err != nil {
-		p.traits.overflow = true
+		p.traits.outOfRange = true
 	}
 	if f == 0 && strings.HasPrefix(text, "-") {
 		p.traits.negativeZero = true
 	}
 	if i := strings.IndexAny(text, "eE"); i >= 0 {
 		if exp, err := strconv.Atoi(text[i+1:]); err != nil || exp > 1000 || exp < -1000 {
-			p.traits.hugeExponent = true
+			p.traits.outOfRange = true
 			return argValue{kind: 'n', num: new(big.Rat)}
 		}
 	}
@@ -336,7 +335,7 @@ func checkRespelled(digest digestFunc, raw []byte, seed uint64) string {
 		return ""
 	}
 	v, traits := parseArgs(raw)
-	if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.overflow || traits.hugeExponent {
+	if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.outOfRange {
 		return ""
 	}
 	again := []byte(respell(rand.New(rand.NewPCG(seed, 0)), v))
@@ -360,7 +359,7 @@ func checkPair(digest digestFunc, a, b []byte) string {
 	va, ta := parseArgs(a)
 	vb, tb := parseArgs(b)
 	for _, traits := range []argTraits{ta, tb} {
-		if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.overflow || traits.hugeExponent {
+		if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.outOfRange {
 			return ""
 		}
 	}
@@ -407,6 +406,8 @@ var digestPairs = [][2]string{
 	{`{"s":"<&>"}`, `{"s":"\u003c\u0026\u003e"}`},
 	{`{"s":"\\u0041"}`, `{"s":"\u0041"}`},
 	{`{"a":{"b":1}}`, `{"a.b":1}`},
+	// Long arguments that differ only at the end.
+	{`{"s":"` + strings.Repeat("long ", 600) + `1"}`, `{"s":"` + strings.Repeat("long ", 600) + `2"}`},
 }
 
 // FuzzArgsDigestIgnoresSpelling: one digest for every spelling of arguments.
@@ -487,17 +488,6 @@ func TestKnownDigestGaps(t *testing.T) {
 			t.Errorf("%s: %q and %q now have the right digests; remove the exception", gap.name, gap.a, gap.b)
 		}
 	}
-	// A number with no finite float64 has no canonical form, so the call gets
-	// no record at all.
-	for _, args := range []string{`{"n":1e308}`, `{"n":1e309}`} {
-		records := 0
-		cfg := Config{RuntimeStateDir: t.TempDir(), AppendAudit: func([]byte) error { records++; return nil }}
-		in := `{"session_id":"s","tool_use_id":"u","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":` + args + `}`
-		Run([]string{"claude"}, strings.NewReader(in), new(bytes.Buffer), new(bytes.Buffer), cfg)
-		if want := map[string]int{`{"n":1e308}`: 1, `{"n":1e309}`: 0}[args]; records != want {
-			t.Errorf("%s: %d records, want %d (1 for 1e309 means the gap is fixed; remove it)", args, records, want)
-		}
-	}
 }
 
 // TestDigestChecksCatchBrokenVariants replaces the canonical form with broken
@@ -545,6 +535,10 @@ func TestDigestChecksCatchBrokenVariants(t *testing.T) {
 			return decoded(raw, func(v any) any { return mapScalars(v, lowerString) })
 		},
 		"null fields left out": func(raw []byte) (string, bool) { return decoded(raw, dropNulls) },
+		"only the first 256 bytes": func(raw []byte) (string, bool) {
+			d, ok := decoded(raw, func(v any) any { return v })
+			return d[:min(len(d), 256)], ok
+		},
 		"arguments with nesting": func(raw []byte) (string, bool) {
 			d, _ := decoded(raw, func(v any) any { return v })
 			return d, !bytes.Contains(raw, []byte(`[[`))

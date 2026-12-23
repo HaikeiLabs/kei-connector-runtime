@@ -24,19 +24,31 @@ import (
 // proxyProcess is how one kei-proxy process is started.
 type proxyProcess struct {
 	binary string
-	env    []string
+	// root holds the state, home, temporary and working directories, so
+	// reading it finds a file that the process leaves in any of them.
+	root string
+	env  []string
 }
 
-// newProxyProcess gives binary an environment with nothing
-// inherited from the machine that runs the test.
-func newProxyProcess(t *testing.T, binary, controlPlaneURL, stateDir, socketPath string, env ...string) proxyProcess {
+func (p proxyProcess) stateDir() string { return filepath.Join(p.root, "state") }
+
+// newProxyProcess gives binary its own directories and an environment with
+// nothing inherited from the machine that runs the test.
+func newProxyProcess(t *testing.T, binary, controlPlaneURL, socketPath string, env ...string) proxyProcess {
 	t.Helper()
-	return proxyProcess{binary: binary, env: append([]string{
+	root := t.TempDir()
+	for _, dir := range []string{"state", "home", "tmp", "work"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return proxyProcess{binary: binary, root: root, env: append([]string{
 		"PATH=/usr/bin:/bin",
-		"HOME=" + t.TempDir(),
+		"HOME=" + filepath.Join(root, "home"),
+		"TMPDIR=" + filepath.Join(root, "tmp"),
 		"KEI_RUNTIME_TOKEN=" + heartbeatTestToken,
 		"KEI_RUNTIME_CONTROL_PLANE_URL=" + controlPlaneURL,
-		"KEI_RUNTIME_STATE_DIR=" + stateDir,
+		"KEI_RUNTIME_STATE_DIR=" + filepath.Join(root, "state"),
 		"KEI_RUNTIME_SOCKET_PATH=" + socketPath,
 		"KEI_PROXY_LISTEN_ADDR=127.0.0.1:0",
 		"KEI_PROXY_HARNESS_RESYNC_INTERVAL=off",
@@ -75,6 +87,7 @@ func (p proxyProcess) run(t *testing.T, stdin string, args ...string) (code int,
 	defer cancel()
 	cmd := exec.CommandContext(ctx, p.binary, args...)
 	var out, errOut bytes.Buffer
+	cmd.Dir = filepath.Join(p.root, "work")
 	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = p.env, strings.NewReader(stdin), &out, &errOut
 	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
 		t.Fatalf("kei-proxy %v: %v", args, err)
@@ -88,6 +101,7 @@ func (p proxyProcess) serve(t *testing.T, socketPath string) (stop func() string
 	t.Helper()
 	cmd := exec.Command(p.binary, "serve")
 	var logs bytes.Buffer
+	cmd.Dir = filepath.Join(p.root, "work")
 	cmd.Env, cmd.Stdout, cmd.Stderr = p.env, &logs, &logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

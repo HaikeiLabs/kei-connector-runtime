@@ -188,8 +188,8 @@ func sendsDiagnostics(t *testing.T, binary string, adminCovers bool, daemonEnv [
 	proxy := httptest.NewServer(out)
 	defer proxy.Close()
 
-	stateDir, socketPath := t.TempDir(), filepath.Join(shortSocketTempDir(t), "runtime.sock")
-	process := newProxyProcess(t, binary, controlPlane.URL, stateDir, socketPath, "HTTPS_PROXY="+proxy.URL)
+	socketPath := filepath.Join(shortSocketTempDir(t), "runtime.sock")
+	process := newProxyProcess(t, binary, controlPlane.URL, socketPath, "HTTPS_PROXY="+proxy.URL)
 	stop := process.with(daemonEnv...).serve(t, socketPath)
 	last := 0
 	for h, setting := range localSettings {
