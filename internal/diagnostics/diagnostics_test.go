@@ -23,8 +23,10 @@ type otlpReceiver struct {
 	traceCalls int
 	logCalls   int
 	failFirst  bool
-	traceJSON  []byte
-	logsJSON   []byte
+	// Every accepted export, one after the other: records made a moment apart
+	// can arrive in one export or in several.
+	traceJSON []byte
+	logsJSON  []byte
 }
 
 type traceReceiver struct {
@@ -39,7 +41,8 @@ func (r *traceReceiver) Export(_ context.Context, req *collecttrace.ExportTraceS
 	if r.state.failFirst && r.state.traceCalls == 1 {
 		return nil, status.Error(codes.Unavailable, "temporary receiver failure")
 	}
-	r.state.traceJSON, _ = protojson.Marshal(req)
+	payload, _ := protojson.Marshal(req)
+	r.state.traceJSON = append(r.state.traceJSON, payload...)
 	return &collecttrace.ExportTraceServiceResponse{}, nil
 }
 
@@ -55,7 +58,8 @@ func (r *logReceiver) Export(_ context.Context, req *collectlogs.ExportLogsServi
 	if r.state.failFirst && r.state.logCalls == 1 {
 		return nil, status.Error(codes.Unavailable, "temporary receiver failure")
 	}
-	r.state.logsJSON, _ = protojson.Marshal(req)
+	payload, _ := protojson.Marshal(req)
+	r.state.logsJSON = append(r.state.logsJSON, payload...)
 	return &collectlogs.ExportLogsServiceResponse{}, nil
 }
 
@@ -148,6 +152,9 @@ func TestExportContentFreeSpanAndLogWithRetry(t *testing.T) {
 	endpoint := startOTLPReceiver(t, receiver)
 	cfg := testConfig(endpoint)
 	cfg.Headers = map[string]string{"authorization": "Bearer synthetic-test-token"}
+	// Shutdown sends both records, not a timer before it: an export of logs that
+	// is under way when Shutdown starts is cancelled, and its records are lost.
+	cfg.BatchInterval = time.Minute
 	exporter, err := New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
