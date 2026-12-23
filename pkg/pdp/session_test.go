@@ -60,6 +60,25 @@ func TestSessionsCreateGetEnd(t *testing.T) {
 	}
 }
 
+func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
+	s := NewSessions()
+	groups := []string{"original"}
+	id, err := s.Create(Subject{UserID: "u-groups", Status: StatusLinked, Groups: groups})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups[0] = "caller-mutated"
+	first, ok := s.Get(id)
+	if !ok || first.Groups[0] != "original" {
+		t.Fatalf("caller mutation changed stored groups: %+v, live=%t", first, ok)
+	}
+	first.Groups[0] = "returned-mutated"
+	second, ok := s.Get(id)
+	if !ok || second.Groups[0] != "original" {
+		t.Fatalf("returned mutation changed stored groups: %+v, live=%t", second, ok)
+	}
+}
+
 func TestSessionsDoNotStoreEmptyDefaultSession(t *testing.T) {
 	s := NewSessions()
 	if err := s.Start(Subject{UserID: "u-default", Status: StatusLinked}); err == nil {
@@ -301,6 +320,90 @@ func TestSessionsMaxAge(t *testing.T) {
 // TestSessionsMaxAgeRecycleReason: calling Evaluate/EvaluateConnector/
 // AuthorizeV2Model/AuthorizeV2HarnessTool on a recycled session returns
 // session_revalidation_required exactly once, then session_not_found.
+func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	id := "ks_reused"
+	old := &idSession{sub: Subject{UserID: "u-old", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	s.byID.Store(id, old)
+
+	var ended, recycled atomic.Int32
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("onEnd id %q, want %q", got, id)
+		}
+		ended.Add(1)
+		// Callback reentrancy must not run under either lifecycle lock.
+		_ = s.ConsumeRecycled(id)
+	})
+	s.OnRecycle(func(string) {
+		recycled.Add(1)
+		_ = s.ConsumeRecycled(id) // Reentrant lifecycle calls must not deadlock.
+	})
+
+	// The old entry is replaced before its delayed recycle attempt. A stale
+	// recycler must neither remove the replacement nor publish a marker for it.
+	replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}, startedAt: now.UnixNano()}
+	replacement.lastUsed.Store(now.UnixNano())
+	s.insert(id, replacement)
+	if s.recycle(id, old) {
+		t.Fatal("stale recycler removed a replacement entry")
+	}
+	if got, ok := s.Get(id); !ok || got.UserID != "u-new" {
+		t.Fatalf("replacement session = %+v, %t", got, ok)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("stale recycler published a marker for the replacement")
+	}
+	if ended.Load() != 0 || recycled.Load() != 0 {
+		t.Fatalf("stale recycler hooks: onEnd=%d onRecycle=%d", ended.Load(), recycled.Load())
+	}
+
+	// Age the replacement and race multiple callers. The exact entry can be
+	// removed once, and its per-ID marker can be consumed by only one caller.
+	old = replacement
+	old.startedAt = now.Add(-SessionMaxAge).UnixNano()
+	const callers = 32
+	var wg sync.WaitGroup
+	var gotMarker atomic.Int32
+	start := make(chan struct{})
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if s.recycle(id, old) {
+				return
+			}
+			if s.ConsumeRecycled(id) {
+				gotMarker.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if ended.Load() != 1 || recycled.Load() != 1 {
+		t.Fatalf("recycle hooks: onEnd=%d onRecycle=%d, want once", ended.Load(), recycled.Load())
+	}
+	// The winning recycler's reentrant onEnd consumes the marker; all other
+	// callers observe no marker. This checks the documented one-shot contract.
+	if gotMarker.Load() > 1 || s.ConsumeRecycled(id) {
+		t.Fatal("recycled marker was consumed more than once or remained after callback")
+	}
+}
+
+func TestRecycledMarkerClearedBeforeSameIDInsertion(t *testing.T) {
+	s := NewSessions()
+	id := "ks_reused"
+	s.recycled.Store(id, struct{}{})
+	replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}}
+	s.insert(id, replacement)
+	if s.ConsumeRecycled(id) {
+		t.Fatal("prior generation marker leaked into replacement")
+	}
+}
+
 func TestSessionsMaxAgeRecycleReason(t *testing.T) {
 	useV2Fixtures(t)
 	s := NewSessions()

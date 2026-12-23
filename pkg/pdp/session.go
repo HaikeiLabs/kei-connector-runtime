@@ -66,12 +66,13 @@ const SessionMaxAge = 8 * time.Hour
 // sync.Map, so concurrent calls on different sessions never wait on each
 // other. There is no session cap; the limit is the host.
 type Sessions struct {
-	byID     sync.Map // id -> *idSession
-	idleTTL  atomic.Int64
-	now      func() time.Time
-	onEnd    atomic.Pointer[func(id string)]
-	onReuse  atomic.Pointer[func(id string)] // recycle (max age) only
-	recycled sync.Map                        // id -> struct{}; consumed by the next sessionLive check
+	recycleMu sync.Mutex // orders byID insertion/removal with recycled marker consume/publication
+	byID      sync.Map   // id -> *idSession
+	idleTTL   atomic.Int64
+	now       func() time.Time
+	onEnd     atomic.Pointer[func(id string)]
+	onReuse   atomic.Pointer[func(id string)] // recycle (max age) only
+	recycled  sync.Map                        // id -> struct{}; one-shot, consumed by the next caller for that id
 }
 
 type idSession struct {
@@ -128,6 +129,7 @@ func validSubject(sub Subject) (Subject, error) {
 		sub.Enrollment = nil
 	}
 	sub.Enrollment = append(json.RawMessage(nil), sub.Enrollment...)
+	sub.Groups = append([]string(nil), sub.Groups...)
 	return sub, nil
 }
 
@@ -176,8 +178,18 @@ func (s *Sessions) create(sub Subject, pinned bool) (string, error) {
 	id := "ks_" + base64.RawURLEncoding.EncodeToString(b)
 	e := &idSession{sub: sub, pinned: pinned, startedAt: now.UnixNano()}
 	e.lastUsed.Store(now.UnixNano())
-	s.byID.Store(id, e)
+	s.insert(id, e)
 	return id, nil
+}
+
+// insert installs a session generation and clears any marker left by the
+// previous generation of the same id. Lock order is recycleMu before e.mu;
+// code must never acquire recycleMu while holding an entry lock.
+func (s *Sessions) insert(id string, e *idSession) {
+	s.recycleMu.Lock()
+	defer s.recycleMu.Unlock()
+	s.recycled.LoadAndDelete(id)
+	s.byID.Store(id, e)
 }
 
 // Get returns a copy of the subject of session id and marks the session used.
@@ -233,12 +245,8 @@ func (s *Sessions) live(id string) (*idSession, bool) {
 	}
 	e := v.(*idSession)
 	now := s.now()
-	if maxAge := s.maxAgeExpired(e, now); maxAge {
-		s.recycled.Store(id, struct{}{})
-		s.endID(id, e)
-		if fn := s.onReuse.Load(); fn != nil {
-			(*fn)(id)
-		}
+	if s.maxAgeExpired(e, now) {
+		s.recycle(id, e)
 		return nil, false
 	}
 	if s.expired(e, now) {
@@ -268,18 +276,51 @@ func (s *Sessions) EndID(id string) bool {
 // endID removes e if it is still the session stored under id, and runs the
 // end hook once.
 func (s *Sessions) endID(id string, e *idSession) bool {
-	if !s.byID.CompareAndDelete(id, e) {
-		return false
+	s.recycleMu.Lock()
+	e.mu.Lock()
+	ended := s.byID.CompareAndDelete(id, e)
+	e.mu.Unlock()
+	s.recycleMu.Unlock()
+	if ended {
+		s.callOnEnd(id)
 	}
+	return ended
+}
+
+// recycle atomically removes the exact expired generation and publishes its
+// one-shot marker. Losing a race to EndID or replacement has no marker or
+// callbacks. Hooks run after both lifecycle locks are released.
+func (s *Sessions) recycle(id string, e *idSession) bool {
+	s.recycleMu.Lock()
+	e.mu.Lock()
+	recycled := s.byID.CompareAndDelete(id, e)
+	if recycled {
+		s.recycled.Store(id, struct{}{})
+	}
+	e.mu.Unlock()
+	s.recycleMu.Unlock()
+	if recycled {
+		s.callOnEnd(id)
+		if fn := s.onReuse.Load(); fn != nil {
+			(*fn)(id)
+		}
+	}
+	return recycled
+}
+
+func (s *Sessions) callOnEnd(id string) {
 	if fn := s.onEnd.Load(); fn != nil {
 		(*fn)(id)
 	}
-	return true
 }
 
 // ConsumeRecycled reports whether id was recently recycled (max-age exceeded)
-// and removes it from the recycled set, so the next call sees session_not_found.
+// and removes its marker. The marker is one-shot per id: the first caller for
+// that id consumes it; later callers see session_not_found. Re-inserting the
+// same id clears the prior generation's marker.
 func (s *Sessions) ConsumeRecycled(id string) bool {
+	s.recycleMu.Lock()
+	defer s.recycleMu.Unlock()
 	_, loaded := s.recycled.LoadAndDelete(id)
 	return loaded
 }
