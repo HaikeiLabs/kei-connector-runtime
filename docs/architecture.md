@@ -376,29 +376,38 @@ exponential backoff (1 second to 15 minutes, with jitter).
 #### Records that cannot be sent
 
 This applies to `harness_tool` records on their way to `audit:flush`, and to the
-`credential` records of `kei-proxy run`. When the catalog answers `400`, `413`
-or `422`, the batch is split until the refused record stands alone. The rest
-are sent in order. The refused record is kept in `<path>.unsent`, one JSON
-object per line with `kept_at`, `reason`, `catalog_error` and the `record`:
+`credential` records of `kei-proxy run`. When the catalog refuses a batch, the
+batch is split until the refused record stands alone. Such a record is kept in
+`<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
+`catalog_error` and the `record`:
 
 | `reason` | What happened |
 |---|---|
-| `ciphertext_not_sent` | The ciphertext is over the catalog's limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`. The full record is in the file |
+| `ciphertext_not_sent` | The ciphertext is over the catalog's limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
 | `too_large` | The record is too large even without ciphertext. It was not sent |
 | `catalog_rejected` | The catalog refused the record. It was not sent |
 | `malformed` | The record does not follow the audit event contract. It was not sent |
 
-A record that was sent without `args_ciphertext` keeps `recipient_key_ids`, so
-the console can still show its arguments as encrypted although it has no
-ciphertext to decrypt.
+`audit:flush` gives the same `400` for one bad record and for a request it cannot
+read at all, for example after a catalog rollback. So a `400` or `422` counts
+against a `harness_tool` record only when the catalog accepted, in the same pass,
+every field that record carries. If the batch does not show that, the collector
+sends up to 60 later records from the queue, one at a time: the next 20, the
+newest 20, and 20 at random. They are sent again in their turn, and the catalog
+ignores the repeat. Until a record with those fields is accepted, the queue
+keeps its position and is retried with backoff, and the error says `the request
+may be at fault, so the queue waits` and names the fields. The records behind it
+wait too. For `credential` records, whose route judges each record by itself, a
+`400` or `422` always waits.
 
-`unsent` in `<path>.state` counts these records by reason. Each batch that adds
-some logs a warning, `audit records the control plane does not take as they are;
-kept on disk`, with the file's path and size. The file is readable by its owner
-only and leaves out the session token. It is not sent again, does not count
-towards `KEI_PROXY_AUDIT_MAX_BYTES`, and is never deleted automatically: delete
-it when you no longer need it. If the file cannot be written, the queue waits.
-After a crash a record can be in the file twice.
+`unsent` in `<path>.state` counts the kept records by reason. Each batch that
+adds some logs a warning with the file's path and size. The file is readable by
+its owner only and leaves out the session token. It is not sent again by itself,
+does not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, and is never deleted
+automatically. From 10 MiB each addition logs a second warning: move the file
+away or delete it when you no longer need it. If the file cannot be written, the
+queue waits. After a crash a record can be in the file twice, and a line cut
+short by the crash can stay in it.
 
 There are two ways to run the collector, for example from the local heartbeat
 service. Both use the same spool default as the hook:

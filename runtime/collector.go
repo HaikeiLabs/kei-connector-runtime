@@ -792,8 +792,8 @@ func (c *Collector) Run(ctx context.Context) (int, error) {
 	sent := 0
 	var skipped skippedRecords
 	defer func() { skipped.log(c.logger, c.jsonlPath) }()
-	for _, seg := range segs {
-		n, err := c.shipSegment(ctx, seg, st, &skipped)
+	for i := range segs {
+		n, err := c.shipSegment(ctx, segs[i:], st, &skipped)
 		sent += n
 		if err != nil {
 			return sent, err
@@ -882,8 +882,9 @@ func (c *Collector) reportLoss(st *collectorState, loss spoolLoss) error {
 	return c.writeState(*st)
 }
 
-func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *collectorState, skipped *skippedRecords) (int, error) {
-	skip := 0
+// shipSegment sends the first of segs. The others are only read, to look ahead.
+func (c *Collector) shipSegment(ctx context.Context, segs []spoolSegment, st *collectorState, skipped *skippedRecords) (int, error) {
+	seg, skip := segs[0], 0
 	if st.Segment == seg.seq {
 		skip = st.LinesSent
 	}
@@ -907,14 +908,22 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		if err != nil {
 			return err
 		}
-		if err := c.keepUnsent(skipped.unsent, st); err != nil {
-			return err
+		if len(skipped.refused.Refused) > 0 {
+			if err := c.judgeRefused(ctx, skipped.refused, segs, lineNo); err != nil {
+				return err
+			}
+			skipped.unsent = append(skipped.unsent, skipped.refused.Refused...)
 		}
-		skipped.unsent = nil
-		st.Segment, st.LinesSent = seg.seq, lineNo
-		skipped.moveQuarantined(st)
+		err = c.advance(seg, lineNo, st, func() error {
+			if err := c.keepUnsent(skipped.unsent, st); err != nil {
+				return err
+			}
+			skipped.moveQuarantined(st)
+			return c.writeState(*st)
+		})
+		skipped.unsent, skipped.refused = nil, HarnessAuditFlushResult{}
 		batch = batch[:0]
-		return c.writeState(*st)
+		return err
 	}
 	for {
 		line, err := nextSpoolLine(r)
@@ -941,14 +950,38 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		}
 	}
 
-	st.Segment, st.LinesSent = 0, 0
-	if err := c.writeState(*st); err != nil {
-		return sent, err
-	}
-	if err := removeFile(seg.path); err != nil {
-		return sent, fmt.Errorf("delete shipped audit segment: %w", err)
-	}
-	return sent, nil
+	return sent, c.advance(seg, 0, st, func() error {
+		// The position first, so that no crash leaves it on a deleted segment.
+		if err := c.writeState(*st); err != nil {
+			return err
+		}
+		if err := removeFile(seg.path); err != nil {
+			return fmt.Errorf("delete shipped audit segment: %w", err)
+		}
+		return nil
+	})
+}
+
+// advance sets st to the position after line of seg, or to none for line 0, and
+// runs record, which saves it. Another sender may be working on the same queue: under the queue's
+// lock, and from the state on disk, only the first to get here records a batch.
+func (c *Collector) advance(seg spoolSegment, line int, st *collectorState, record func() error) error {
+	return c.spool.withLock(func() error {
+		if saved, err := readCollectorState(c.statePath); err == nil {
+			*st = *saved
+		}
+		if _, err := os.Stat(seg.path); os.IsNotExist(err) {
+			return nil // sent, set aside or evicted meanwhile
+		}
+		if line > 0 && st.Segment == seg.seq && st.LinesSent >= line {
+			return nil
+		}
+		st.Segment, st.LinesSent = seg.seq, line
+		if line == 0 {
+			st.Segment = 0
+		}
+		return record()
+	})
 }
 
 type skippedRecords struct {
@@ -963,8 +996,10 @@ type skippedRecords struct {
 	// decisionQuarantined holds decision records dropped since the collector
 	// state was last written, by reason code.
 	decisionQuarantined map[string]int
-	// unsent holds the current batch's records to keep on disk.
-	unsent []UnsentRecord
+	// unsent holds the current batch's records to keep on disk, and refused
+	// those still to be judged.
+	unsent  []UnsentRecord
+	refused HarnessAuditFlushResult
 }
 
 func (s *skippedRecords) addQuarantined(counts map[string]int) {
@@ -1089,6 +1124,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
 		skipped.unsent = append(skipped.unsent, res.Unsent...)
+		skipped.refused = res
 		c.trace.adopt(res.Canonical)
 	}
 	credentialShipped := c.CredentialClient != nil

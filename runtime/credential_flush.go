@@ -131,7 +131,12 @@ func (c *credentialFlushClient) FlushCredential(ctx context.Context, records []j
 	}
 	send := func(items []credentialItem) error { return c.flushChunk(ctx, items, &res) }
 	alone := func(item credentialItem, answer *decisionFlushHTTPError) error {
-		res.Unsent = append(res.Unsent, unsentRefused(item.raw, answer))
+		if !answer.tooLarge() {
+			// This route judges each record in a 200 answer, so the request is
+			// at fault.
+			return fmt.Errorf("credential %w", answer)
+		}
+		res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer.answer(), Record: item.raw})
 		return nil
 	}
 	for len(items) > 0 {

@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 )
 
 const catalogBodyLimit = 1 << 20
@@ -37,6 +39,8 @@ type limitedCatalog struct {
 	bodySizes []int
 	arrived   []string // record IDs in the order they were first stored
 	stored    map[string]map[string]any
+	unknown   string // a field this control plane does not know
+	html      int    // a status that something in front answers to everything
 }
 
 func newLimitedCatalog() *limitedCatalog {
@@ -54,6 +58,10 @@ func (c *limitedCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.down != nil && c.down(c.requests) {
 		answer(http.StatusServiceUnavailable, `{"error":{"status":"UNAVAILABLE","message":"try later"}}`)
+		return
+	}
+	if c.html != 0 {
+		answer(c.html, "<html>Bad Request</html>")
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, c.limit))
@@ -87,7 +95,7 @@ func (c *limitedCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, rec := range req.Records {
-		if rec["tool"] == "refused" {
+		if _, ok := rec[c.unknown]; ok || rec["tool"] == "refused" {
 			answer(http.StatusBadRequest, `{"error":{"status":"INVALID_ARGUMENT","message":"invalid request body"}}`)
 			return
 		}
@@ -135,7 +143,7 @@ func (q *largeQueue) call(id, tool string, n int) {
 	if n > 0 {
 		cipher = `"args_ciphertext":"` + strings.Repeat("QUFB", n/4) + `","recipient_key_ids":["rk-1"],`
 	}
-	q.append(EventClassHarnessTool, fmt.Sprintf(`{"event_class":"harness_tool","harness_kind":"claude","session_id":"ks_secret","tool_use_id":%q,"phase":"pre","tool":%q,%s"native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":"2026-10-06T12:00:00Z"}`, id, tool, cipher))
+	q.append(EventClassHarnessTool, fmt.Sprintf(`{"event_class":"harness_tool","harness_kind":"claude","session_id":"ks_secret","harness_session_id":"sess-1","tool_use_id":%q,"phase":"pre","tool":%q,%s"native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":"2026-10-06T12:00:00Z"}`, id, tool, cipher))
 }
 
 // credentialRun queues a credential record whose ciphertext has n bytes.
@@ -149,6 +157,7 @@ func (q *largeQueue) credentialRun(id, command string, n int) {
 func (q *largeQueue) start(batch int) *Collector {
 	c := NewCollector(q.path, nil, batch)
 	client := NewHarnessAuditFlushClientFromConfig(q.cfg, 10*time.Second)
+	client.(*harnessAuditFlushClient).pause = 0
 	c.HarnessAuditClient = client
 	c.CredentialClient = NewCredentialFlushClientFromConfig(q.cfg, 10*time.Second)
 	c.logger = slog.New(slog.NewJSONHandler(q.logs, nil))
@@ -399,6 +408,7 @@ func TestCrashBeforeTheCursorIsSaved(t *testing.T) {
 func TestUnsentFileCannotBeWritten(t *testing.T) {
 	q := newLargeQueue(t)
 	q.call("bad", "refused", 0)
+	q.call("a", "Bash", 0)
 	if err := os.Mkdir(q.path+".unsent", 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +465,8 @@ func TestUnsentRecordsFollowTheirQueue(t *testing.T) {
 }
 
 // TestLargeBatchesKeepOrderAndEveryRecord runs random queues with random record
-// sizes, batch sizes, body limits, outages and restarts.
+// sizes, batch sizes, body limits, outages and restarts. Half of them hold
+// refused records.
 func TestLargeBatchesKeepOrderAndEveryRecord(t *testing.T) {
 	for seed := range uint64(24) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -474,7 +485,7 @@ func TestLargeBatchesKeepOrderAndEveryRecord(t *testing.T) {
 					id := fmt.Sprintf("r%03d", queued)
 					queued++
 					size := int(q.catalog.limit) * []int{0, 1, 20, 50, 110}[r.IntN(5)] / 100
-					if r.IntN(6) == 0 {
+					if seed%2 == 0 && r.IntN(4) == 0 {
 						refused[id] = true
 						q.call(id, "refused", 100)
 						continue
@@ -488,6 +499,10 @@ func TestLargeBatchesKeepOrderAndEveryRecord(t *testing.T) {
 				enqueue()
 				_, _ = q.start(1 + r.IntN(8)).Run(context.Background()) // may stop part way
 			}
+			last := fmt.Sprintf("r%03d", queued) // a refused record waits for an accepted one
+			queued++
+			accepted = append(accepted, last)
+			q.call(last, "Bash", 100)
 			for try := 0; ; try++ {
 				if _, err := q.start(1 + r.IntN(8)).Run(context.Background()); err == nil {
 					break
@@ -496,6 +511,9 @@ func TestLargeBatchesKeepOrderAndEveryRecord(t *testing.T) {
 				} else if try > 60 {
 					t.Fatalf("the queue does not empty: %v", err)
 				}
+			}
+			if len(refused) > 0 { // looking ahead sends a later record early
+				slices.Sort(q.catalog.arrived)
 			}
 			q.wantArrived(accepted...)
 			q.wantEmpty()
@@ -541,4 +559,243 @@ func TestSkippedRecordsAreLogged(t *testing.T) {
 	if lines := q.logs.lines(`"skipped":1`); len(lines) != 1 || !strings.Contains(lines[0], "INVALID_OUTCOME") {
 		t.Errorf("log: %v", lines)
 	}
+}
+
+func (q *largeQueue) wantWaiting(why string) {
+	q.t.Helper()
+	_, err := q.start(100).Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "waits") || !strings.Contains(err.Error(), "status 4") {
+		q.t.Fatalf("%s: err %v", why, err)
+	}
+	if len(q.kept()) != 0 {
+		q.t.Fatalf("%s: set aside %d records", why, len(q.kept()))
+	}
+}
+
+// TestRefusedRequestSetsNothingAside: when no record is accepted, the request
+// may be at fault. The queue waits, and arrives when that is over.
+func TestRefusedRequestSetsNothingAside(t *testing.T) {
+	for name, fault := range map[string]func(*limitedCatalog, bool){
+		"a field every record carries": func(c *limitedCatalog, on bool) { c.unknown = map[bool]string{true: "recipient_key_ids"}[on] },
+		"400 from something in front":  func(c *limitedCatalog, on bool) { c.html = map[bool]int{true: 400}[on] },
+		"422 from something in front":  func(c *limitedCatalog, on bool) { c.html = map[bool]int{true: 422}[on] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := newLargeQueue(t)
+			var want []string
+			for i := range 120 {
+				want = append(want, fmt.Sprintf("c%03d", i))
+				q.call(want[i], "Bash", 100)
+			}
+			fault(q.catalog, true)
+			q.wantWaiting(name)
+			fault(q.catalog, false)
+			q.run()
+			q.wantArrived(want...)
+			q.wantEmpty()
+			if len(q.kept()) != 0 {
+				t.Errorf("set aside: %d", len(q.kept()))
+			}
+		})
+	}
+}
+
+// TestFieldOnlySomeRecordsCarry: a control plane that does not know a field
+// accepts the records without it. That proves nothing about the others.
+func TestFieldOnlySomeRecordsCarry(t *testing.T) {
+	q := newLargeQueue(t)
+	q.catalog.unknown = "args_ciphertext"
+	q.call("plain", "Bash", 0)
+	q.call("encrypted", "Bash", 100)
+	q.call("plain2", "Bash", 0)
+	q.wantWaiting("a field only some records carry")
+	q.catalog.unknown = ""
+	q.run()
+	q.wantArrived("plain", "plain2", "encrypted")
+	q.wantEmpty()
+}
+
+// TestLoneRefusedRecordWaits until a record with the same fields is accepted.
+func TestLoneRefusedRecordWaits(t *testing.T) {
+	q := newLargeQueue(t)
+	q.call("bad", "refused", 100)
+	q.wantWaiting("alone")
+	q.call("plain", "Bash", 0)
+	q.wantWaiting("no accepted record has a ciphertext")
+	q.call("a", "Bash", 100)
+	q.run()
+	q.wantArrived("plain", "a")
+	q.wantKept("bad", "catalog_rejected")
+	q.wantEmpty()
+}
+
+// TestManyRefusedRecordsFirst: good records behind any number of refused ones
+// free the queue, also when those fill whole batches.
+func TestManyRefusedRecordsFirst(t *testing.T) {
+	previous := lookAheadEach
+	defer func() { lookAheadEach = previous }()
+	for _, each := range []int{1, 20} {
+		lookAheadEach = each
+		q := newLargeQueue(t)
+		for i := range 30 {
+			q.call(fmt.Sprintf("bad%02d", i), "refused", 100)
+			if i == 14 {
+				q.call("middle", "Bash", 100)
+			}
+		}
+		runs := 0
+		for ; runs < 2000; runs++ {
+			if _, err := q.start(4).Run(context.Background()); err == nil {
+				break
+			}
+			// The records after middle wait for a good one behind them.
+			if len(q.kept()) >= 15 {
+				q.call("last", "Bash", 100)
+			}
+		}
+		q.wantArrived("middle", "last")
+		q.wantEmpty()
+		if len(q.kept()) != 30 {
+			t.Errorf("look ahead %d: %d set aside after %d runs, want 30", each, len(q.kept()), runs)
+		}
+	}
+}
+
+// TestLookAheadFindsALaterSegment: the accepted record can be in another file.
+func TestLookAheadFindsALaterSegment(t *testing.T) {
+	q := newLargeQueue(t)
+	q.call("bad", "refused", 100)
+	q.wantWaiting("alone") // sealed the segment
+	q.call("a", "Bash", 100)
+	q.run()
+	q.wantArrived("a")
+	q.wantKept("bad", "catalog_rejected")
+}
+
+// TestLookAheadStampsLikeTheQueue: a record sent early is stored first, so it
+// must carry the trace it would get in its turn.
+func TestLookAheadStampsLikeTheQueue(t *testing.T) {
+	q := newLargeQueue(t)
+	q.call("bad", "refused", 100)
+	q.call("a", "Bash", 100)
+	c := q.start(1)
+	var features CatalogFeatures
+	features.Set([]string{FeatureTraceRefV1})
+	c.EnableTraceStamping(NewTraceStamper(sessionid.New(), &features))
+	if _, err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if q.catalog.stored["a"]["trace"] == nil {
+		t.Errorf("sent early without its trace: %v", q.catalog.stored["a"])
+	}
+}
+
+// TestPartialWriteIsUndone: a disk that fills up during a write leaves the file
+// as it was, and the record is kept in full later.
+func TestPartialWriteIsUndone(t *testing.T) {
+	q := newLargeQueue(t)
+	q.call("bad", "refused", 1000)
+	q.call("a", "Bash", 1000)
+	writeUnsent = func(f *os.File, data []byte) error {
+		_, _ = f.Write(data[:len(data)/2])
+		return errors.New("disk full")
+	}
+	defer func() { writeUnsent = writeAll }()
+	for range 2 {
+		if _, err := q.start(100).Run(context.Background()); err == nil {
+			t.Fatal("no error")
+		}
+		if info, err := os.Stat(q.path + ".unsent"); err != nil || info.Size() != 0 {
+			t.Fatalf("a fragment of %d bytes stays, err %v", info.Size(), err)
+		}
+	}
+	writeUnsent = writeAll
+	q.run()
+	q.wantKept("bad", "catalog_rejected")
+}
+
+// TestFragmentOfACrash is closed off, so no record is glued to it.
+func TestFragmentOfACrash(t *testing.T) {
+	q := newLargeQueue(t)
+	q.call("bad", "refused", 100)
+	q.call("a", "Bash", 100)
+	const fragment = `{"reason":"catalog_rejected","record":{"tool_use`
+	if err := os.WriteFile(q.path+".unsent", []byte(fragment), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q.run()
+	data, err := os.ReadFile(q.path + ".unsent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 2 || lines[0] != fragment || !json.Valid([]byte(lines[1])) {
+		t.Errorf("%d lines: %q", len(lines), lines)
+	}
+}
+
+// TestSendersAtOnceKeepARecordOnce: every sender reads the same queue, and only
+// the one that moves the cursor keeps and counts the record.
+func TestSendersAtOnceKeepARecordOnce(t *testing.T) {
+	for range 5 {
+		q := newLargeQueue(t)
+		var good []string
+		for i := range 6 {
+			q.call(fmt.Sprintf("bad%d", i), "refused", 100)
+			good = append(good, fmt.Sprintf("good%d", i))
+			q.call(good[i], "Bash", 100)
+		}
+		var wg sync.WaitGroup
+		for range 3 {
+			c := q.start(4)
+			wg.Go(func() { _, _ = c.Run(context.Background()) })
+		}
+		wg.Wait()
+		q.run()
+		q.wantEmpty()
+		slices.Sort(q.catalog.arrived)
+		q.wantArrived(good...)
+		for i := range 6 {
+			q.wantKept(fmt.Sprintf("bad%d", i), "catalog_rejected")
+		}
+		if got := q.counted()["catalog_rejected"]; got != 6 {
+			t.Errorf("counted %d, want 6", got)
+		}
+	}
+}
+
+// TestLargeUnsentFileWarns once it is over the size the docs name.
+func TestLargeUnsentFileWarns(t *testing.T) {
+	const message = "delete it or move it away"
+	for _, over := range []bool{false, true} {
+		q := newLargeQueue(t)
+		q.call("bad", "refused", 0)
+		q.call("a", "Bash", 0)
+		size := 9 << 20
+		if over {
+			size = 10 << 20
+		}
+		if err := os.WriteFile(q.path+".unsent", append(bytes.Repeat([]byte(" "), size-1), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		q.run()
+		if lines := q.logs.lines(message); (len(lines) == 1) != over {
+			t.Errorf("over %v: %v", over, lines)
+		}
+	}
+}
+
+// TestRefusedCredentialRequestWaits: that route judges each record in a 200
+// answer, so a 400 is about the request.
+func TestRefusedCredentialRequestWaits(t *testing.T) {
+	q := newLargeQueue(t)
+	q.credentialRun("a", "tool", 10)
+	q.catalog.html = 400
+	if _, err := q.start(100).Run(context.Background()); err == nil || len(q.kept()) != 0 {
+		t.Fatalf("err %v, set aside %d", err, len(q.kept()))
+	}
+	q.catalog.html = 0
+	q.run()
+	q.wantArrived("a")
+	q.wantEmpty()
 }

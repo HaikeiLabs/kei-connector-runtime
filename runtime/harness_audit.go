@@ -52,6 +52,11 @@ type HarnessAuditFlushResult struct {
 	Canonical CanonicalIDs
 	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
+	// Refused lists the records answered 400 or 422 alone. Whether they or the
+	// request is at fault is open; see judgeRefused.
+	Refused []UnsentRecord
+
+	accepted map[string]bool // the fields of accepted records
 }
 
 // harnessAuditRecord is the HP harness audit event contract (2026-10-06): the
@@ -181,6 +186,7 @@ type harnessAuditFlushClient struct {
 	client      *http.Client
 	requestMu   sync.Mutex
 	nextRequest time.Time
+	pause       time.Duration // between requests
 }
 
 // NewHarnessAuditFlushClientFromConfig returns nil without a runtime token:
@@ -194,6 +200,7 @@ func NewHarnessAuditFlushClientFromConfig(cfg CollectorConfig, timeout time.Dura
 		path:    "/api/v1/runtime/audit:flush",
 		headers: map[string]string{"Authorization": "Bearer " + cfg.Token()},
 		client:  runtimetoken.NewHTTPClient(timeout),
+		pause:   100 * time.Millisecond,
 	}
 }
 
@@ -245,9 +252,9 @@ func harnessAuditFits(items []harnessAuditItem) int {
 // at-least-once: a failed request returns an error so the collector keeps its
 // cursor and retries. A record the catalog will not take as it is never holds
 // up the others: it is listed in Unsent, and sent without its ciphertext when
-// only that is too large.
+// only that is too large, or in Refused.
 func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (HarnessAuditFlushResult, error) {
-	var res HarnessAuditFlushResult
+	res := HarnessAuditFlushResult{accepted: map[string]bool{}}
 	items := make([]harnessAuditItem, 0, len(records))
 	for _, raw := range records {
 		rec, ok := harnessAuditRecordFrom(raw)
@@ -277,11 +284,16 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		if err == nil {
 			res.Upserted += n
 			res.Canonical.add(canonical)
+			for _, item := range items {
+				for _, field := range wireFields(item.body) {
+					res.accepted[field] = true
+				}
+			}
 		}
 		return err
 	}
 	alone := func(item harnessAuditItem, answer *decisionFlushHTTPError) error {
-		if answer.statusCode == http.StatusRequestEntityTooLarge && item.rec.ArgsCiphertext != "" {
+		if answer.tooLarge() && item.rec.ArgsCiphertext != "" {
 			if err := item.dropCiphertext(); err != nil {
 				return fmt.Errorf("marshal harness_tool audit flush: %w", err)
 			}
@@ -294,7 +306,11 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 				return err
 			}
 		}
-		res.Unsent = append(res.Unsent, unsentRefused(item.raw, answer))
+		if answer.tooLarge() {
+			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer.answer(), Record: item.raw})
+		} else {
+			res.Refused = append(res.Refused, UnsentRecord{Reason: quarantineCatalogRejected, CatalogError: answer.answer(), Record: item.raw, fields: wireFields(item.body)})
+		}
 		return nil
 	}
 	for len(items) > 0 {
@@ -329,7 +345,7 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (
 		}
 	}
 	resp, err := c.client.Do(req)
-	c.nextRequest = time.Now().Add(100 * time.Millisecond)
+	c.nextRequest = time.Now().Add(c.pause)
 	if err != nil {
 		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit flush request failed: %w", err)
 	}

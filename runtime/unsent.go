@@ -31,11 +31,13 @@ type UnsentRecord struct {
 	// contents.
 	CatalogError string
 	Record       json.RawMessage
+
+	fields []string // the fields it was sent with, for judgeRefused
 }
 
-// refusal returns the control plane's answer if it refused the records
-// themselves, so that a smaller request can isolate the one at fault. Any other
-// error is about the connection, the credential or load, and is retried whole.
+// refusal returns the control plane's answer if it may be about the records, so
+// that a smaller request can show which. Any other error is about the
+// connection, the credential or load, and is retried whole.
 func refusal(err error) *decisionFlushHTTPError {
 	var answer *decisionFlushHTTPError
 	if errors.As(err, &answer) && answer.rejectsRecords() {
@@ -44,12 +46,12 @@ func refusal(err error) *decisionFlushHTTPError {
 	return nil
 }
 
-func unsentRefused(raw json.RawMessage, answer *decisionFlushHTTPError) UnsentRecord {
-	reason := quarantineCatalogRejected
-	if answer.statusCode == http.StatusRequestEntityTooLarge {
-		reason = unsentTooLarge
-	}
-	return UnsentRecord{Reason: reason, CatalogError: fmt.Sprintf("status %d %s", answer.statusCode, answer.detail()), Record: raw}
+func (e *decisionFlushHTTPError) tooLarge() bool {
+	return e.statusCode == http.StatusRequestEntityTooLarge
+}
+
+func (e *decisionFlushHTTPError) answer() string {
+	return fmt.Sprintf("status %d %s", e.statusCode, e.detail())
 }
 
 // sendSplitting sends items in order. When the control plane refuses them it
@@ -71,7 +73,7 @@ func sendSplitting[T any](items []T, send func([]T) error, alone func(T, *decisi
 }
 
 // keepUnsent appends records to <queue>.unsent and counts them in st. The caller
-// saves st, and with it the cursor, only after this succeeds: a crash between
+// holds the queue's lock, and saves st, with the cursor, only after this succeeds: a crash between
 // the two can keep a record twice, but never loses one. Nothing deletes the
 // file, so the log line carries its size.
 func (c *Collector) keepUnsent(records []UnsentRecord, st *collectorState) error {
@@ -109,10 +111,18 @@ func (c *Collector) keepUnsent(records []UnsentRecord, st *collectorState) error
 		c.logger.Warn("audit records the control plane does not take as they are; kept on disk",
 			"path", path, "reason", reason, "records", counts[reason], "file_bytes", size, "catalog_error", answers[reason])
 	}
+	if size > unsentWarnBytes {
+		c.logger.Warn("the file of unsent audit records is large and nothing deletes it; delete it or move it away when you no longer need it",
+			"path", path, "file_bytes", size, "warn_bytes", unsentWarnBytes)
+	}
 	return nil
 }
 
-const unsentSuffix = ".unsent"
+const (
+	unsentSuffix = ".unsent"
+	// unsentWarnBytes is the size from which each addition logs a warning.
+	unsentWarnBytes = 10 << 20
+)
 
 // withoutSessionToken drops the raw session token, which the queue holds only
 // until a record is sent.
@@ -129,16 +139,39 @@ func withoutSessionToken(record json.RawMessage) json.RawMessage {
 	return out
 }
 
-// appendSynced appends data to an owner-only file and returns its new size.
-func appendSynced(path string, data []byte) (int64, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+// writeUnsent is replaced by tests to act as a full disk.
+var writeUnsent = writeAll
+
+func writeAll(f *os.File, data []byte) error {
+	_, err := f.Write(data)
+	return err
+}
+
+// appendSynced appends whole lines to an owner-only file and returns its new
+// size. A failed write is undone. A fragment that a crash left behind is ended
+// first, so that no record is glued to it.
+func appendSynced(path string, data []byte) (size int64, err error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return 0, err
 	}
-	_, err = f.Write(data)
-	info, statErr := f.Stat()
-	if err := errors.Join(err, statErr, f.Sync(), f.Close()); err != nil {
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
 		return 0, err
 	}
-	return info.Size(), nil
+	old := info.Size()
+	if old > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, old-1); err != nil {
+			return 0, err
+		}
+		if last[0] != '\n' {
+			data = append([]byte{'\n'}, data...)
+		}
+	}
+	if err := errors.Join(writeUnsent(f, data), f.Sync()); err != nil {
+		return 0, errors.Join(err, f.Truncate(old))
+	}
+	return old + int64(len(data)), nil
 }
