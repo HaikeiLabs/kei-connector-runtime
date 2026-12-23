@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine AS builder
+FROM public.ecr.aws/docker/library/golang:1.27-alpine AS builder
 
 WORKDIR /build
 
@@ -33,7 +33,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" go build -tags "$GO_TAGS" -o kei-proxy ./cmd/kei-proxy
 
-FROM alpine:3.25
+FROM public.ecr.aws/docker/library/alpine:3.25
 
 RUN apk --no-cache add ca-certificates
 
