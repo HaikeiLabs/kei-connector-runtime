@@ -46,6 +46,7 @@ const (
 // separate from the one-shot stdin/stdout commands so existing harnesses keep
 // their process protocol unchanged.
 func runServe(args []string) int {
+	defer useLogFile()()
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "serve does not accept positional arguments")
 		return 1

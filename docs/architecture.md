@@ -655,6 +655,38 @@ Without `--output jsonl` the legacy contract is unchanged: one identity line on
 stdout, the v1 body `{"runtime_version": ...}`, and exit `1` on a failure that
 a retry cannot clear.
 
+## Log files
+
+kei-proxy logs to stderr, and whatever started it decides where that goes:
+journald, a container log, or a file named by launchd. launchd never shortens
+its file. To let kei-proxy keep its own log small, set `KEI_LOG_FILE` to an
+absolute path. A `~` is not expanded.
+
+| | |
+| --- | --- |
+| Commands that use it | `serve`, `runtime heartbeat` and `collector --poll`. All others, hooks included, stay on stderr |
+| Files | `<path>`, then `<path>.1` and `<path>.2`, the oldest. Each holds at most 5 MiB, so 15 MiB per process |
+| Mode | `0600`, also for a file that was there before. A missing folder is created with `0700` |
+| Not set | Nothing changes: everything goes to stderr |
+
+- **One process per file.** The process holds a lock on `<path>.lock`. A second
+  one with the same path logs `kei_log_file_unavailable` and stays on stderr, so
+  give `serve` and `runtime heartbeat` different paths.
+- **The file cannot be used** at start: the folder is read-only, the path is a
+  link or not absolute, or stderr or stdout already goes to that file. kei-proxy
+  logs `kei_log_file_unavailable` with the reason and runs on stderr.
+- **The file cannot be written later,** for example on a full disk. That line
+  and the next ones go to stderr, after one `kei_log_file_unavailable` warning.
+  kei-proxy tries the file again after a minute.
+- **The file is deleted or renamed by something else.** kei-proxy notices within
+  a minute of logging and starts a new one. Lines in between go to the old file.
+- **Still on stderr:** a crash report, and errors printed before the command
+  starts. Output on stdout does not move either. Keep sending both somewhere.
+
+The lock file is empty and stays after kei-proxy stops. Do not delete it while
+kei-proxy runs: a second process could then use the same log. The state cleaner
+does not touch log files.
+
 ## Releases
 
 `kei-proxy` is released by `.github/workflows/release.yaml` to the shared

@@ -29,6 +29,9 @@ func runCollector(args []string) int {
 		}
 		return 1
 	}
+	if *poll {
+		defer useLogFile()()
+	}
 
 	cfg := configFromEnv()
 	if *jsonlPath == "" {

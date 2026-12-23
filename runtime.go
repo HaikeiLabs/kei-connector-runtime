@@ -36,6 +36,7 @@ func runRuntime(args []string) int {
 	case "bootstrap":
 		return runRuntimeBootstrap(args[1:], os.Stdout, os.Stderr, configFromEnv(), NewRuntimeClient)
 	case "heartbeat":
+		defer useLogFile()()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runRuntimeHeartbeat(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr, configFromEnv(), os.Getenv, NewRuntimeClient)
