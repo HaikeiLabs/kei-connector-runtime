@@ -36,3 +36,19 @@ func TestWorkflowsSupportMergeQueue(t *testing.T) {
 		t.Error("release.yaml must not run for merge queue entries")
 	}
 }
+
+// TestImagesComeFromAMirror: the CI runners have no Docker Hub login, and its
+// limit for pulls without one stops the job before any test runs.
+func TestImagesComeFromAMirror(t *testing.T) {
+	ci := readReleaseFile(t, filepath.Join(".github", "workflows", "ci.yaml"))
+	images := regexp.MustCompile(`(?m)^\s+(?:container|image):\s*(\S+)`).FindAllStringSubmatch(ci, -1)
+	bases := regexp.MustCompile(`(?m)^FROM\s+(\S+)`).FindAllStringSubmatch(readReleaseFile(t, "Dockerfile"), -1)
+	if len(images) != 1 || len(bases) != 2 {
+		t.Fatalf("found %d job images and %d base images, want 1 and 2", len(images), len(bases))
+	}
+	for _, m := range append(images, bases...) {
+		if !strings.HasPrefix(m[1], "public.ecr.aws/docker/library/") {
+			t.Errorf("%s does not come from public.ecr.aws/docker/library", m[1])
+		}
+	}
+}

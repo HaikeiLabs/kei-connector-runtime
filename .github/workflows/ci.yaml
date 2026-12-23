@@ -28,7 +28,7 @@ jobs:
     runs-on:
       group: cloudflare-docker-ci
       labels: kei-docker-ci-cf
-    container: golang:1.27-bookworm
+    container: public.ecr.aws/docker/library/golang:1.27-bookworm
     timeout-minutes: 30
     env:
       CGO_ENABLED: "1"
