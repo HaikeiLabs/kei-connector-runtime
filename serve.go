@@ -170,7 +170,8 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		}()
 	}
 	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
-	queueOwner := newQueueOwner(ctx, cfg, auditPath) // before the first policy sync
+	// Before the first policy sync. Its answer can come before the refresher's.
+	queueOwner := newQueueOwner(cfg, auditPath, func(id *RuntimeIdentity) { features.Set(id.ContractFeatures) })
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
 		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownTimeout)
@@ -190,6 +191,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 				if err != nil {
 					return nil, err
 				}
+				features.Set(id.ContractFeatures) // before Confirm lets the queue go
 				queueOwner.Confirm(id.ID)
 				return identityFromRoot(id), nil
 			},

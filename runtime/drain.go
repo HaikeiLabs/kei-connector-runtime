@@ -13,28 +13,32 @@ import (
 	"time"
 )
 
-// QueueLeft counts the records of one audit queue that the control plane has
-// not confirmed.
+// QueueLeft says what Drain left of one audit queue.
 type QueueLeft struct {
 	Path string
-	// Queued records still wait to be sent. Err says why, when the last try
-	// failed.
+	// Queued records still wait to be sent. Err says why.
 	Queued int64
 	Err    error
-	// Unsent counts the lines of <queue>.unsent by reason.
-	Unsent map[string]int64
-	// SetAside counts the unsent records of other installations' queues.
-	SetAside int64
-	// Busy is true when another process held the queue's lock, so records it
-	// moved meanwhile can make the count wrong.
+	// Unknown is true when the queue could not be counted.
+	Unknown bool
+	// Busy is true when the queue was counted without its lock, so records that
+	// another process moved meanwhile can make the numbers wrong.
 	Busy bool
+	// NoCiphertext counts the records that arrived without their ciphertext.
+	NoCiphertext int64
+	// SetAside counts the records that no run sends, by reason: those Drain
+	// set aside itself, and those it found.
+	SetAside, SetAsideEarlier map[string]int64
 }
 
-// Total is the number of records left for any reason.
-func (l QueueLeft) Total() int64 {
-	n := l.Queued + l.SetAside
-	for _, unsent := range l.Unsent {
-		n += unsent
+// setAsideOther is the reason of the records in another installation's queue.
+const setAsideOther = "belongs to another installation"
+
+// Left is the number of records this run did not deliver.
+func (l QueueLeft) Left() int64 {
+	n := l.Queued
+	for _, aside := range l.SetAside {
+		n += aside
 	}
 	return n
 }
@@ -43,54 +47,45 @@ func (l QueueLeft) Total() int64 {
 // what is left. It returns within limit, or soon after ctx ends. Another
 // process may write to the queue or send it at the same time.
 func (c *Collector) Drain(ctx context.Context, limit time.Duration) QueueLeft {
-	reserve := min(time.Second, limit/5) // to count at the end
+	left := QueueLeft{Path: c.jsonlPath}
+	earlier, _ := countSetAside(c.jsonlPath) // if it fails, all count as new
+	reserve := min(time.Second, limit/5)     // to count at the end
 	sendCtx, cancel := context.WithTimeout(ctx, limit-reserve)
 	defer cancel()
-	var cause error // of the last try that ran to its end
-	for wait := time.Second; ; {
-		_, err := c.Run(sendCtx)
-		pause := 50 * time.Millisecond // hooks added records meanwhile
-		switch {
-		case err == nil:
-			cause, wait = nil, time.Second
-			if left, err := c.countLeft(sendCtx); err == nil && left.Queued == 0 {
-				return left
-			}
-		case sendCtx.Err() != nil:
-			if cause == nil {
-				cause = err
-			}
-		default:
-			cause = err
-			pause, wait = wait, min(2*wait, 5*time.Second)
-			if delay, throttled := lifecycleRetryDelay(err); throttled {
-				pause = delay
-			}
-		}
-		// Without time for another try, there is nothing to wait for.
-		if deadline, _ := sendCtx.Deadline(); sendCtx.Err() == nil && time.Until(deadline) > pause {
-			select {
-			case <-sendCtx.Done():
-			case <-time.After(pause):
-				continue
-			}
-		}
-		break
-	}
+	_, cause := c.SendAll(sendCtx)
+
 	countCtx, cancelCount := context.WithTimeout(context.WithoutCancel(ctx), reserve/2)
 	defer cancelCount()
-	left, err := c.countLeft(countCtx)
+	var err error
+	if left.Queued, left.Busy, err = c.queued(countCtx); err == nil {
+		left.SetAside, err = countSetAside(c.jsonlPath)
+	}
 	switch {
 	case err != nil:
-		cause = errors.Join(cause, err)
+		left.Unknown = true
+		left.Err = errors.Join(cause, fmt.Errorf("count the audit queue: %w", err))
+	case left.Queued == 0 && left.Busy:
+		left.Unknown = true // a queue being moved can look empty
+		left.Err = errors.Join(cause, errors.New("the queue's lock was not available"))
 	case left.Queued == 0:
-		return left
 	case ctx.Err() != nil:
-		cause = fmt.Errorf("stopped by a signal: %w", orUnfinished(cause))
+		left.Err = fmt.Errorf("stopped by a signal: %w", orUnfinished(cause))
 	default:
-		cause = fmt.Errorf("time limit of %s: %w", limit, orUnfinished(cause))
+		left.Err = fmt.Errorf("time limit of %s: %w", limit, orUnfinished(cause))
 	}
-	left.Err = cause
+	left.NoCiphertext = left.SetAside[unsentCiphertext]
+	delete(left.SetAside, unsentCiphertext)
+	delete(earlier, unsentCiphertext)
+	left.SetAsideEarlier = map[string]int64{}
+	for reason, n := range left.SetAside {
+		if old := min(n, earlier[reason]); old > 0 {
+			left.SetAsideEarlier[reason] = old
+			left.SetAside[reason] = n - old
+		}
+		if left.SetAside[reason] == 0 {
+			delete(left.SetAside, reason)
+		}
+	}
 	return left
 }
 
@@ -101,49 +96,100 @@ func orUnfinished(cause error) error {
 	return cause
 }
 
-// countLeft counts under the queue's lock, or without it when ctx ends first.
-func (c *Collector) countLeft(ctx context.Context) (QueueLeft, error) {
-	left := QueueLeft{Path: c.jsonlPath}
+// SendAll sends until the queue is empty or ctx, which needs a deadline, ends.
+// After an error it tries again, with a short backoff. It returns the number of
+// records sent, and the last error unless the queue is empty.
+func (c *Collector) SendAll(ctx context.Context) (sent int, cause error) {
+	const firstWait, maxWait = 250 * time.Millisecond, 2 * time.Second
+	deadline, _ := ctx.Deadline()
+	for wait := firstWait; ; {
+		n, err := c.Run(ctx)
+		sent += n
+		if err == nil {
+			var queued int64
+			var busy bool
+			if queued, busy, err = c.queued(ctx); err == nil && queued == 0 && !busy {
+				return sent, nil
+			}
+		}
+		pause := 50 * time.Millisecond // records arrived meanwhile
+		switch {
+		case err == nil:
+			cause, wait = nil, firstWait
+		case ctx.Err() != nil:
+			if cause == nil {
+				cause = err // else the last answer says more than the limit does
+			}
+		default:
+			cause = err
+			pause, wait = wait, min(2*wait, maxWait)
+			if delay, throttled := lifecycleRetryDelay(err); throttled {
+				pause = delay
+			} else if left := time.Until(deadline); left > 200*time.Millisecond {
+				pause = min(pause, left/2) // use the time that is left
+			}
+		}
+		if ctx.Err() != nil || time.Until(deadline) <= pause {
+			return sent, orUnfinished(cause)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(pause):
+		}
+	}
+}
+
+// queued counts the records to send under the queue's lock. If it cannot have
+// the lock before ctx ends, it counts without it and returns busy.
+func (c *Collector) queued(ctx context.Context) (n int64, busy bool, err error) {
 	if _, err := os.Stat(filepath.Dir(c.jsonlPath)); errors.Is(err, fs.ErrNotExist) {
-		return left, nil
+		return 0, false, nil
 	}
 	count := func() (err error) {
-		if left.Queued, err = countQueued(c.jsonlPath); err != nil {
-			return err
-		}
-		left.Unsent, err = countUnsent(c.jsonlPath + unsentSuffix)
+		n, err = countQueued(c.jsonlPath)
 		return err
 	}
-	err := c.spool.withLockContext(ctx, count)
-	if errors.Is(err, errSpoolLockHeld) {
-		left.Busy = true
-		err = count()
+	if c.spool.withLockContext(ctx, count) == nil {
+		return n, false, nil
 	}
+	err = count()
+	return n, true, err
+}
+
+// countSetAside counts the lines of <queue>.unsent by reason, and the unsent
+// records of other installations' queues.
+func countSetAside(path string) (map[string]int64, error) {
+	counts, err := countUnsent(path + unsentSuffix)
 	if err != nil {
-		return left, fmt.Errorf("count the audit queue: %w", err)
+		return nil, err
 	}
-	root := (&QueueOwner{spool: c.spool}).setAsideRoot()
+	root := (&QueueOwner{spool: NewAuditSpool(path, 0)}).setAsideRoot()
 	folders, err := os.ReadDir(root)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return left, err
+		return nil, err
 	}
 	for _, folder := range folders {
 		if !folder.IsDir() {
 			continue
 		}
-		n, err := countQueued(filepath.Join(root, folder.Name(), filepath.Base(c.jsonlPath)))
+		n, err := countQueued(filepath.Join(root, folder.Name(), filepath.Base(path)))
 		if err != nil {
-			return left, fmt.Errorf("count a set-aside audit queue: %w", err)
+			return nil, fmt.Errorf("set-aside queue: %w", err)
 		}
-		left.SetAside += n
+		if n > 0 {
+			counts[setAsideOther] += n
+		}
 	}
-	return left, nil
+	return counts, nil
 }
 
 // countQueued counts the records of the queue at path behind its position.
 func countQueued(path string) (int64, error) {
 	s := NewAuditSpool(path, 0)
 	st, err := readCollectorState(s.collectorPath())
+	if errors.Is(err, fs.ErrPermission) {
+		return 0, err
+	}
 	if err != nil {
 		st = &collectorState{} // Run sends everything again then
 	}
@@ -170,15 +216,15 @@ func countQueued(path string) (int64, error) {
 }
 
 func countUnsent(path string) (map[string]int64, error) {
+	counts := map[string]int64{}
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return counts, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	counts := map[string]int64{}
 	r := bufio.NewReader(f)
 	for {
 		line, err := nextSpoolLine(r)

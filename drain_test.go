@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,11 +22,13 @@ import (
 
 // drainPlane is a control plane that knows trace references.
 type drainPlane struct {
-	mu    sync.Mutex
-	delay time.Duration              // of audit:flush
-	hold  bool                       // whoami never answers
-	down  int                        // audit:flush requests to answer with 503
-	filed map[string]json.RawMessage // tool_use_id -> trace of the first copy
+	mu         sync.Mutex
+	whoamis    int
+	lateWhoami time.Duration              // of heartbeats and every whoami but the first
+	delay      time.Duration              // of audit:flush
+	hold       bool                       // whoami never answers
+	down       int                        // audit:flush requests to answer with 503
+	filed      map[string]json.RawMessage // tool_use_id -> trace of the first copy
 }
 
 func newDrainPlane(t *testing.T) (*drainPlane, string) {
@@ -40,8 +43,12 @@ func (p *drainPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v1/runtime/whoami":
 		p.mu.Lock()
-		hold := p.hold
+		hold, late := p.hold, p.lateWhoami
+		if p.whoamis++; p.whoamis == 1 {
+			late = 0
+		}
 		p.mu.Unlock()
+		time.Sleep(late)
 		if hold {
 			<-r.Context().Done()
 			return
@@ -64,7 +71,11 @@ func (p *drainPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
 		p.mu.Lock()
 		for _, rec := range body.Records {
 			if _, ok := p.filed[rec.ToolUseID]; !ok {
@@ -76,7 +87,13 @@ func (p *drainPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/runtime/harness-tool-events:batchCreate":
 		_ = json.NewEncoder(w).Encode(map[string]int{"upserted": 1})
 	case "/api/v1/runtime:heartbeat":
-		w.WriteHeader(http.StatusNoContent)
+		p.mu.Lock()
+		late := p.lateWhoami
+		p.mu.Unlock()
+		time.Sleep(late)
+		// As the catalog does for a runtime that accepts JSON. A 204 would mean
+		// an old catalog without the trace fields.
+		_ = json.NewEncoder(w).Encode(keiruntime.HeartbeatResponse{ContractFeatures: []string{keiruntime.FeatureTraceRefV1}})
 	default:
 		http.NotFound(w, r)
 	}
@@ -142,11 +159,81 @@ func TestDrainSendsEveryQueue(t *testing.T) {
 	}
 }
 
+// TestDrainWithNothingQueued: a state directory without a queue is an instance
+// that recorded nothing yet.
 func TestDrainWithNothingQueued(t *testing.T) {
 	_, url := newDrainPlane(t)
-	drainEnv(t, url)
+	dir := drainEnv(t, url)
 	code, out, _ := drain()
-	wantDrain(t, code, out, 0, "0 records left")
+	wantDrain(t, code, out, 0, filepath.Join(dir, "audit", "harness-tool.jsonl")+": 0 records left")
+}
+
+// TestDrainQueueNotFound: a wrong path or a volume that is not mounted is no
+// empty queue, and looking for it creates nothing.
+func TestDrainQueueNotFound(t *testing.T) {
+	_, url := newDrainPlane(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	for name, set := range map[string]func(dir string) (args []string){
+		"state directory": func(string) []string { t.Setenv("KEI_RUNTIME_STATE_DIR", missing); return nil },
+		"configured directory": func(string) []string {
+			t.Setenv("KEI_PROXY_AUDIT", filepath.Join(missing, "audit.jsonl"))
+			return nil
+		},
+		"named directory": func(string) []string { return []string{"--jsonl", filepath.Join(missing, "audit.jsonl")} },
+		"named file":      func(dir string) []string { return []string{"--jsonl", filepath.Join(dir, "audit", "typo.jsonl")} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KEI_PROXY_AUDIT", "")
+			dir := drainEnv(t, url)
+			queueHookRecord(t, dir, "a")
+			code, out, _ := drain(set(dir)...)
+			wantDrain(t, code, out, 1, "not found")
+			if _, err := os.Stat(missing); err == nil {
+				t.Error("drain created the directory")
+			}
+		})
+	}
+}
+
+// TestDrainCannotRead: a number that cannot be read is not 0, and one that can
+// be read without the lock is still given.
+func TestDrainCannotRead(t *testing.T) {
+	for _, broken := range []string{"queue", "lock"} {
+		t.Run(broken, func(t *testing.T) {
+			dir := drainEnv(t, "http://127.0.0.1:1")
+			queueHookRecord(t, dir, "a")
+			queue := filepath.Join(dir, "audit", "harness-tool.jsonl")
+			path, want := queue+".0000000001", "unknown"
+			if broken == "lock" {
+				path, want = queue+".lock", "1 records left"
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+			if broken == "lock" {
+				// Nobody can create a file behind this link, root neither.
+				if err := os.Symlink(filepath.Join(dir, "missing", "lock"), path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Nor read a directory as a file.
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(queue); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(queue, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, out, _ := drain("--drain-timeout", "1s")
+			wantDrain(t, code, out, 1, want)
+			if strings.Contains(out, ": 0 records left") {
+				t.Errorf("output:\n%s", out)
+			}
+		})
+	}
 }
 
 func TestDrainUnreachable(t *testing.T) {
@@ -196,34 +283,54 @@ func TestDrainTriesAgain(t *testing.T) {
 	wantDrain(t, code, out, 1, "1 records left", "503")
 }
 
-func TestDrainCountsUnsentAndSetAside(t *testing.T) {
+// TestDrainExitCodes: 1 means that this run left something, 3 that only earlier
+// runs did. A record that arrived without its ciphertext is not left.
+func TestDrainExitCodes(t *testing.T) {
 	_, url := newDrainPlane(t)
 	dir := drainEnv(t, url)
-	queueHookRecord(t, dir, "sent")
 	queue := filepath.Join(dir, "audit", "harness-tool.jsonl")
-	if err := os.WriteFile(queue+".unsent", []byte(`{"reason":"too_large","record":{}}
-{"reason":"too_large","record":{}}
-{"reason":"ciphertext_not_sent","record":{}}
-{"reason":"tru`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	queueHookRecord(t, dir, "sent")
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(text); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	aside := filepath.Join(queue+".set-aside", "20261201T000000Z-installation-b")
-	if err := os.MkdirAll(aside, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(aside, "harness-tool.jsonl.0000000001"), []byte("{}\n{}\n{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(aside, "harness-tool.jsonl.state"), []byte(`{"segment":1,"lines_sent":1}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	before := readTree(t, aside)
+	write(queue+".unsent", `{"reason":"ciphertext_not_sent","record":{}}`+"\n")
 	code, out, _ := drain()
-	wantDrain(t, code, out, 1, "6 records left", "2 in .unsent: too_large", "1 in .unsent: ciphertext_not_sent",
-		"1 in .unsent: unreadable", "2 set aside")
+	wantDrain(t, code, out, 0, "0 records left", "1 sent without their ciphertext")
+
+	write(queue, `{"event_class":"harness_tool","harness_kind":"claude","tool_use_id":"bad","phase":"pre","tool":"Bash","native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":"yesterday"}`+"\n")
+	code, out, _ = drain()
+	wantDrain(t, code, out, 1, "1 records left", "1 set aside in this run: malformed")
+	code, out, _ = drain()
+	wantDrain(t, code, out, 3, "0 records left", "1 set aside earlier: malformed")
+
+	aside := filepath.Join(queue+".set-aside", "20261201T000000Z-installation-b")
+	write(filepath.Join(aside, "harness-tool.jsonl.0000000001"), "{}\n{}\n{}\n")
+	write(filepath.Join(aside, "harness-tool.jsonl.state"), `{"segment":1,"lines_sent":1}`)
+	write(queue+".unsent", `{"reason":"tru`+"\n")
+	before := readTree(t, aside)
+	code, out, _ = drain()
+	wantDrain(t, code, out, 3, "0 records left", "1 set aside earlier: malformed", "1 set aside earlier: unreadable",
+		"2 set aside earlier: belongs to another installation")
 	if after := readTree(t, aside); len(after) != len(before) {
 		t.Errorf("the set-aside queue changed: %d files, had %d", len(after), len(before))
 	}
+
+	write(queue, `{"event_class":"harness_tool","harness_kind":"claude","tool_use_id":"bad2","phase":"pre","tool":"Bash","native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":"yesterday"}`+"\n")
+	code, out, _ = drain()
+	wantDrain(t, code, out, 1, "1 records left", "1 set aside in this run: malformed", "1 set aside earlier: malformed")
 }
 
 func TestDrainQueueLockHeld(t *testing.T) {
@@ -282,6 +389,32 @@ func TestDrainBesideServe(t *testing.T) {
 		if !strings.Contains(string(trace), want) {
 			t.Errorf("%s has trace %s, want session %s", id, trace, want)
 		}
+	}
+}
+
+// TestServeStampsItsFirstRecords: serve asks for its identity in two places. The
+// answer that lets the queue go must bring the trace feature with it, whichever
+// comes first.
+func TestServeStampsItsFirstRecords(t *testing.T) {
+	for i := range 6 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			plane, url := newDrainPlane(t)
+			plane.lateWhoami = 500 * time.Millisecond
+			dir := drainEnv(t, url)
+			queueHookRecord(t, dir, "a")
+			run := startServe(t, supervisedServeConfig(url, dir))
+			defer func() { run.cancel(); run.exit(t) }()
+			for deadline := time.Now().Add(5 * time.Second); len(plane.ids()) == 0; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("nothing arrived")
+				}
+			}
+			plane.mu.Lock()
+			defer plane.mu.Unlock()
+			if trace := string(plane.filed["a"]); !strings.Contains(trace, "session_id") {
+				t.Errorf("the first record has trace %s", trace)
+			}
+		})
 	}
 }
 
@@ -398,5 +531,71 @@ func TestServeFinalFlushLimit(t *testing.T) {
 		if tc.arrives && !slices.Equal(plane.ids(), []string{"last"}) {
 			t.Errorf("limit %s: arrived %v", tc.limit, plane.ids())
 		}
+	}
+}
+
+// TestServeFinalFlushUsesItsLimit: an outage or a slow answer within the limit
+// costs nothing.
+func TestServeFinalFlushUsesItsLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		down  int
+		delay time.Duration
+	}{
+		"outage":                         {down: 3},
+		"answer slower than the default": {delay: 5500 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plane, url := newDrainPlane(t)
+			dir := drainEnv(t, url)
+			cfg := supervisedServeConfig(url, dir)
+			cfg.FinalFlushTimeout = 9 * time.Second
+			run := startServe(t, cfg)
+			time.Sleep(300 * time.Millisecond)
+			plane.mu.Lock()
+			plane.down, plane.delay = tc.down, tc.delay
+			plane.mu.Unlock()
+			queueHookRecord(t, dir, "last")
+			run.cancel()
+			stopped(t, run)
+			if got := plane.ids(); !slices.Equal(got, []string{"last"}) {
+				t.Errorf("arrived: %v", got)
+			}
+		})
+	}
+}
+
+// TestServeDefaultFinalFlushStaysShort: without the setting, a control plane
+// that hangs or refuses holds a stopping serve for 5 seconds at most.
+func TestServeDefaultFinalFlushStaysShort(t *testing.T) {
+	for name, tc := range map[string]struct {
+		down  int
+		delay time.Duration
+	}{"hangs": {delay: 20 * time.Second}, "refuses": {down: 1 << 20}} {
+		t.Run(name, func(t *testing.T) {
+			plane, url := newDrainPlane(t)
+			dir := drainEnv(t, url)
+			run := startServe(t, supervisedServeConfig(url, dir))
+			time.Sleep(300 * time.Millisecond)
+			plane.mu.Lock()
+			plane.down, plane.delay = tc.down, tc.delay
+			plane.mu.Unlock()
+			queueHookRecord(t, dir, "last")
+			start := time.Now()
+			run.cancel()
+			stopped(t, run)
+			if took := time.Since(start); took > 6*time.Second {
+				t.Errorf("stopped after %s", took)
+			}
+		})
+	}
+}
+
+func stopped(t *testing.T, run *serveRun) {
+	t.Helper()
+	select {
+	case code := <-run.code:
+		run.code <- code
+	case <-time.After(15 * time.Second):
+		t.Fatal("serve did not stop")
 	}
 }

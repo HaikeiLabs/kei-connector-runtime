@@ -33,6 +33,18 @@ type UnsentRecord struct {
 	Record       json.RawMessage
 }
 
+// addUnsent adds a record. One that was listed as sent without its ciphertext,
+// and then was too large even so, is listed as too large only.
+func addUnsent(unsent []UnsentRecord, add UnsentRecord) []UnsentRecord {
+	for i := range unsent {
+		if &unsent[i].Record[0] == &add.Record[0] {
+			unsent[i] = add
+			return unsent
+		}
+	}
+	return append(unsent, add)
+}
+
 // tooLarge returns the control plane's answer if it was 413, else "". Only size
 // can be blamed on a record. A 400 is the same answer for a bad record and for
 // a request it cannot read at all, so that, like any other error, is retried
@@ -102,18 +114,10 @@ func (c *Collector) keepUnsent(records []UnsentRecord, st *collectorState) error
 		c.logger.Warn("audit records the control plane does not take as they are; kept on disk",
 			"path", path, "reason", reason, "records", counts[reason], "file_bytes", size, "catalog_error", answers[reason])
 	}
-	if size > unsentWarnBytes {
-		c.logger.Warn("the file of unsent audit records is large and nothing deletes it; delete it or move it away when you no longer need it",
-			"path", path, "file_bytes", size, "warn_bytes", unsentWarnBytes)
-	}
 	return nil
 }
 
-const (
-	unsentSuffix = ".unsent"
-	// unsentWarnBytes is the size from which each addition logs a warning.
-	unsentWarnBytes = 10 << 20
-)
+const unsentSuffix = ".unsent"
 
 // withoutSessionToken drops the raw session token, which the queue holds only
 // until a record is sent.

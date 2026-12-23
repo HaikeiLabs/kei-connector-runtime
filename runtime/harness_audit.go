@@ -271,7 +271,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentCiphertext, Record: raw})
 		}
 		if harnessAuditFits([]harnessAuditItem{item}) == 0 {
-			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, Record: raw})
+			res.Unsent = addUnsent(res.Unsent, UnsentRecord{Reason: unsentTooLarge, Record: raw})
 			continue
 		}
 		items = append(items, item)
@@ -297,7 +297,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 				return err
 			}
 		}
-		res.Unsent = append(res.Unsent, UnsentRecord{Reason: reason, CatalogError: answer, Record: item.raw})
+		res.Unsent = addUnsent(res.Unsent, UnsentRecord{Reason: reason, CatalogError: answer, Record: item.raw})
 		return nil
 	}
 	for len(items) > 0 {

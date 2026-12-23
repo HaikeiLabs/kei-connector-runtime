@@ -399,9 +399,8 @@ a reason the runtime does not check holds the queue until the catalog takes it.
 adds some logs a warning with the file's path and size. The file is readable by
 its owner only and leaves out the session token. It is not sent again by itself,
 does not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, and is never deleted
-automatically. From 10 MiB each addition logs a second warning: move the file
-away or delete it when you no longer need it. If the file cannot be written, the
-queue waits. After a crash a record can be in the file twice, and a line cut
+automatically: move it away or delete it when you no longer need it. If the file
+cannot be written, the queue waits. After a crash a record can be in the file twice, and a line cut
 short by the crash can stay in it.
 
 There are two ways to run the collector, for example from the local heartbeat
@@ -424,10 +423,10 @@ when that disk is not kept:
 
 **`KEI_AUDIT_FINAL_FLUSH_TIMEOUT`** is how long `serve` and `runtime heartbeat`
 try to send the queue when they are stopped: a Go duration, `5s` by default, at
-most `5m`. A value that is not valid logs `runtime_final_flush_timeout_invalid`.
-It is one try, and records written after it began stay in the queue. The process
-must be allowed to run that long. Set the stop grace period at least five seconds
-higher:
+most `5m`. They stop as soon as the queue is empty. After an error they try again
+until the limit, and one slow answer may take all of it. A value that is not
+valid logs `runtime_final_flush_timeout_invalid`. The process must be allowed to
+run that long. Set the stop grace period at least five seconds higher:
 
 | Started by | Grace period, and its default |
 |---|---|
@@ -437,28 +436,50 @@ higher:
 | systemd | `TimeoutStopSec`, usually 90 seconds |
 | launchd | `ExitTimeOut`, 20 seconds |
 
-**`kei-proxy collector --drain`** sends every queue until it is empty, prints
-what is left, and exits `1` if anything is. The queues are the one in
-`KEI_PROXY_AUDIT` and the one in the state directory, or only the one named with
-`--jsonl`. It stops after `--drain-timeout` (`20s` by default), and keeps trying
-until then if the control plane does not answer. Run it with the same environment
-as `serve`, while `serve` runs or after it stopped:
+**`kei-proxy collector --drain`** sends every queue until it is empty and prints
+what is left. The queues are the one in `KEI_PROXY_AUDIT` and the one in the
+state directory, or only the one named with `--jsonl`. It gives up after
+`--drain-timeout` (`20s` by default) and tries again after errors until then. Run
+it with the same environment as `serve`, while `serve` runs or after it stopped:
 
 ```console
 $ kei-proxy collector --drain
 /var/lib/kei-proxy/audit/harness-tool.jsonl: 14 records left
   12 not sent: time limit of 20s: ... connection refused
-  2 in .unsent: too_large
+  2 set aside in this run: too_large
+  1 set aside earlier: malformed
 ```
 
 | Line | Meaning |
 |---|---|
 | `not sent` | Still in the queue. The control plane may have some of them, if its answer was lost; a repeat is ignored |
-| `in .unsent` | See [Records that cannot be sent](#records-that-cannot-be-sent). A `ciphertext_not_sent` record did arrive, without its ciphertext |
-| `set aside` | See [One queue, one installation](#one-queue-one-installation) |
+| `set aside in this run`, `set aside earlier` | In `.unsent`, with the [reason](#records-that-cannot-be-sent), or in the queue of [another installation](#one-queue-one-installation). No run sends them |
+| `sent without their ciphertext` | These arrived. The full records are in `.unsent` |
+| `number of records left unknown` | The queue was not found or cannot be read. Check the path, the volume and the user |
 
-`--drain` deletes nothing that was not sent. To keep what is left, keep the state
-directory. If it is stopped or killed, run it again: it goes on where it was.
+| Exit code | Meaning |
+|---|---|
+| `0` | Everything is sent |
+| `1` | This run left records or set some aside, or the number is unknown. Also a wrong flag or setting |
+| `3` | This run sent everything, but records set aside earlier are still there |
+
+These codes are for `collector --drain` only. `runtime heartbeat` has its own,
+where `3` means a revoked credential. In a script:
+
+```sh
+kei-proxy collector --drain
+case $? in
+  0) echo "everything is sent" ;;
+  3) echo "everything is sent; look at the records set aside earlier" ;;
+  *) echo "records are left: keep the state directory" >&2; exit 1 ;;
+esac
+```
+
+A state directory without a queue is an instance that recorded nothing yet, and
+counts as empty. A state directory that does not exist does not.
+
+`--drain` deletes nothing that was not sent. If it is stopped or killed, run it
+again: it goes on where it was.
 
 For a container, use both. In Kubernetes:
 
@@ -580,7 +601,7 @@ companion container.
 when set, otherwise the harness-tool spool at
 `$KEI_RUNTIME_STATE_DIR/audit/harness-tool.jsonl` (see
 [Harness tool audit](#harness-tool-audit)). It flushes every minute while
-running and tries once more, for up to five seconds, during graceful shutdown.
+running and tries for up to five seconds more during graceful shutdown.
 Failed records remain in the spool for the next start. To change the limit, or to
 send everything before a container goes away, see
 [Before a machine or container goes away](#before-a-machine-or-container-goes-away).

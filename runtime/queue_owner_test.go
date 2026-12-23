@@ -99,7 +99,7 @@ func (q *ownedQueue) append(ids ...string) {
 func (q *ownedQueue) start(installation string) *Collector {
 	c := NewCollector(q.path, nil, 0)
 	c.HarnessAuditClient = installationClient{q.plane, installation}
-	c.Owner = NewQueueOwner(q.path, q.state, func() (*Identity, error) { return &Identity{ID: installation}, nil })
+	c.Owner = NewQueueOwner(q.path, q.state, func(context.Context) (*Identity, error) { return &Identity{ID: installation}, nil })
 	return c
 }
 
@@ -342,7 +342,7 @@ func TestInstallationChangesBehindTheToken(t *testing.T) {
 	installation, fail := "a", error(nil)
 	c := q.start("b")
 	c.Owner.AskBeforeEverySend()
-	c.Owner.whoami = func() (*Identity, error) { return &Identity{ID: installation}, fail }
+	c.Owner.whoami = func(context.Context) (*Identity, error) { return &Identity{ID: installation}, fail }
 	q.append("x1")
 	c.HarnessAuditClient = installationClient{q.plane, "a"}
 	if _, err := c.Run(context.Background()); err != nil {
@@ -572,7 +572,7 @@ func TestInstallationUnknown(t *testing.T) {
 	q := newOwnedQueue(t)
 	fail := errors.New("whoami returned status 404")
 	c := q.start("b")
-	c.Owner.whoami = func() (*Identity, error) {
+	c.Owner.whoami = func(context.Context) (*Identity, error) {
 		if fail != nil {
 			return nil, fail
 		}
@@ -607,7 +607,7 @@ func TestUnknownInstallationKeepsLogging(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		began := time.Now()
 		c := q.start("b")
-		c.Owner.whoami = func() (*Identity, error) {
+		c.Owner.whoami = func(context.Context) (*Identity, error) {
 			if time.Since(began) < 24*time.Hour {
 				return nil, errors.New("connection refused")
 			}

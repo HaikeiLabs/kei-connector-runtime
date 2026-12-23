@@ -1377,16 +1377,23 @@ func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, 
 	if auditPath == "" {
 		return func() {}
 	}
-	audit := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, collectorRequestTimeout), 100)
-	audit.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, collectorRequestTimeout)
-	audit.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, collectorRequestTimeout)
-	audit.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, collectorRequestTimeout)
-	audit.CredentialClient = NewCredentialFlushClientFromConfig(cfg, collectorRequestTimeout)
-	for _, opt := range opts {
-		opt(audit)
+	build := func(requestTimeout time.Duration) *Collector {
+		c := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, requestTimeout), 100)
+		c.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, requestTimeout)
+		c.CredentialClient = NewCredentialFlushClientFromConfig(cfg, requestTimeout)
+		for _, opt := range opts {
+			opt(c)
+		}
+		return c
 	}
+	audit := build(collectorRequestTimeout)
+	// At the end one slow answer may take all the time that is left.
+	final := build(max(collectorRequestTimeout, finalFlushTimeout))
 	return collector.Service{
 		Flusher:           audit,
+		Final:             final.SendAll,
 		Path:              auditPath,
 		PollInterval:      pollInterval,
 		FinalFlushTimeout: finalFlushTimeout,

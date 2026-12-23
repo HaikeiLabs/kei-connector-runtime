@@ -131,7 +131,7 @@ func (c *credentialFlushClient) FlushCredential(ctx context.Context, records []j
 	}
 	send := func(items []credentialItem) error { return c.flushChunk(ctx, items, &res) }
 	alone := func(item credentialItem, answer string) error {
-		res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer, Record: item.raw})
+		res.Unsent = addUnsent(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer, Record: item.raw})
 		return nil
 	}
 	for len(items) > 0 {

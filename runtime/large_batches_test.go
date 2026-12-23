@@ -352,7 +352,7 @@ func TestRecordThatCannotBeSent(t *testing.T) {
 	q.call("a", "Bash", 100)
 	q.call("bad", "malformed", 100)
 	q.append(EventClassHarnessTool, `{"event_class":"harness_tool","harness_kind":"claude","tool_use_id":"cipher","phase":"pre","tool":"Bash","native_decision":"allow","args_digest":"hmac-sha256:abc","args_ciphertext":"not base64","observed_at":"2026-10-06T12:00:00Z"}`)
-	q.call("wide", strings.Repeat("x", 1100<<10), 0)
+	q.call("wide", strings.Repeat("x", 1100<<10), 100)
 	q.append(EventClassHarnessTool, `{"event_class":"harness_tool","harness_kind":"other","tool_use_id":"unmapped"}`)
 	q.call("b", "Bash", 100)
 	q.run()
@@ -443,7 +443,7 @@ func TestCredentialRecordTooLarge(t *testing.T) {
 	q.credentialRun("large", "tool", 64<<10+1)
 	q.credentialRun("huge", "tool", 900<<10)
 	q.credentialRun("bad", "refused", 10)
-	q.credentialRun("wide", strings.Repeat("x", 1100<<10), 10)
+	q.credentialRun("wide", strings.Repeat("x", 1100<<10), 64<<10+1)
 	q.credentialRun("b", "tool", 10)
 	q.run()
 	q.wantArrived("a", "large", "huge", "b")
@@ -740,27 +740,6 @@ func TestSendersAtOnceKeepARecordOnce(t *testing.T) {
 		}
 		if got := q.counted()["malformed"]; got != 6 {
 			t.Errorf("counted %d, want 6", got)
-		}
-	}
-}
-
-// TestLargeUnsentFileWarns once it is over the size the docs name.
-func TestLargeUnsentFileWarns(t *testing.T) {
-	const message = "delete it or move it away"
-	for _, over := range []bool{false, true} {
-		q := newLargeQueue(t)
-		q.call("bad", "malformed", 0)
-		q.call("a", "Bash", 0)
-		size := 9 << 20
-		if over {
-			size = 10 << 20
-		}
-		if err := os.WriteFile(q.path+".unsent", append(bytes.Repeat([]byte(" "), size-1), '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		q.run()
-		if lines := q.logs.lines(message); (len(lines) == 1) != over {
-			t.Errorf("over %v: %v", over, lines)
 		}
 	}
 }

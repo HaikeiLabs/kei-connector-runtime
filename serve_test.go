@@ -451,6 +451,7 @@ func TestCollectorServiceFinalFlushIsBoundedAndRetainsSpool(t *testing.T) {
 	audit := keiruntime.NewCollector(path, fake, 100)
 	stop := collector.Service{
 		Flusher:           audit,
+		Final:             audit.SendAll,
 		Path:              path,
 		PollInterval:      time.Hour,
 		FinalFlushTimeout: 50 * time.Millisecond,

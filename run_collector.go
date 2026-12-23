@@ -21,7 +21,7 @@ func runCollector(args []string) int {
 	timeout := fs.Int("timeout", 30, "control-plane request timeout in seconds")
 	poll := fs.Bool("poll", false, "poll for new records until terminated")
 	pollInterval := fs.Duration("poll-interval", time.Minute, "poll interval when --poll is enabled")
-	drain := fs.Bool("drain", false, "send every queue before this machine or container goes away; print how many records are left, and exit 1 if any are")
+	drain := fs.Bool("drain", false, "send every queue before this machine or container goes away; print what is left; exit 1 if this run left records or cannot tell, 3 if only earlier runs did")
 	drainTimeout := fs.Duration("drain-timeout", 20*time.Second, "how long --drain may take")
 	flagUsage(fs, "kei-proxy collector [flags]")
 
@@ -38,8 +38,8 @@ func runCollector(args []string) int {
 	}
 
 	cfg := configFromEnv()
-	queues := []string{*jsonlPath}
-	if *jsonlPath == "" {
+	queues, named := []string{*jsonlPath}, *jsonlPath != ""
+	if !named {
 		queues = auditQueues(cfg)
 		*jsonlPath = keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
 	}
@@ -69,10 +69,10 @@ func runCollector(args []string) int {
 
 	requestTimeout := time.Duration(*timeout) * time.Second
 	if *drain {
-		return drainQueues(cfg, queues, *batchSize, requestTimeout, *drainTimeout)
+		return drainQueues(cfg, queues, named, *batchSize, requestTimeout, *drainTimeout)
 	}
 	collector := newCollector(cfg, *jsonlPath, *batchSize, requestTimeout)
-	collector.Owner = newQueueOwner(context.Background(), cfg, *jsonlPath)
+	collector.Owner = newQueueOwner(cfg, *jsonlPath, nil)
 	collector.Owner.AskBeforeEverySend()
 	if *poll {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
