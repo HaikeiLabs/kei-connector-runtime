@@ -9,12 +9,10 @@ import (
 	"time"
 )
 
-// Flusher is the audit collector the service drives. Run flushes pending
-// records once and reports how many were sent; RunPolling flushes on every
+// Flusher is the audit collector the service drives. RunPolling flushes on every
 // interval until ctx is done. Records a flush fails to send must stay in the
 // flusher's spool.
 type Flusher interface {
-	Run(ctx context.Context) (int, error)
 	RunPolling(ctx context.Context, interval time.Duration) error
 }
 
@@ -25,7 +23,10 @@ type Service struct {
 	Path string
 	// PollInterval is how often pending records are flushed while running.
 	PollInterval time.Duration
-	// FinalFlushTimeout bounds the single flush attempted at shutdown.
+	// Final sends what is left at shutdown, until ctx ends, and reports how
+	// many records it sent.
+	Final func(ctx context.Context) (int, error)
+	// FinalFlushTimeout bounds Final.
 	FinalFlushTimeout time.Duration
 	// Logger defaults to slog.Default.
 	Logger *slog.Logger
@@ -58,7 +59,7 @@ func (s Service) run(ctx context.Context) {
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), s.FinalFlushTimeout)
 	defer cancel()
-	sent, err := s.Flusher.Run(flushCtx)
+	sent, err := s.Final(flushCtx)
 	if err != nil {
 		s.logger().Warn("audit collector shutdown flush failed; retaining spool", "path", s.Path, "records_sent", sent, "error", err)
 	}

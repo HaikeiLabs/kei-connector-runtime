@@ -285,6 +285,9 @@ Environment:
                             unset, hooks append to and the collector ships
                             $KEI_RUNTIME_STATE_DIR/audit/harness-tool.jsonl)
   KEI_PROXY_AUDIT_MAX_BYTES total audit spool cap in bytes (default 104857600, 100 MiB)
+  KEI_AUDIT_FINAL_FLUSH_TIMEOUT serve and runtime heartbeat: how long they try to send the audit
+                            queue when stopped (Go duration, default 5s, at most 5m); keep it
+                            below the container's stop grace period
   KEI_RUNTIME_SOCKET_PATH   local HTTP Unix socket (serve; default platform-dependent, see docs/unix-socket.md)
   KEI_SESSION_ID            daemon session id from PUT /v1/session (kei.session/v2); authorize,
                             run and hook send it as X-Kei-Session (--session)

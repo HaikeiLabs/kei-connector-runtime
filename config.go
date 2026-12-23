@@ -3,6 +3,7 @@ package connectorruntime
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -32,9 +33,12 @@ type Config struct {
 	CredentialStoreInstallationID string
 	ProviderUserID                string
 	AuditPath                     string
-	AuditMaxBytes                 int64
-	Env                           string
-	ToolManifestPath              string
+	// FinalFlushTimeout is KEI_AUDIT_FINAL_FLUSH_TIMEOUT: how long serve and
+	// runtime heartbeat try to send the audit queue when they stop.
+	FinalFlushTimeout time.Duration
+	AuditMaxBytes     int64
+	Env               string
+	ToolManifestPath  string
 	// CredentialRelease is KEI_CREDENTIAL_RELEASE: "legacy" (default) or
 	// "identity", where the serve daemon holds session credentials from I11.
 	CredentialRelease    string
@@ -112,6 +116,41 @@ func sessionIdleTTLFromEnv() time.Duration {
 // control plane's first answer.
 const defaultSessionMapTTL = 24 * time.Hour
 
+const (
+	defaultFinalFlushTimeout = 5 * time.Second
+	maxFinalFlushTimeout     = 5 * time.Minute
+)
+
+// finalFlushTimeoutFromEnv reads KEI_AUDIT_FINAL_FLUSH_TIMEOUT (a Go duration
+// such as "20s"). It returns the value to use, and an error if that is not the
+// one that was set.
+func finalFlushTimeoutFromEnv() (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv("KEI_AUDIT_FINAL_FLUSH_TIMEOUT"))
+	if v == "" {
+		return defaultFinalFlushTimeout, nil
+	}
+	d, err := time.ParseDuration(v)
+	switch {
+	case err != nil || d <= 0:
+		return defaultFinalFlushTimeout, fmt.Errorf("KEI_AUDIT_FINAL_FLUSH_TIMEOUT=%q is not a positive duration such as 20s; using %s", v, defaultFinalFlushTimeout)
+	case d > maxFinalFlushTimeout:
+		return maxFinalFlushTimeout, fmt.Errorf("KEI_AUDIT_FINAL_FLUSH_TIMEOUT=%q is over the maximum; using %s", v, maxFinalFlushTimeout)
+	}
+	return d, nil
+}
+
+// finalFlushTimeout is the configured limit. A bad setting is logged here, once
+// per long-lived process, and not by every hook that reads the environment.
+func (c Config) finalFlushTimeout() time.Duration {
+	if _, err := finalFlushTimeoutFromEnv(); err != nil {
+		slog.Warn("runtime_final_flush_timeout_invalid", "error", err)
+	}
+	if c.FinalFlushTimeout <= 0 {
+		return defaultFinalFlushTimeout
+	}
+	return c.FinalFlushTimeout
+}
+
 // sessionMapTTLFromEnv reads KEI_SESSION_MAP_TTL (a Go duration such as
 // "168h"). Unset, malformed or non-positive values use defaultSessionMapTTL.
 func sessionMapTTLFromEnv() time.Duration {
@@ -180,6 +219,7 @@ func runtimeHeartbeatIntervalFromEnv() time.Duration {
 }
 
 func configFromEnv() Config {
+	finalFlushTimeout, _ := finalFlushTimeoutFromEnv()
 	return Config{
 		RuntimeControlPlaneURL:        os.Getenv("KEI_RUNTIME_CONTROL_PLANE_URL"),
 		RuntimeToken:                  os.Getenv("KEI_RUNTIME_TOKEN"),
@@ -198,6 +238,7 @@ func configFromEnv() Config {
 		CredentialReleaseURL:          os.Getenv("KEI_CREDENTIAL_RELEASE_URL"),
 		SessionIdleTTL:                sessionIdleTTLFromEnv(),
 		SessionMapTTL:                 sessionMapTTLFromEnv(),
+		FinalFlushTimeout:             finalFlushTimeout,
 		TokenlessOwnerSession:         tokenlessOwnerSessionFromEnv(),
 		OmitModelCredentialInListings: omitModelCredentialInListingsFromEnv(),
 		RuntimeHeartbeatInterval:      runtimeHeartbeatIntervalFromEnv(),

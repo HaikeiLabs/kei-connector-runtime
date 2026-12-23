@@ -15,11 +15,16 @@ func recordQueueOwner(cfg Config) {
 
 // newQueueOwner ties the audit queue at auditPath to the installation of cfg's
 // credential, which it asks the control plane for before the first send.
-func newQueueOwner(ctx context.Context, cfg Config, auditPath string) *keiruntime.QueueOwner {
-	return keiruntime.NewQueueOwner(auditPath, cfg.RuntimeStateDir, func() (*keiruntime.Identity, error) {
+// onAnswer, if not nil, gets that answer first: what a record needs from it,
+// such as the contract features, must be in place before the queue may go.
+func newQueueOwner(cfg Config, auditPath string, onAnswer func(*RuntimeIdentity)) *keiruntime.QueueOwner {
+	return keiruntime.NewQueueOwner(auditPath, cfg.RuntimeStateDir, func(ctx context.Context) (*keiruntime.Identity, error) {
 		id, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {
 			return nil, err
+		}
+		if onAnswer != nil {
+			onAnswer(id)
 		}
 		return identityFromRoot(id), nil
 	})

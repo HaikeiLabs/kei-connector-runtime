@@ -754,7 +754,7 @@ func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collec
 }
 
 func (c *Collector) Run(ctx context.Context) (int, error) {
-	if ready, err := c.Owner.ready(); err != nil || !ready {
+	if ready, err := c.Owner.ready(ctx); err != nil || !ready {
 		return 0, err
 	}
 	st, err := readCollectorState(c.statePath)
@@ -770,7 +770,7 @@ func (c *Collector) Run(ctx context.Context) (int, error) {
 		segs []spoolSegment
 		loss spoolLoss
 	)
-	err = c.spool.withLock(func() error {
+	err = c.spool.withLockContext(ctx, func() error {
 		if err := c.migrateLegacyOffset(st); err != nil {
 			return err
 		}
@@ -907,7 +907,7 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		if err != nil {
 			return err
 		}
-		err = c.advance(seg, lineNo, st, func() error {
+		err = c.advance(ctx, seg, lineNo, st, func() error {
 			if err := c.keepUnsent(skipped.unsent, st); err != nil {
 				return err
 			}
@@ -943,7 +943,7 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		}
 	}
 
-	return sent, c.advance(seg, 0, st, func() error {
+	return sent, c.advance(ctx, seg, 0, st, func() error {
 		// The position first, so that no crash leaves it on a deleted segment.
 		if err := c.writeState(*st); err != nil {
 			return err
@@ -959,8 +959,8 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 // runs record, which saves it. Another sender may be working on the same queue:
 // under the queue's lock, and from the state on disk, only the first to get
 // here records a batch.
-func (c *Collector) advance(seg spoolSegment, line int, st *collectorState, record func() error) error {
-	return c.spool.withLock(func() error {
+func (c *Collector) advance(ctx context.Context, seg spoolSegment, line int, st *collectorState, record func() error) error {
+	return c.spool.withLockContext(ctx, func() error {
 		if saved, err := readCollectorState(c.statePath); err == nil {
 			*st = *saved
 		}
@@ -1369,20 +1369,31 @@ func WithTraceStamping(s *TraceStamper) CollectorOption {
 	return func(c *Collector) { c.EnableTraceStamping(s) }
 }
 
+// collectorRequestTimeout bounds one request of a collector inside a
+// long-lived process.
+const collectorRequestTimeout = 5 * time.Second
+
 func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, pollInterval, finalFlushTimeout time.Duration, opts ...CollectorOption) (stop func()) {
 	if auditPath == "" {
 		return func() {}
 	}
-	audit := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, finalFlushTimeout), 100)
-	audit.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.CredentialClient = NewCredentialFlushClientFromConfig(cfg, finalFlushTimeout)
-	for _, opt := range opts {
-		opt(audit)
+	build := func(requestTimeout time.Duration) *Collector {
+		c := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, requestTimeout), 100)
+		c.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, requestTimeout)
+		c.CredentialClient = NewCredentialFlushClientFromConfig(cfg, requestTimeout)
+		for _, opt := range opts {
+			opt(c)
+		}
+		return c
 	}
+	audit := build(collectorRequestTimeout)
+	// At the end one slow answer may take all the time that is left.
+	final := build(max(collectorRequestTimeout, finalFlushTimeout))
 	return collector.Service{
 		Flusher:           audit,
+		Final:             final.SendAll,
 		Path:              auditPath,
 		PollInterval:      pollInterval,
 		FinalFlushTimeout: finalFlushTimeout,

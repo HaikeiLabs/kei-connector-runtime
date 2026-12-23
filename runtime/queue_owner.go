@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +29,7 @@ var errInstallationUnknown = errors.New("nothing sent: the control plane has not
 // and would drop it.
 type QueueOwner struct {
 	spool  *AuditSpool
-	whoami IdentityFunc
+	whoami func(context.Context) (*Identity, error)
 	// previous is the installation of records that were queued before this
 	// process started, when no owner file could name it.
 	previous string
@@ -46,7 +47,7 @@ type queueOwnerFile struct {
 // NewQueueOwner opens the ownership of the queue at auditPath. Call it before
 // anything syncs policy (see RecordQueueOwner). whoami asks the control plane
 // for the installation of the current credential.
-func NewQueueOwner(auditPath, stateDir string, whoami IdentityFunc) *QueueOwner {
+func NewQueueOwner(auditPath, stateDir string, whoami func(context.Context) (*Identity, error)) *QueueOwner {
 	return &QueueOwner{spool: NewAuditSpool(auditPath, 0), whoami: whoami, previous: RecordQueueOwner(auditPath, stateDir)}
 }
 
@@ -103,16 +104,16 @@ func (o *QueueOwner) setAsideRoot() string { return o.spool.path + ".set-aside" 
 
 // ready reports whether the queue may be sent now. It moves a queue of another
 // installation aside first. A nil QueueOwner is always ready.
-func (o *QueueOwner) ready() (bool, error) {
+func (o *QueueOwner) ready(ctx context.Context) (bool, error) {
 	if o == nil {
 		return true, nil
 	}
-	installation, idErr := o.current()
+	installation, idErr := o.current(ctx)
 	if _, err := os.Stat(filepath.Dir(o.spool.path)); os.IsNotExist(err) {
 		return false, nil
 	}
 	ok := false
-	err := o.spool.withLock(func() error {
+	err := o.spool.withLockContext(ctx, func() error {
 		pending, err := o.pending()
 		if err != nil {
 			return err
@@ -152,14 +153,14 @@ func (o *QueueOwner) ready() (bool, error) {
 	return ok, err
 }
 
-func (o *QueueOwner) current() (string, error) {
+func (o *QueueOwner) current(ctx context.Context) (string, error) {
 	o.mu.Lock()
 	installation := o.installation
 	o.mu.Unlock()
 	if installation != "" && !o.askEveryTime {
 		return installation, nil
 	}
-	identity, err := o.whoami()
+	identity, err := o.whoami(ctx)
 	if err == nil && (identity == nil || identity.ID == "") {
 		err = errors.New("whoami named no installation")
 	}
