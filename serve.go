@@ -315,6 +315,10 @@ func openSessionMap(cfg Config) *sessionid.Resolver {
 			"hint", "audit records ship without trace session IDs until the state directory is writable")
 		return nil
 	}
+	if t := sessions.Trimmed(); t.Expired+t.OverLimit > 0 {
+		slog.Info("runtime_session_map_trimmed", "expired", t.Expired, "over_limit", t.OverLimit, "kept", t.Kept,
+			"max_unused", ttl.String(), "limit", sessionid.MaxSessions)
+	}
 	return sessions
 }
 
