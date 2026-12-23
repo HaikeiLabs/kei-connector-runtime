@@ -94,6 +94,7 @@ type Resolver struct {
 	writeMu sync.Mutex
 	written uint64
 	write   func(path string, data []byte) error
+	trimmed Trim // set by Open
 
 	// The background writer (persisted resolvers only): wake is signalled,
 	// without blocking, on every change; a pending signal absorbs the rest,

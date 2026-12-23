@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +36,16 @@ type fileSession struct {
 	KSKeys []string             `json:"ks_keys,omitempty"`
 	Runs   map[string]uuid.UUID `json:"runs,omitempty"`
 }
+
+// MaxSessions is the most sessions a persisted Resolver keeps. Every write
+// first drops the ones unused the longest above it.
+const MaxSessions = 5000
+
+// Trim counts what Open dropped from the file, and what it kept.
+type Trim struct{ Expired, OverLimit, Kept int }
+
+// Trimmed reports what Open dropped from the file.
+func (r *Resolver) Trimmed() Trim { return r.trimmed }
 
 // Open returns a Resolver persisted at <dir>/sessions.json. Entries expire
 // ttl after their last use. A missing, corrupt or unknown-version file loads
@@ -76,6 +88,9 @@ func openWith(dir string, ttl time.Duration, now func() time.Time, write func(pa
 		r.load(m, now())
 	}
 	r.startWriter()
+	if r.trimmed.Expired+r.trimmed.OverLimit > 0 {
+		r.signal()
+	}
 	return r, nil
 }
 
@@ -94,7 +109,12 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 			lastUsed: fs.LastUsed,
 			runs:     fs.Runs,
 		}
+		if e.lastUsed.After(now) {
+			// The clock was ahead. Such an entry must not outlive one in use.
+			e.lastUsed = now
+		}
 		if r.expired(e, now) {
+			r.trimmed.Expired++
 			continue
 		}
 		r.sessions[fs.TraceSessionID] = e
@@ -110,6 +130,10 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 			}
 		}
 	}
+	loaded := len(r.sessions)
+	r.prune(now)
+	r.trimmed.Kept = len(r.sessions)
+	r.trimmed.OverLimit = loaded - r.trimmed.Kept
 }
 
 // Save writes the map now, with current last-use times, and drops expired
@@ -242,11 +266,20 @@ func (r *Resolver) snapshotLocked() fileMap {
 	return m
 }
 
-// prune drops expired sessions and every key pointing at them.
+// prune drops expired sessions, then those unused the longest above
+// MaxSessions, and every key pointing at a dropped one.
 func (r *Resolver) prune(now time.Time) {
 	for id, e := range r.sessions {
 		if r.expired(e, now) {
 			delete(r.sessions, id)
+		}
+	}
+	if over := len(r.sessions) - MaxSessions; over > 0 {
+		entries := slices.SortedFunc(maps.Values(r.sessions), func(a, b *entry) int {
+			return a.lastUsed.Compare(b.lastUsed)
+		})
+		for _, e := range entries[:over] {
+			delete(r.sessions, e.session.TraceSessionID)
 		}
 	}
 	for k, id := range r.harness {

@@ -72,21 +72,25 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 - **Permissions:** the file has mode `0600`. kei-proxy creates the state directory with mode `0700`.
 - **Writes:** kei-proxy writes a temporary file beside it and renames it into place, so a reader never sees half a file. It writes soon after a session or run is added, every five minutes to save `last_used`, and at shutdown.
 - **One writer:** only the process that owns the state directory uses the file. That is `kei-proxy serve`, or `kei-proxy runtime heartbeat` where no `serve` runs. A second one on the same directory refuses to start.
-- **Expiry:** an entry expires when it has not been used for 30 days. `KEI_SESSION_MAP_TTL` changes that and takes a Go duration such as `720h`; days (`30d`) are not accepted. A value that is not valid, zero or negative is ignored without a warning, and the 30 days apply. This is not `KEI_SESSION_IDLE_TTL`, which is about daemon sessions.
+- **Expiry:** an entry expires when it has not been used for 7 days (30 days in earlier releases). `KEI_SESSION_MAP_TTL` changes that and takes a Go duration such as `720h`; days (`30d`) are not accepted. A longer time than 7 days is used as given; there is no maximum. A value that is not valid, zero or negative is ignored without a warning, and the 7 days apply. This is not `KEI_SESSION_IDLE_TTL`, which is about daemon sessions.
+- **Size:** the file holds at most 5,000 sessions, whatever `KEI_SESSION_MAP_TTL` says. Above that, kei-proxy drops the ones unused the longest. No setting changes this limit.
 
 ### After a restart, or when the file is gone
 
 | What happened | Result |
 | --- | --- |
-| Clean restart | Every entry that has not expired is loaded. A resumed harness conversation keeps its trace session ID, with one exception: if Kei put two harness sessions in one trace, only one of them keeps the ID. The other gets a new one, until Kei's next answer about it |
+| Clean restart | Every entry that has not expired is loaded, up to the 5,000 used most recently. A resumed harness conversation keeps its trace session ID, with one exception: if Kei put two harness sessions in one trace, only one of them keeps the ID. The other gets a new one, until Kei's next answer about it |
 | kei-proxy was killed | The same, but up to five minutes of `last_used` times can be lost, and so can a session added just before the kill |
+| A conversation is resumed after its entry expired or was dropped | It gets a new trace session ID. If Kei kept the old one, its first answer gives it back, as described below. The trace splits in two if the control plane is too old to answer |
+| First start after an upgrade from a release that kept entries for 30 days | The file is loaded, and older or extra entries are dropped once. To keep 30 days, set `KEI_SESSION_MAP_TTL=720h` before the upgrade |
+| Return to an earlier release | It reads the file. Entries already dropped do not come back |
 | File missing | kei-proxy starts with an empty map |
 | File corrupt, or in a version it does not know | kei-proxy starts with an empty map, logs nothing, and replaces the file at its next write. Copy the file first if you want to look into it |
 | File deleted while kei-proxy runs | Nothing is lost. The next write puts it back from memory |
 | File exists but cannot be read | kei-proxy logs `runtime_session_map_unavailable` and ships audit records without trace session IDs until you fix the file and restart it |
 | State directory cannot be created or opened | `serve` logs `runtime_state_dir_unavailable` and exits |
 
-With an empty map, each conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy then uses the kept ID for the session the answer is about. Audit records that were already sent are not changed by losing the file.
+Without its entry, a conversation gets a new trace session ID the next time one of its records ships. If Kei already kept another ID for that conversation, it says so in its answer, and kei-proxy then uses the kept ID for the session the answer is about. A control plane that sends no such answer leaves the conversation with two traces: one before the gap and one after it. No audit record is lost, and records that were already sent are not changed.
 
 An SDK program known only by its token is different. Daemon sessions end when `serve` exits, so the program creates a new one with a new token, and gets a new trace session ID even when the file was kept.
 
@@ -120,6 +124,8 @@ These are the IDs kei-proxy gives before Kei answers. Kei has the final say: it 
 The first harness session keeps the token until its entry expires. "First" means the first one whose audit record kei-proxy ships, which is not always the first one you started.
 
 ### Check it
+
+When kei-proxy drops entries at start, it logs `runtime_session_map_trimmed` once, with how many had `expired`, how many were `over_limit` and how many it `kept`. Entries that expire or are dropped while it runs are not logged.
 
 No kei-proxy command prints the session map, and `kei-proxy status` does not report on it. You can read the file itself; this example uses the root path on Linux and needs `jq`:
 

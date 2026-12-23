@@ -1,9 +1,13 @@
 package connectorruntime
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,5 +65,38 @@ func TestOpenSessionMap(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, sessionid.FileName)); err != nil {
 		t.Fatalf("session map not in the state directory: %v", err)
+	}
+}
+
+// TestOpenSessionMapLogsATrim: the default lifetime is 7 days, and entries
+// dropped at start are reported once, with counts.
+func TestOpenSessionMapLogsATrim(t *testing.T) {
+	dir := t.TempDir()
+	entry := func(id string, age time.Duration) string {
+		return fmt.Sprintf(`{"trace_session_id":%q,"kind":"claude","harness_session_id":%q,"source":"harness","last_used":%q}`,
+			"0197f7a0-0000-7000-8000-00000000000"+id, id, time.Now().Add(-age).Format(time.RFC3339))
+	}
+	file := `{"version":1,"sessions":[` + entry("1", 6*24*time.Hour) + "," + entry("2", 8*24*time.Hour) + "," + entry("3", 29*24*time.Hour) + "]}"
+	if err := os.WriteFile(filepath.Join(dir, sessionid.FileName), []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	for range 2 {
+		r := openSessionMap(Config{RuntimeStateDir: dir})
+		if r == nil {
+			t.Fatal("no session map")
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "runtime_session_map_trimmed"); n != 1 {
+		t.Errorf("logged %d times over two starts, want once:\n%s", n, &logs)
+	}
+	if want := "expired=2 over_limit=0 kept=1"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, &logs)
 	}
 }

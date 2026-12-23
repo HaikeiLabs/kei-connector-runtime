@@ -107,9 +107,9 @@ func sessionIdleTTLFromEnv() time.Duration {
 	return pdp.DefaultIdleTTL
 }
 
-// defaultSessionMapTTL keeps a trace session map entry 30 days after its last
-// use, because harnesses resume conversations days later (ADR-054 §2).
-const defaultSessionMapTTL = 720 * time.Hour
+// defaultSessionMapTTL keeps a trace session map entry 7 days after its last
+// use, because harnesses resume conversations days later.
+const defaultSessionMapTTL = 7 * 24 * time.Hour
 
 // sessionMapTTLFromEnv reads KEI_SESSION_MAP_TTL (a Go duration such as
 // "720h"). Unset, malformed or non-positive values use defaultSessionMapTTL.
