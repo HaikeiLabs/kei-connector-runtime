@@ -107,9 +107,16 @@ func CanonicalJSON(raw []byte) []byte {
 // deliberately ignored by reporting hooks so they always return success to
 // the harness.
 func WriteAudit(cfg Config, record []byte) {
-	if cfg.AppendAudit != nil {
-		_ = cfg.AppendAudit(record)
+	_ = appendAudit(cfg, record)
+}
+
+// appendAudit is WriteAudit for callers that act on the outcome. Without a
+// spool there is nothing to lose, so it reports success.
+func appendAudit(cfg Config, record []byte) error {
+	if cfg.AppendAudit == nil {
+		return nil
 	}
+	return cfg.AppendAudit(record)
 }
 
 func validHarnessKind(kind string) bool {

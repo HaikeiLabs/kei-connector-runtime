@@ -853,10 +853,19 @@ your runtime. `serve` reads these values from its environment and has no
     <string>https://runtime.haikeilabs.com</string>
     <key>KEI_RUNTIME_TOKEN</key>
     <string>REPLACE_WITH_RUNTIME_TOKEN</string>
+    <key>KEI_LOG_FILE</key>
+    <string>/Users/USERNAME/Library/Logs/kei-proxy/serve.log</string>
   </dict>
 </dict>
 </plist>
 ```
+
+`KEI_LOG_FILE` makes kei-proxy write its own log and keep it to three files of
+5 MiB (see [log files](architecture.md#log-files)). It must differ from
+`StandardErrorPath`, which launchd never shortens and which still gets crash
+reports. If you add the setting to an agent you already have, the old
+`kei-proxy-serve.log` stays as it is. To free its space, stop the agent, delete
+the file and start the agent again.
 
 This direct-environment example stores a second plaintext copy of the runtime
 token in the plist. Mode `0600` restricts access by other local accounts, but

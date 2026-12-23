@@ -44,6 +44,7 @@ func runPolicy(args []string) int {
 				ID: identity.ID, OrgID: identity.OrgID, WorkspaceID: identity.WorkspaceID, AgentID: identity.AgentID,
 			}, 30*time.Second)
 		}
+		recordQueueOwner(cfg)
 		return keiruntime.RunPolicySync(context.Background(), args[1:], os.Stdout, os.Stderr, cfg, identityFunc, syncBundle, IsRuntimeRevocation, func() { RevokePolicyState(cfg) }, forceSyncBundle)
 	case "show":
 		return keiruntime.RunPolicyShow(args[1:], os.Stdout, os.Stderr, cfg)
@@ -288,6 +289,8 @@ Environment:
   KEI_SESSION_ID            daemon session id from PUT /v1/session (kei.session/v2); authorize,
                             run and hook send it as X-Kei-Session (--session)
   KEI_SESSION_IDLE_TTL      serve: idle lifetime of a named session (Go duration, default 30m)
+  KEI_SESSION_MAP_TTL       serve and runtime heartbeat: how long a conversation's trace session ID
+                            is kept after its last use (Go duration, default 24h)
   KEI_RUNTIME_STATE_DIR     protected policy bundle state directory (default: macOS
                             $HOME/Library/Application Support/kei-proxy; Linux root
                             /var/lib/kei-proxy; Linux non-root $XDG_STATE_HOME/kei-proxy

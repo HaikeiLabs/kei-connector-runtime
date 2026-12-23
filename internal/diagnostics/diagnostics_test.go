@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -16,15 +17,30 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 type otlpReceiver struct {
+	t          *testing.T
 	mu         sync.Mutex
 	traceCalls int
 	logCalls   int
 	failFirst  bool
-	traceJSON  []byte
-	logsJSON   []byte
+	// Every accepted export, one after the other: records made a moment apart
+	// can arrive in one export or in several.
+	traceJSON []byte
+	logsJSON  []byte
+}
+
+// encode fails the test when an export cannot be kept: without it, a check that
+// something is absent would pass.
+func (r *otlpReceiver) encode(signal string, req proto.Message) ([]byte, error) {
+	payload, err := protojson.Marshal(req)
+	if err != nil {
+		r.t.Errorf("the fake receiver cannot encode the %s it got: %v", signal, err)
+		return nil, status.Error(codes.Internal, "fake receiver cannot encode the export")
+	}
+	return payload, nil
 }
 
 type traceReceiver struct {
@@ -39,7 +55,11 @@ func (r *traceReceiver) Export(_ context.Context, req *collecttrace.ExportTraceS
 	if r.state.failFirst && r.state.traceCalls == 1 {
 		return nil, status.Error(codes.Unavailable, "temporary receiver failure")
 	}
-	r.state.traceJSON, _ = protojson.Marshal(req)
+	payload, err := r.state.encode("traces", req)
+	if err != nil {
+		return nil, err
+	}
+	r.state.traceJSON = append(r.state.traceJSON, payload...)
 	return &collecttrace.ExportTraceServiceResponse{}, nil
 }
 
@@ -55,7 +75,11 @@ func (r *logReceiver) Export(_ context.Context, req *collectlogs.ExportLogsServi
 	if r.state.failFirst && r.state.logCalls == 1 {
 		return nil, status.Error(codes.Unavailable, "temporary receiver failure")
 	}
-	r.state.logsJSON, _ = protojson.Marshal(req)
+	payload, err := r.state.encode("logs", req)
+	if err != nil {
+		return nil, err
+	}
+	r.state.logsJSON = append(r.state.logsJSON, payload...)
 	return &collectlogs.ExportLogsServiceResponse{}, nil
 }
 
@@ -65,11 +89,19 @@ func startOTLPReceiver(t *testing.T, receiver *otlpReceiver) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	receiver.t = t
 	server := grpc.NewServer()
 	collecttrace.RegisterTraceServiceServer(server, &traceReceiver{state: receiver})
 	collectlogs.RegisterLogsServiceServer(server, &logReceiver{state: receiver})
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(server.Stop)
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		// ErrServerStopped: the test ended before Serve began.
+		if err := <-served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("the fake receiver stopped serving: %v", err)
+		}
+	})
 	return "http://" + listener.Addr().String()
 }
 
@@ -148,6 +180,9 @@ func TestExportContentFreeSpanAndLogWithRetry(t *testing.T) {
 	endpoint := startOTLPReceiver(t, receiver)
 	cfg := testConfig(endpoint)
 	cfg.Headers = map[string]string{"authorization": "Bearer synthetic-test-token"}
+	// Shutdown sends both records, not a timer before it: an export of logs that
+	// is under way when Shutdown starts is cancelled, and its records are lost.
+	cfg.BatchInterval = time.Minute
 	exporter, err := New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
