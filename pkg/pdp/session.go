@@ -68,8 +68,8 @@ const SessionMaxAge = 8 * time.Hour
 const recycleShardCount = 64
 
 type Sessions struct {
-	recycleMu [recycleShardCount]sync.Mutex // per-ID ordering for entry and marker lifecycle
-	byID      sync.Map                      // id -> *idSession
+	recycleMu [recycleShardCount]sync.RWMutex // per-ID ordering for entry and marker lifecycle
+	byID      sync.Map                        // id -> *idSession
 	idleTTL   atomic.Int64
 	now       func() time.Time
 	onEnd     atomic.Pointer[func(id string)]
@@ -333,11 +333,25 @@ func (s *Sessions) callOnEnd(id string) {
 // and removes its marker. The marker is one-shot per id: the first caller for
 // that id consumes it; later callers see session_not_found. Re-inserting the
 // same id clears the prior generation's marker.
+//
+// The read-lock miss is safe because all marker publication and clearing, and
+// every same-ID lifecycle mutation, holds this shard's write lock. After a
+// positive read, the lock is released before upgrading. If marker A is cleared
+// and marker B is published in that gap, the upgrade consumes B iff B is the
+// marker currently present. That is valid only for ID-level next-caller marker
+// semantics; it would not preserve a generation-specific observation of A.
 func (s *Sessions) ConsumeRecycled(id string) bool {
 	mu := &s.recycleMu[recycleShard(id)]
+	mu.RLock()
+	_, loaded := s.recycled.Load(id)
+	mu.RUnlock()
+	if !loaded {
+		return false
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	_, loaded := s.recycled.LoadAndDelete(id)
+	_, loaded = s.recycled.LoadAndDelete(id)
 	return loaded
 }
 

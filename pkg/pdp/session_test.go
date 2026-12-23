@@ -538,7 +538,80 @@ func TestRecycledMarkerClearedBeforeSameIDInsertion(t *testing.T) {
 	}
 }
 
-func TestConcurrentReplacementRecycleAndMarkerConsume(t *testing.T) {
+func TestConsumeRecycledUsesCurrentIDMarkerAfterClearAndRepublish(t *testing.T) {
+	s := NewSessions()
+	id := "marker-aba-id-level"
+
+	// Model marker A being observed, then cleared by insertion and marker B
+	// being published before the consumer's write-locked deletion. Consume is
+	// intentionally ID-level: it consumes whichever marker is current, not a
+	// generation-specific marker snapshot.
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
+	s.recycled.Store(id, struct{}{}) // A
+	_, _ = s.recycled.LoadAndDelete(id)
+	s.recycled.Store(id, struct{}{}) // B
+	mu.Unlock()
+
+	if !s.ConsumeRecycled(id) {
+		t.Fatal("current marker B should be consumed for the ID")
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("marker should be consumed exactly once")
+	}
+}
+
+func TestConcurrentConsumersTakeOneRecycleMarker(t *testing.T) {
+	s := NewSessions()
+	id := "one-shot-marker"
+	s.recycled.Store(id, struct{}{})
+
+	const consumers = 32
+	start := make(chan struct{})
+	var got atomic.Int32
+	var wg sync.WaitGroup
+	for range consumers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if s.ConsumeRecycled(id) {
+				got.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got.Load() != 1 {
+		t.Fatalf("successful consumers = %d, want exactly one", got.Load())
+	}
+}
+
+func TestSessionWithReasonConsumesRecyclePublishedAfterFirstMiss(t *testing.T) {
+	s := NewSessions()
+	id := "recycle-after-marker-miss"
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	e.lastUsed.Store(now.UnixNano())
+	s.byID.Store(id, e)
+
+	// The first ConsumeRecycled misses. live() then calls now; recycle there
+	// deterministically removes the entry and publishes a marker before live
+	// returns its miss, so sessionWithReason's second consume must find it.
+	s.SetNow(func() time.Time {
+		s.recycle(id, e)
+		return now
+	})
+	got, reason := s.sessionWithReason(id)
+	if got != nil || reason != ReasonSessionRevalidationRequired {
+		t.Fatalf("sessionWithReason = (%v, %q), want nil/revalidation_required", got, reason)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("second consume should have taken the newly published marker")
+	}
+}
+
+func TestStressConcurrentReplacementRecycleAndMarkerConsume(t *testing.T) {
 	const id = "ks_reused_concurrently"
 	for range 100 {
 		s := NewSessions()
@@ -563,8 +636,9 @@ func TestConcurrentReplacementRecycleAndMarkerConsume(t *testing.T) {
 
 		replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}, startedAt: now.UnixNano()}
 		replacement.lastUsed.Store(now.UnixNano())
-		// Hold the lifecycle lock until every contender has reached the barrier.
-		// Releasing it starts the exact same-ID operations without timing sleeps.
+		// Hold the lifecycle lock until every goroutine is ready. The barrier
+		// creates contention, but intentionally does not claim to force a
+		// particular lock-acquisition order or the read-lock upgrade window.
 		lifecycle := &s.recycleMu[recycleShard(id)]
 		lifecycle.Lock()
 		ready := make(chan struct{}, 3)
