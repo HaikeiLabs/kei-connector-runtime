@@ -1,0 +1,60 @@
+name: Nightly fuzz
+
+# The formal property tests for longer than a pull request can wait: fuzzing of
+# the arguments digest, and the argument canary with many random seeds. Pull
+# requests run the committed seeds of the same tests in ci.yaml.
+#
+# There is no pull_request trigger, so code from a fork never reaches this
+# self-hosted runner through this workflow. The runner has no cloud or cluster
+# access, and the job needs none. It is not the pull request runner, which
+# takes one job at a time and would be held up for the whole run.
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz the formal properties
+    # A fork inherits the schedule but not the runner.
+    if: github.repository == 'HaikeiLabs/kei-connector-runtime'
+    runs-on: kei-docker-ci
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go.sum
+
+      - name: Equal arguments have one digest
+        run: go test ./internal/hooks -run '^$' -fuzz '^FuzzArgsDigestIgnoresSpelling$' -fuzztime 12m
+
+      - name: Different arguments have different digests
+        if: ${{ !cancelled() }}
+        run: go test ./internal/hooks -run '^$' -fuzz '^FuzzArgsDigestSeparatesArguments$' -fuzztime 12m
+
+      - name: Arguments appear only encrypted
+        if: ${{ !cancelled() }}
+        env:
+          KEI_FORMAL_ALL_TOOLS: "1"
+        run: go test . -run '^(TestArgumentsAppearOnlyEncrypted|TestConnectorPlanArgumentsAreNotRecorded)$' -count 10 -timeout 12m
+
+      - name: Show the failing inputs
+        if: failure()
+        # Add each one to the committed corpus with the fix.
+        run: |
+          git ls-files --others --exclude-standard -- 'internal/hooks/testdata/fuzz' | while read -r file; do
+            echo "== $file"
+            cat "$file"
+          done
