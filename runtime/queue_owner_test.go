@@ -531,7 +531,7 @@ func TestHooksWriteDuringTheMove(t *testing.T) {
 	}
 	for range 2 {
 		wg.Go(func() {
-			if ok, err := q.start("b").Owner.ready(); err != nil || !ok {
+			if ok, err := q.start("b").Owner.ready(context.Background()); err != nil || !ok {
 				t.Errorf("ready = %v, %v", ok, err)
 			}
 		})

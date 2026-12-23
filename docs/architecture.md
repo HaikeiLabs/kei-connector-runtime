@@ -415,7 +415,81 @@ service. Both use the same spool default as the hook:
   overrides the spool.
 
 Run one collector per spool. Don't run a standalone collector next to a
-`serve` daemon that already ships the same spool.
+`serve` daemon that already ships the same spool, except with `--drain`.
+
+#### Before a machine or container goes away
+
+Records that were not sent are lost with the disk they are on. Two settings help
+when that disk is not kept:
+
+**`KEI_AUDIT_FINAL_FLUSH_TIMEOUT`** is how long `serve` and `runtime heartbeat`
+try to send the queue when they are stopped: a Go duration, `5s` by default, at
+most `5m`. A value that is not valid logs `runtime_final_flush_timeout_invalid`.
+It is one try, and records written after it began stay in the queue. The process
+must be allowed to run that long. Set the stop grace period at least five seconds
+higher:
+
+| Started by | Grace period, and its default |
+|---|---|
+| Docker | `docker run --stop-timeout`, 10 seconds |
+| Kubernetes | `terminationGracePeriodSeconds`, 30 seconds, `preStop` included |
+| Amazon ECS | `stopTimeout`, 30 seconds |
+| systemd | `TimeoutStopSec`, usually 90 seconds |
+| launchd | `ExitTimeOut`, 20 seconds |
+
+**`kei-proxy collector --drain`** sends every queue until it is empty, prints
+what is left, and exits `1` if anything is. The queues are the one in
+`KEI_PROXY_AUDIT` and the one in the state directory, or only the one named with
+`--jsonl`. It stops after `--drain-timeout` (`20s` by default), and keeps trying
+until then if the control plane does not answer. Run it with the same environment
+as `serve`, while `serve` runs or after it stopped:
+
+```console
+$ kei-proxy collector --drain
+/var/lib/kei-proxy/audit/harness-tool.jsonl: 14 records left
+  12 not sent: time limit of 20s: ... connection refused
+  2 in .unsent: too_large
+```
+
+| Line | Meaning |
+|---|---|
+| `not sent` | Still in the queue. The control plane may have some of them, if its answer was lost; a repeat is ignored |
+| `in .unsent` | See [Records that cannot be sent](#records-that-cannot-be-sent). A `ciphertext_not_sent` record did arrive, without its ciphertext |
+| `set aside` | See [One queue, one installation](#one-queue-one-installation) |
+
+`--drain` deletes nothing that was not sent. To keep what is left, keep the state
+directory. If it is stopped or killed, run it again: it goes on where it was.
+
+For a container, use both. In Kubernetes:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45 # preStop 20 + final flush 15 + margin
+  containers:
+    - name: kei-proxy
+      env:
+        - name: KEI_AUDIT_FINAL_FLUSH_TIMEOUT
+          value: 15s
+      lifecycle:
+        preStop:
+          exec:
+            command: ["/app/kei-proxy", "collector", "--drain"]
+```
+
+Kubernetes stops the container even if `preStop` fails, and shows its output only
+in an event. To be sure that nothing is left, keep the state directory on a
+volume and check the exit code after the container stopped:
+
+```sh
+docker run -d --name kei-proxy --stop-timeout 20 -e KEI_AUDIT_FINAL_FLUSH_TIMEOUT=15s \
+  -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
+docker stop kei-proxy
+docker run --rm -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime collector --drain
+```
+
+While `serve` runs, `--drain` reads the session map but does not write it. A
+session that is not in the map yet can get a new trace session ID, until the
+control plane's next answer gives both processes the same one.
 
 ## Model profiles and HTTP endpoints
 
@@ -506,8 +580,10 @@ companion container.
 when set, otherwise the harness-tool spool at
 `$KEI_RUNTIME_STATE_DIR/audit/harness-tool.jsonl` (see
 [Harness tool audit](#harness-tool-audit)). It flushes every minute while
-running and makes one five-second bounded flush attempt during graceful
-shutdown. Failed records remain in the spool for the next start.
+running and tries once more, for up to five seconds, during graceful shutdown.
+Failed records remain in the spool for the next start. To change the limit, or to
+send everything before a container goes away, see
+[Before a machine or container goes away](#before-a-machine-or-container-goes-away).
 The health endpoint only confirms that the listener is running. Readiness is
 `503` until both `KEI_RUNTIME_TOKEN` and `KEI_RUNTIME_CONTROL_PLANE_URL` are
 configured; after provisioning, verify with:

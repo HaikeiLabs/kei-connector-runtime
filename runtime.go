@@ -340,7 +340,7 @@ func startHeartbeatCollector(ctx context.Context, cfg Config, stateDir heartbeat
 	queueOwner := newQueueOwner(ctx, cfg, auditPath)
 	queueOwner.Confirm(identity.ID)
 	queueOwner.AskBeforeEverySend()
-	stopCollector := keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
+	stopCollector := keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, cfg.finalFlushTimeout(), keiruntime.WithQueueOwner(queueOwner),
 		keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, features)))
 	if sessions == nil {
 		return stopCollector

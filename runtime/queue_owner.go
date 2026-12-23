@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,7 +104,7 @@ func (o *QueueOwner) setAsideRoot() string { return o.spool.path + ".set-aside" 
 
 // ready reports whether the queue may be sent now. It moves a queue of another
 // installation aside first. A nil QueueOwner is always ready.
-func (o *QueueOwner) ready() (bool, error) {
+func (o *QueueOwner) ready(ctx context.Context) (bool, error) {
 	if o == nil {
 		return true, nil
 	}
@@ -112,7 +113,7 @@ func (o *QueueOwner) ready() (bool, error) {
 		return false, nil
 	}
 	ok := false
-	err := o.spool.withLock(func() error {
+	err := o.spool.withLockContext(ctx, func() error {
 		pending, err := o.pending()
 		if err != nil {
 			return err

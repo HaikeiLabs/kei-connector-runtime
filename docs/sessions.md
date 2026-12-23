@@ -135,6 +135,7 @@ docker run -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
 - The image from this repository's `Dockerfile` runs as root, so its state directory is `/var/lib/kei-proxy`. If you run it as another user, set `KEI_RUNTIME_STATE_DIR` to a mounted directory that user can write to.
 - Give each running kei-proxy its own volume.
 - The same directory holds the policy bundle and the audit spool, which can include credentials and records not yet sent. Keep the volume as private as you would a secret.
+- Without a volume, records not yet sent are lost with the container. See [Before a machine or container goes away](architecture.md#before-a-machine-or-container-goes-away).
 
 ### Which session keeps a shared token
 

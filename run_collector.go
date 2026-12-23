@@ -21,6 +21,8 @@ func runCollector(args []string) int {
 	timeout := fs.Int("timeout", 30, "control-plane request timeout in seconds")
 	poll := fs.Bool("poll", false, "poll for new records until terminated")
 	pollInterval := fs.Duration("poll-interval", time.Minute, "poll interval when --poll is enabled")
+	drain := fs.Bool("drain", false, "send every queue before this machine or container goes away; print how many records are left, and exit 1 if any are")
+	drainTimeout := fs.Duration("drain-timeout", 20*time.Second, "how long --drain may take")
 	flagUsage(fs, "kei-proxy collector [flags]")
 
 	if err := fs.Parse(args); err != nil {
@@ -30,8 +32,15 @@ func runCollector(args []string) int {
 		return 1
 	}
 
+	if *drain && (*poll || *drainTimeout <= 0) {
+		fmt.Fprintln(os.Stderr, "Error: --drain needs a positive --drain-timeout and does not go with --poll")
+		return 1
+	}
+
 	cfg := configFromEnv()
+	queues := []string{*jsonlPath}
 	if *jsonlPath == "" {
+		queues = auditQueues(cfg)
 		*jsonlPath = keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
 	}
 	if *controlPlaneURL != "" {
@@ -58,15 +67,11 @@ func runCollector(args []string) int {
 		defer done()
 	}
 
-	client := keiruntime.NewABACFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
-	lifecycleClient := keiruntime.NewLifecycleFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
-	harnessToolClient := keiruntime.NewHarnessToolFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
-	credentialClient := keiruntime.NewCredentialFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
-	collector := keiruntime.NewCollector(*jsonlPath, client, *batchSize)
-	collector.LifecycleClient = lifecycleClient
-	collector.HarnessToolClient = harnessToolClient
-	collector.HarnessAuditClient = keiruntime.NewHarnessAuditFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
-	collector.CredentialClient = credentialClient
+	requestTimeout := time.Duration(*timeout) * time.Second
+	if *drain {
+		return drainQueues(cfg, queues, *batchSize, requestTimeout, *drainTimeout)
+	}
+	collector := newCollector(cfg, *jsonlPath, *batchSize, requestTimeout)
 	collector.Owner = newQueueOwner(context.Background(), cfg, *jsonlPath)
 	collector.Owner.AskBeforeEverySend()
 	if *poll {
@@ -86,4 +91,13 @@ func runCollector(args []string) int {
 	}
 	_, _ = fmt.Fprintf(os.Stdout, "flushed %d records\n", sent)
 	return 0
+}
+
+func newCollector(cfg Config, path string, batchSize int, requestTimeout time.Duration) *keiruntime.Collector {
+	c := keiruntime.NewCollector(path, keiruntime.NewABACFlushClientFromConfig(cfg, requestTimeout), batchSize)
+	c.LifecycleClient = keiruntime.NewLifecycleFlushClientFromConfig(cfg, requestTimeout)
+	c.HarnessToolClient = keiruntime.NewHarnessToolFlushClientFromConfig(cfg, requestTimeout)
+	c.HarnessAuditClient = keiruntime.NewHarnessAuditFlushClientFromConfig(cfg, requestTimeout)
+	c.CredentialClient = keiruntime.NewCredentialFlushClientFromConfig(cfg, requestTimeout)
+	return c
 }

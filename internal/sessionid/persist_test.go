@@ -306,3 +306,43 @@ func TestConcurrentMintsAllSurviveRestart(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadNeverWrites: a copy beside the process that owns the map knows its
+// sessions, and keeps its own changes in memory.
+func TestLoadNeverWrites(t *testing.T) {
+	dir := t.TempDir()
+	if r, err := Load(dir, time.Hour, time.Now); err != nil || r == nil {
+		t.Fatalf("no file: %v", err)
+	}
+	owner, err := Open(dir, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := owner.Resolve(Request{HarnessKind: "claude", HarnessSessionID: "known"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Load(dir, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(Request{HarnessKind: "claude", HarnessSessionID: "known"}); err != nil || got.TraceSessionID != want.TraceSessionID {
+		t.Errorf("known session: %v %v, want %v", got.TraceSessionID, err, want.TraceSessionID)
+	}
+	if _, err := r.Resolve(Request{HarnessKind: "claude", HarnessSessionID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, FileName)); err != nil || string(after) != string(before) {
+		t.Errorf("the file changed: %v", err)
+	}
+}

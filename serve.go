@@ -38,7 +38,7 @@ import (
 
 const (
 	defaultListenAddr     = "127.0.0.1:8085"
-	shutdownFlushTimeout  = 5 * time.Second
+	shutdownTimeout       = 5 * time.Second // for open HTTP requests
 	collectorPollInterval = time.Minute
 )
 
@@ -173,10 +173,10 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	queueOwner := newQueueOwner(ctx, cfg, auditPath) // before the first policy sync
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
-		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownFlushTimeout)
+		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownTimeout)
 	})
 	children.Go("unix listener", func(ctx context.Context) error {
-		return keiruntime.ServeHTTP(ctx, newServer(socketHandler), unixListener, shutdownFlushTimeout)
+		return keiruntime.ServeHTTP(ctx, newServer(socketHandler), unixListener, shutdownTimeout)
 	})
 	children.Go("session sweeper", func(ctx context.Context) error {
 		local.SweepSessions(ctx)
@@ -234,7 +234,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.GoService(auditCrypto.KeepFresh)
 	}
 	children.GoService(func(ctx context.Context) func() {
-		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
+		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, cfg.finalFlushTimeout(), keiruntime.WithQueueOwner(queueOwner),
 			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features, keiruntime.WithInstallationSource(func() string {
 				// A spawned harness joins its parent only when the parent ran
 				// on this installation (eng spec spawned-harness-subagent §6).
