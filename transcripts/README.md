@@ -22,10 +22,12 @@ OpenCode `RunCmd` callback. A nil filesystem uses the OS filesystem; a nil
 command callback is an error only when locating OpenCode transcripts. The
 locators preserve the CLI's current path selection: Claude's encoded project
 path and latest-file selection, Codex rollout metadata and cwd matching, and
-OpenCode session-list/export commands. Pi is intentionally not supported.
+OpenCode session-list/export commands. Pi's session file is supplied directly
+from the path reported by Pi; `NewPiSource` never searches for sessions.
 
 `NewClaudeSource`, `NewCodexSource`, and `NewOpenCodeSource` adapt a public
-locator for a session already known to the caller. Sources return native JSON
+locator for a session already known to the caller. `NewPiSource` adapts the
+reported absolute session-file path for a known Pi session. Sources return native JSON
 records and source-local cursors; they do not discover sessions or write
 transcript content. File cursor identity includes the file path and inode, and
 same-inode rewrites are detected with a durable fingerprint of bytes before the
@@ -40,8 +42,9 @@ cursors use message IDs scoped to one session.
 an atomic rename with owner-only permissions; losing it makes a source reread
 from the beginning with its deterministic source ID.
 
-`HarnessNormalizer` wraps each supported native record in the transcript v1
-record contract, applies the shared redactor, uses only native timestamps (or
-null), and removes model reasoning before returning records. It does not seal,
+`HarnessNormalizer` wraps each supported native record, including Pi message
+entries, in the transcript v1 record contract, applies the shared redactor,
+uses only native timestamps (or null), and removes model reasoning before
+returning records. It does not seal,
 upload, or write transcript plaintext to disk. The source and normalizer
 interfaces leave those later pipeline stages to their callers.

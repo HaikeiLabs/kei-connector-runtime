@@ -9,6 +9,51 @@ import (
 	"testing"
 )
 
+func TestPiSourceReadsReportedSessionFileFixture(t *testing.T) {
+	path, err := filepath.Abs(filepath.Join("testdata", "pi-session.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPiSource(path, "pi-session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.Harness() != "pi" {
+		t.Fatalf("Pi source harness = %q", source.Harness())
+	}
+	batch, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || len(batch.Records) != 3 {
+		t.Fatalf("Pi fixture read = %d records, %v", len(batch.Records), err)
+	}
+	if batch.SourceID == "" || batch.Cursor.Offset == 0 || batch.Cursor.FileIdentity == "" {
+		t.Fatalf("Pi cursor lacks stable file identity: %+v", batch.Cursor)
+	}
+	if !strings.Contains(string(batch.Records[1].Raw), `"Summarize the changes."`) {
+		t.Fatalf("Pi fixture user message = %s", batch.Records[1].Raw)
+	}
+	trace := json.RawMessage(`{"trace_session_id":"s","agent_run_id":"r","linkage":"none"}`)
+	record, include, err := (HarnessNormalizer{}).Normalize("pi", batch.SourceID, 1, batch.Records[1], NormalizeContext{Trace: trace})
+	if err != nil || !include || record.HarnessKind != "pi" || record.Role != "human" || record.Kind != "message" {
+		t.Fatalf("Pi fixture normalization = %+v, include=%t, err=%v", record, include, err)
+	}
+	if record.ObservedAt == nil || *record.ObservedAt != "2026-12-23T10:00:01.000Z" {
+		t.Fatalf("Pi observed_at = %v", record.ObservedAt)
+	}
+}
+
+func TestNewPiSourceRequiresReportedAbsolutePathAndKnownSession(t *testing.T) {
+	if _, err := NewPiSource("relative/session.jsonl", "session"); err == nil {
+		t.Fatal("relative Pi session-file path unexpectedly accepted")
+	}
+	path, err := filepath.Abs(filepath.Join("testdata", "pi-session.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPiSource(path, ""); err == nil {
+		t.Fatal("empty Pi session ID unexpectedly accepted")
+	}
+}
+
 func TestFileSourceRotationAndLostCursorReread(t *testing.T) {
 	home, cwd := t.TempDir(), "/work/project"
 	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")

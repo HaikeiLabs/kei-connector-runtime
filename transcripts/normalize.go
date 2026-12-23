@@ -40,7 +40,7 @@ type Normalizer interface {
 type HarnessNormalizer struct{}
 
 func (HarnessNormalizer) Normalize(harness, sourceID string, recordSeq uint64, record NativeRecord, context NormalizeContext) (TranscriptRecord, bool, error) {
-	if harness != "claude" && harness != "claude_code" && harness != "codex" && harness != "opencode" {
+	if harness != "claude" && harness != "claude_code" && harness != "codex" && harness != "opencode" && harness != "pi" {
 		return TranscriptRecord{}, false, fmt.Errorf("unsupported transcript harness %q", harness)
 	}
 	if harness == "claude" {
@@ -125,6 +125,25 @@ func nativeClassification(harness string, value any) (role, kind, toolName, tool
 		}
 		toolName = firstNonEmpty(stringField(payload, "name"), stringField(payload, "tool_name"))
 		toolUseID = firstNonEmpty(stringField(payload, "call_id"), stringField(payload, "tool_use_id"))
+	case "pi":
+		message, _ := root["message"].(map[string]any)
+		role = normalizedRole(stringField(message, "role"))
+		if role == "human" || role == "agent" || role == "system" {
+			kind = "message"
+		}
+		content, _ := message["content"].([]any)
+		for _, item := range content {
+			block, _ := item.(map[string]any)
+			switch stringField(block, "type") {
+			case "toolCall":
+				role, kind = "agent", "tool_call"
+				toolName = stringField(block, "name")
+				toolUseID = stringField(block, "id")
+			case "toolResult":
+				role, kind = "tool", "tool_result"
+				toolUseID = stringField(block, "toolCallId")
+			}
+		}
 	case "opencode":
 		info, _ := root["info"].(map[string]any)
 		role = normalizedRole(stringField(info, "role"))
