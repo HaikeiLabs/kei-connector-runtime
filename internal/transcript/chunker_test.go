@@ -75,12 +75,19 @@ func TestChunkRecordsEnforcesRecordAndByteBoundaries(t *testing.T) {
 }
 
 func TestChunkRecordsRejectsDuplicateTraceIdentityKeys(t *testing.T) {
-	for _, field := range []string{"trace_session_id", "agent_run_id"} {
-		t.Run(field, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, duplicateKey, field string
+	}{
+		{"exact session key", "trace_session_id", "trace_session_id"},
+		{"case-folded session key", "Trace_Session_Id", "trace_session_id"},
+		{"exact run key", "agent_run_id", "agent_run_id"},
+		{"case-folded run key", "Agent_Run_Id", "agent_run_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			r := record(1, "run_1", nil, 1)
-			r.Trace = json.RawMessage(fmt.Sprintf(`{"trace_session_id":"session_1","agent_run_id":"run_1",%q:"other"}`, field))
-			if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "duplicate "+field) {
-				t.Fatalf("duplicate %s err = %v", field, err)
+			r.Trace = json.RawMessage(fmt.Sprintf(`{"trace_session_id":"session_1","agent_run_id":"run_1",%q:"other"}`, tc.duplicateKey))
+			if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "duplicate "+tc.field) {
+				t.Fatalf("duplicate %s err = %v", tc.field, err)
 			}
 		})
 	}
@@ -106,17 +113,26 @@ func TestChunkRecordsRejectsBeforeMarshalingOversizedInput(t *testing.T) {
 	}
 }
 
-func TestChunkRecordsPreMarshalBoundIncludesRawMessageHTMLEscaping(t *testing.T) {
-	r := record(1, "run_1", nil, 1)
-	// Raw '<', '>', and '&' occupy one byte each but json.Marshal encodes
-	// them as six-byte escape sequences. This fits the old raw-byte estimate
-	// but exceeds the encoded budget.
-	r.Native = json.RawMessage(`{"text":"` + strings.Repeat("<>&", MaxRecordInputBytes/6) + `"}`)
-	if len(r.Native) >= MaxRecordInputBytes {
-		t.Fatal("test input must remain under the pre-marshal budget before escaping")
-	}
-	if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "pre-marshal bound") {
-		t.Fatalf("HTML-escaped oversized input err = %v", err)
+func TestChunkRecordsPreMarshalBoundIncludesRawMessageEscaping(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		repetitions int
+	}{
+		{"HTML characters", "<>&", MaxRecordInputBytes / 6},
+		{"U+2028 and U+2029", "\u2028\u2029", MaxRecordInputBytes / 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := record(1, "run_1", nil, 1)
+			// These characters expand under json.Marshal although the raw input
+			// remains below the conservative encoded budget.
+			r.Native = json.RawMessage(`{"text":"` + strings.Repeat(tc.value, tc.repetitions) + `"}`)
+			if len(r.Native) >= MaxRecordInputBytes {
+				t.Fatal("test input must remain under the pre-marshal budget before escaping")
+			}
+			if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "pre-marshal bound") {
+				t.Fatalf("escaped oversized input err = %v", err)
+			}
+		})
 	}
 }
 

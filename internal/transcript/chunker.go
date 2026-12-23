@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/seal"
 	"github.com/HaikeiLabs/kei-connector-runtime/transcripts"
@@ -79,11 +80,16 @@ func recordTrace(record Record) (traceRef, error) {
 		if !ok {
 			return trace, errors.New("transcript record has invalid trace object")
 		}
-		if key == "trace_session_id" || key == "agent_run_id" {
-			if seen[key] {
-				return trace, fmt.Errorf("transcript trace contains duplicate %s key", key)
+		for _, field := range []string{"trace_session_id", "agent_run_id"} {
+			// encoding/json matches struct fields case-insensitively when there
+			// is no exact match. Reject all aliases before decoding so duplicate
+			// variants cannot silently overwrite the binding identity.
+			if strings.EqualFold(key, field) {
+				if seen[field] {
+					return trace, fmt.Errorf("transcript trace contains duplicate %s key", field)
+				}
+				seen[field] = true
 			}
-			seen[key] = true
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
@@ -99,15 +105,21 @@ func recordTrace(record Record) (traceRef, error) {
 	return trace, nil
 }
 
-// rawMessageEncodedBound accounts for json.Marshal's HTML escaping of
-// RawMessage. Ordinary bytes remain one byte; '<', '>', and '&' each expand
-// from one byte to a six-byte \\u00XX sequence. JSON compaction can only reduce
-// the encoded size, so this remains a conservative upper bound.
+// rawMessageEncodedBound accounts for json.Marshal's HTML and JavaScript-safe
+// escaping of RawMessage. '<', '>', and '&' expand by five bytes; the UTF-8
+// encodings of U+2028 and U+2029 expand from three bytes to six. JSON
+// compaction can only reduce the encoded size, so this is a conservative bound.
 func rawMessageEncodedBound(raw json.RawMessage) int {
 	bound := len(raw)
-	for _, b := range raw {
-		if b == '<' || b == '>' || b == '&' {
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '<', '>', '&':
 			bound += 5
+		case 0xe2:
+			if i+2 < len(raw) && raw[i+1] == 0x80 && (raw[i+2] == 0xa8 || raw[i+2] == 0xa9) {
+				bound += 3
+				i += 2
+			}
 		}
 	}
 	return bound
