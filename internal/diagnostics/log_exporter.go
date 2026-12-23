@@ -239,6 +239,8 @@ func retryable(err error) bool {
 	}
 }
 
+// Shutdown sends what is left until ctx ends. An export under way is not
+// cancelled before that: its records are off the queue and would be lost.
 func (e *logExporter) Shutdown(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -249,8 +251,8 @@ func (e *logExporter) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	e.stopCtx = ctx
 	e.closed.Store(true)
-	e.cancel()
 	e.mu.Unlock()
+	defer e.cancel()
 	e.stopOnce.Do(func() { close(e.stop) })
 	select {
 	case <-e.done:
