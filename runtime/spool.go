@@ -211,17 +211,22 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 		segs = append(segs, seg)
 		changed = true
 	}
-	for total+n > s.maxBytes && len(segs) > 0 {
-		s.evictLocked(&meta, segs[0])
-		total -= segs[0].size
-		segs = segs[1:]
+	evict := 0
+	for ; total+n > s.maxBytes && evict < len(segs); evict++ {
+		s.countEvicted(&meta, segs[evict])
+		total -= segs[evict].size
 		changed = true
 	}
 	if changed {
-		if err := syncDir(filepath.Dir(s.path)); err != nil {
+		// The count first: a crash before the delete counts a segment twice, and
+		// never leaves one out.
+		if err := s.writeMeta(meta); err != nil {
 			return err
 		}
-		if err := s.writeMeta(meta); err != nil {
+		for _, seg := range segs[:evict] {
+			_ = os.Remove(seg.path)
+		}
+		if err := syncDir(filepath.Dir(s.path)); err != nil {
 			return err
 		}
 	}
@@ -291,16 +296,14 @@ func (s *AuditSpool) rotateLocked(meta *spoolMeta, segs []spoolSegment, activeSi
 	return seg, nil
 }
 
-func (s *AuditSpool) evictLocked(meta *spoolMeta, seg spoolSegment) {
+// countEvicted adds the unsent records of seg to the loss in meta.
+func (s *AuditSpool) countEvicted(meta *spoolMeta, seg spoolSegment) {
 	lines, _ := countSpoolLines(seg.path)
 	if st, err := readCollectorState(s.collectorPath()); err == nil && st.Segment == seg.seq {
 		lines -= int64(st.LinesSent)
 		if lines < 0 {
 			lines = 0
 		}
-	}
-	if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
-		return
 	}
 	meta.Loss.EvictedSegments++
 	meta.Loss.EvictedRecords += lines
