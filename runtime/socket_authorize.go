@@ -1741,9 +1741,17 @@ func (l *LocalPDP) decisionEventJSON(req socketAuthorizeRequest, sessionID strin
 	return l.decisionEventJSONWithUnmatched(req, sessionID, d, credentialKind, false)
 }
 
+// sessionGone reports whether a request was refused only because its session is
+// gone. The caller opens a new session and sends the same call, span ID
+// included, again. That gets a decision of its own, so the refusal is recorded
+// under a new span ID and the caller's stays with the call.
+func sessionGone(code pdp.ReasonCode) bool {
+	return code == pdp.ReasonSessionNotFound || code == pdp.ReasonSessionRevalidationRequired
+}
+
 func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, sessionID string, d pdp.Decision, credentialKind string, unmatched bool) json.RawMessage {
 	spanID := req.SpanID
-	if spanID == "" {
+	if spanID == "" || sessionGone(d.ReasonCode) {
 		spanID = uuid.NewString()
 	}
 	toolName := req.Tool

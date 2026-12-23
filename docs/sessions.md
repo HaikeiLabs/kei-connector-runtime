@@ -36,7 +36,7 @@ Runtime audit events always include `session_id`; calls without a session record
 
 ## What callers should do
 
-Create a named session with `PUT /v1/session` and `kei.session/v2`, then send the returned `session_id` as `X-Kei-Session` on governed calls. If the runtime returns `session_not_found` or `session_revalidation_required`, create a fresh named session. A request without a session header has no session unless the tokenless owner-session rewrite applies.
+Create a named session with `PUT /v1/session` and `kei.session/v2`, then send the returned `session_id` as `X-Kei-Session` on governed calls. If the runtime returns `session_not_found` or `session_revalidation_required`, create a fresh named session and send the call again, with the same `span_id` if you set one. The refusal is recorded as a decision under a new span ID, and the decision on the second try keeps yours. So a refused call that is tried again shows as two records. A request without a session header has no session unless the tokenless owner-session rewrite applies.
 
 ## The trace session map (`sessions.json`)
 
