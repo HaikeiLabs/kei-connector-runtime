@@ -17,6 +17,9 @@ const (
 	// FeatureSpawnedRunsV1: the spawned linkage and spawned_by_agent_run_id
 	// in "trace" — every record of a harness another harness launched.
 	FeatureSpawnedRunsV1 = "spawned_runs_v1"
+	// FeatureArgsStatusV1: args_status on harness_tool records, why the
+	// arguments are incomplete.
+	FeatureArgsStatusV1 = "args_status_v1"
 )
 
 // FeatureSource reports whether the catalog advertises a contract feature.

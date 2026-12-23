@@ -72,7 +72,9 @@ func runCollector(args []string) int {
 		return drainQueues(cfg, queues, named, *batchSize, requestTimeout, *drainTimeout)
 	}
 	collector := newCollector(cfg, *jsonlPath, *batchSize, requestTimeout)
-	collector.Owner = newQueueOwner(cfg, *jsonlPath, nil)
+	var features keiruntime.CatalogFeatures
+	keiruntime.WithCatalogFeatures(&features)(collector)
+	collector.Owner = newQueueOwner(cfg, *jsonlPath, func(id *RuntimeIdentity) { features.Set(id.ContractFeatures) })
 	collector.Owner.AskBeforeEverySend()
 	if *poll {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

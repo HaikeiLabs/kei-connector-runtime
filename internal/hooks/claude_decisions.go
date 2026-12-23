@@ -30,6 +30,12 @@ type pendingCall struct {
 	// never stored. Both are dropped once the call is decided (decide).
 	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
+	// ArgsStatus is why the arguments are incomplete; empty when they are not.
+	ArgsStatus string `json:"args_status,omitempty"`
+	// Lost is set when an event that may say how this call ended cannot be
+	// matched to it: that event, or the call's own first one, did not say
+	// which call it was about.
+	Lost bool `json:"lost,omitempty"`
 	// Argv0 and ResourcesTouched are the pre record's: the shell executable
 	// and home-relative directory, never arguments. The closing record
 	// repeats them; dropped once the call is decided.
@@ -44,6 +50,11 @@ type pendingCall struct {
 	Decided   bool      `json:"decided"`
 	CreatedAt time.Time `json:"created_at"`
 }
+
+// maxPendingCiphertext is the largest ciphertext kept with an open call: the
+// size of a whole request to the catalog. The state file is rewritten on every
+// hook call, and the call's first record already has the ciphertext.
+const maxPendingCiphertext = 1 << 20
 
 // decide marks the call decided. No later record is built from it, and the
 // state file is rewritten on every hook call, so its ciphertext and command
@@ -274,6 +285,32 @@ func (s *ClaudeDecisionStore) Decide(sessionID string, match func(pendingCall) b
 	})
 }
 
+// MarkLost marks the open calls of a session, or of every session when the
+// session is not known, as calls whose end may have been missed.
+func (s *ClaudeDecisionStore) MarkLost(sessionID string) error {
+	return s.withLock(func() error {
+		st, err := s.load()
+		if err != nil {
+			return err
+		}
+		marked := false
+		for id, sess := range st.Sessions {
+			if sessionID != "" && id != sessionID {
+				continue
+			}
+			for i := range sess.Calls {
+				if pc := &sess.Calls[i]; !pc.Decided && !pc.Lost {
+					pc.Lost, marked = true, true
+				}
+			}
+		}
+		if !marked {
+			return nil
+		}
+		return s.save(st)
+	})
+}
+
 func (s *ClaudeDecisionStore) MarkAsked(sessionID string, call pendingCall) error {
 	return s.update(sessionID, call, func(pc *pendingCall) { pc.Asked = true })
 }
@@ -421,8 +458,12 @@ type claudeEventContext struct {
 	argsDigest       string
 	digestKeyID      string
 	argsCiphertext   string
+	argsStatus       string
 	recipientKeyIDs  []string
 	resourcesTouched []string
+	// namesNoCall is set when the event's session or tool_use_id could not be
+	// read.
+	namesNoCall bool
 }
 
 func newClaudeEventContext(in ToolInput, kind string, harnessID, sessionID *string, tool, argv0, skill string, registered bool, argsDigest, digestKeyID, argsCiphertext string, recipientKeyIDs []string) claudeEventContext {
@@ -471,6 +512,7 @@ func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, tool
 		ArgsDigest:        ctx.argsDigest,
 		DigestKeyID:       ctx.digestKeyID,
 		ArgsCiphertext:    ctx.argsCiphertext,
+		ArgsStatus:        ctx.argsStatus,
 		RecipientKeyIDs:   ctx.recipientKeyIDs,
 		NativeDecision:    nativeDecision,
 		ResourcesTouched:  ctx.resourcesTouched,
@@ -511,19 +553,25 @@ func handleClaudeEvent(in ToolInput, ctx claudeEventContext, stdout io.Writer, c
 func handleClaudePreToolUse(in ToolInput, ctx claudeEventContext, stdout io.Writer, cfg Config) int {
 	if store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir); err == nil {
 		closeStaleSessions(store, ctx, cfg)
-		_ = store.Add(in.SessionID, pendingCall{
+		call := pendingCall{
 			ToolUseID:        in.ToolUseID,
 			ToolName:         ctx.tool,
 			ArgsDigest:       ctx.argsDigest,
 			DigestKeyID:      ctx.digestKeyID,
 			ArgsCiphertext:   ctx.argsCiphertext,
+			ArgsStatus:       ctx.argsStatus,
 			RecipientKeyIDs:  ctx.recipientKeyIDs,
 			Argv0:            ctx.argv0,
 			ResourcesTouched: ctx.resourcesTouched,
 			AgentID:          ctx.agentID,
 			AgentType:        ctx.agentType,
+			Lost:             ctx.namesNoCall,
 			CreatedAt:        time.Now().UTC(),
-		})
+		}
+		if len(call.ArgsCiphertext) > maxPendingCiphertext {
+			call.ArgsCiphertext, call.RecipientKeyIDs, call.ArgsStatus = "", nil, ciphertextTooLarge
+		}
+		_ = store.Add(in.SessionID, call)
 	}
 	_ = writeEvent(ctx, "pre", "unknown", in.ToolUseID, false, cfg)
 	if cfg.RuntimeStateDir != "" {
@@ -550,6 +598,11 @@ func handleClaudePostToolUse(in ToolInput, ctx claudeEventContext, cfg Config) i
 		return 0
 	}
 	closeStaleSessions(store, ctx, cfg)
+	if ctx.namesNoCall {
+		markCallsLost(in.SessionID, ctx.sessionSource, cfg)
+		_ = writeEventResult(ctx, "post", "executed", in.ToolUseID, failed, result, cfg)
+		return 0
+	}
 
 	call := pendingCall{ToolUseID: in.ToolUseID}
 	var decisionErr error
@@ -637,6 +690,21 @@ func closeStaleSessions(store *ClaudeDecisionStore, ctx claudeEventContext, cfg 
 	}
 }
 
+// markCallsLost is MarkLost for an event of this session; a session named by
+// the fallback is not known.
+func markCallsLost(sessionID, sessionSource string, cfg Config) {
+	if sessionSource == pidFallbackSource {
+		sessionID = ""
+	}
+	if store, err := OpenClaudeDecisionStore(cfg.RuntimeStateDir); err == nil {
+		_ = store.MarkLost(sessionID)
+	}
+}
+
+// closeRemainingCalls writes the decision of every open call. Claude Code
+// sends no event for a call that a rule denied, so a call that was neither
+// asked about nor run counts as denied, and one that was asked about and not
+// run as rejected. A call that may have ended unseen gets "unknown" instead.
 func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claudeEventContext, cfg Config) {
 	undecided, err := store.UndecidedCalls(sessionID)
 	if err != nil {
@@ -647,6 +715,9 @@ func closeRemainingCalls(store *ClaudeDecisionStore, sessionID string, ctx claud
 			phase, reply := "decision", "deny"
 			if current.Asked {
 				phase, reply = "permission_reply", "denied"
+			}
+			if current.Lost {
+				reply = "unknown"
 			}
 			return writeEvent(pendingCallContext(ctx, current), phase, reply, current.ToolUseID, false, cfg) == nil
 		})
@@ -663,7 +734,7 @@ func pendingCallContext(ctx claudeEventContext, pc pendingCall) claudeEventConte
 	ctx.digestKeyID = pc.DigestKeyID
 	ctx.agentID, ctx.agentType = pc.AgentID, pc.AgentType
 	ctx.argv0, ctx.resourcesTouched = pc.Argv0, pc.ResourcesTouched
-	ctx.argsCiphertext = pc.ArgsCiphertext
+	ctx.argsCiphertext, ctx.argsStatus = pc.ArgsCiphertext, pc.ArgsStatus
 	ctx.recipientKeyIDs = pc.RecipientKeyIDs
 	return ctx
 }

@@ -95,6 +95,7 @@ func drainQueues(cfg Config, queues []string, named bool, batchSize int, request
 			}
 			return ""
 		})))
+		keiruntime.WithCatalogFeatures(&features)(c)
 		wg.Go(func() { left[i] = c.Drain(ctx, limit) })
 	}
 	wg.Wait()

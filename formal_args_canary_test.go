@@ -211,7 +211,7 @@ func (g *argsGenerator) hookRuns(calls []call) []hookRun {
 	add("codex", call{}, named("SessionStart", "Stop")...)
 	add("opencode", call{}, named("SessionEnd")...)
 
-	// Input the hook refuses.
+	// Input the hook cannot read in full.
 	valid := g.hookEvent(g.calls()[3], "call-bad", map[string]any{"hook_event_name": "PreToolUse"})
 	for _, bad := range []string{valid[:len(valid)-1], g.canary, `{"tool_input":"` + g.canary + `"}`, `{"tool_name":["` + g.canary + `"]}`} {
 		runs = append(runs, hookRun{"claude", bad}, hookRun{"opencode", bad})
@@ -302,6 +302,8 @@ type recordingPlane struct {
 	records []map[string]any
 }
 
+var catalogFeatures = []string{"trace_ref_v1", "subagent_fields_v1", "outcome_v1", "args_status_v1"}
+
 func (p *recordingPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	p.evidence.add("request "+r.URL.Path, []byte(fmt.Sprintf("%s %s %v\n%s", r.Method, r.URL, r.Header, body)))
@@ -309,9 +311,10 @@ func (p *recordingPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/runtime/whoami":
 		_ = json.NewEncoder(w).Encode(RuntimeIdentity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: strPtr("ws-fixture-0001"),
 			Platform: "local", Status: "active", BindingStatus: "verified", FirstPartyDiagnosticsEnabled: true,
-			ContractFeatures: []string{"trace_ref_v1", "subagent_fields_v1", "outcome_v1"}})
+			ContractFeatures: catalogFeatures})
 	case "/api/v1/runtime:heartbeat":
-		w.WriteHeader(http.StatusNoContent)
+		// As the catalog does: an answer without the features withdraws them.
+		_ = json.NewEncoder(w).Encode(keiruntime.HeartbeatResponse{ContractFeatures: catalogFeatures})
 	case "/api/v1/runtime/audit-encryption-recipients":
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"recipients": p.recipients, "digest_key_id": "digest-key-test",
@@ -537,7 +540,7 @@ var harnessPhases = map[string][]string{
 // recovered from args_ciphertext and nowhere else.
 func recordProblems(records []map[string]any, canary string, key *age.X25519Identity) []string {
 	var out []string
-	missing := map[string]bool{"credential": true, "decision": true}
+	missing := map[string]bool{"credential": true, "decision": true, "unreadable claude": true, "unreadable opencode": true}
 	for kind, phases := range harnessPhases {
 		for _, phase := range phases {
 			missing[kind+" "+phase] = true
@@ -545,6 +548,7 @@ func recordProblems(records []map[string]any, canary string, key *age.X25519Iden
 	}
 	for _, record := range records {
 		class, _ := record["event_class"].(string)
+		marked := false
 		readable := []string{"tool", "native_decision", "args_digest", "digest_key_id", "observed_at", "harness_kind", "harness_agent_id", "tool_use_id"}
 		switch {
 		case class == "harness_tool":
@@ -552,6 +556,15 @@ func recordProblems(records []map[string]any, canary string, key *age.X25519Iden
 			class = kind + " " + phase
 			if !slices.Contains(harnessPhases[kind], phase) {
 				out = append(out, class+" is not in harnessPhases; add it, so that it is required")
+			}
+			if status := record["args_status"]; status != nil {
+				// The call's input could not be read, so the record has no
+				// arguments, and may not name the call.
+				if status != "input_unreadable" || record["args_ciphertext"] != nil {
+					out = append(out, fmt.Sprintf("%s record with args_status %v and a ciphertext: %v", class, status, record["args_ciphertext"] != nil))
+				}
+				class, marked = "unreadable "+kind, true
+				readable = slices.DeleteFunc(readable, func(field string) bool { return field == "tool_use_id" })
 			}
 		case class == "credential":
 			readable = []string{"command", "outcome", "args_digest", "digest_key_id", "observed_at"}
@@ -575,7 +588,7 @@ func recordProblems(records []map[string]any, canary string, key *age.X25519Iden
 			if err != nil || !bytes.Contains(plain, []byte(canary)) {
 				out = append(out, fmt.Sprintf("%s record: the customer key does not recover the arguments: %v", class, err))
 			}
-		case key != nil && class != "decision": // only shell decisions carry arguments
+		case key != nil && !marked && class != "decision": // only shell decisions carry arguments
 			out = append(out, fmt.Sprintf("%s record without its arguments: %v", class, record))
 		}
 	}

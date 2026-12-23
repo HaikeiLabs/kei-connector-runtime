@@ -39,7 +39,7 @@ func TestNightlyFuzzStaysOffForkCode(t *testing.T) {
 		"pull request trigger":        {"\n  workflow_dispatch:\n", "\n  workflow_dispatch:\n  pull_request:\n"},
 		"target pull request trigger": {"\n  workflow_dispatch:\n", "\n  workflow_dispatch:\n  pull_request_target:\n"},
 		"deploy runner":               {"runs-on: kei-docker-ci", "runs-on: kei-eks-deploy"},
-		"no time limit":               {"    timeout-minutes: 45\n", ""},
+		"no time limit":               {"    timeout-minutes: 60\n", ""},
 		"write token":                 {"contents: read", "contents: write"},
 	} {
 		broken := strings.Replace(workflow, change[0], change[1], 1)

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"strings"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
@@ -64,30 +62,6 @@ func sessionLevelEvent(eventName string) bool {
 		return true
 	}
 	return false
-}
-
-// ReadInput safely reads and decodes one harness hook payload. It requires a
-// tool_name for tool-level events; session-level events (Stop, SessionEnd,
-// SessionStart, Notification) are accepted without one.
-func ReadInput(r io.Reader) (ToolInput, error) {
-	data, err := io.ReadAll(io.LimitReader(r, 1<<20))
-	if err != nil {
-		return ToolInput{}, err
-	}
-	var in ToolInput
-	if err := json.Unmarshal(data, &in); err != nil {
-		return ToolInput{}, errors.New("invalid harness hook input")
-	}
-	if in.ToolName == "" && !sessionLevelEvent(in.EventName) {
-		return ToolInput{}, errors.New("invalid harness hook input")
-	}
-	if len(in.ToolInput) == 0 {
-		in.ToolInput = json.RawMessage(`{}`)
-	}
-	if in.ToolName != "" && CanonicalJSON(in.ToolInput) == nil {
-		return ToolInput{}, errors.New("invalid harness tool input")
-	}
-	return in, nil
 }
 
 // CanonicalJSON decodes JSON and re-encodes it with deterministic object keys.

@@ -354,7 +354,7 @@ The collector sends each `harness_tool` record to two places:
   `harness_kind` (`claude|codex|opencode`, which the catalog maps to
   `claude_code`, `codex`, and `opencode`), `tool`, `skill?`, `phase`,
   `native_decision`, `args_digest`, `resources_touched?`, `digest_key_id?`,
-  `args_ciphertext?`, `recipient_key_ids?`, `harness_session_id?`,
+  `args_ciphertext?`, `recipient_key_ids?`, `args_status?`, `harness_session_id?`,
   `tool_use_id?`, and `observed_at`. Shell events may include
   `shell:<executable>` and a home-relative `cwd:~/...`; the raw command and
   absolute home path are never forwarded. The catalog recomputes policy
@@ -362,6 +362,11 @@ The collector sends each `harness_tool` record to two places:
   policy is explanatory attribution, not proof of the exact Claude-native
   rule applied at event time. Raw tool input is never sent.
   `args_ciphertext` is passed through unchanged; Kei cannot decrypt it.
+  Names and IDs that the catalog cannot store (a tool over 255 characters,
+  a session ID over 650, or a NUL character) keep their start and end in
+  `[changed:<hash>]`, with a hash of the original, so shortening does not make
+  two names the same. A name that already ends like that is marked too. See [Incomplete arguments](#incomplete-arguments) for
+  `args_status`.
   A request holds at most 100 records and 1 MiB, the catalog's limits, so a
   large batch goes out in several requests. A record the catalog does not take
   as it is does not hold up the others; see
@@ -373,6 +378,24 @@ advances its `<path>.state` cursor only after every route has acknowledged a
 batch. A `429` waits for `Retry-After` (capped at 5 minutes); any other error,
 including other 4xx (such as `401`) and 5xx responses, keeps the spool and retries with
 exponential backoff (1 second to 15 minutes, with jitter).
+
+#### Incomplete arguments
+
+A hook reads its input as a stream and skips the tool's result. A call whose
+arguments cannot be recorded in full still gets a record, without
+`args_ciphertext` and with `args_status`:
+
+| `args_status` | What happened |
+|---|---|
+| `input_unreadable` | The input ended early, is not valid JSON, or was not complete after 1.5 seconds, also when the harness stops writing without closing it. The digest covers the bytes that were read, and the tool is `unknown` if its name could not be read |
+| `input_too_large` | The arguments are over 4 MiB. The digest covers their raw bytes |
+| `ciphertext_too_large` | The arguments were read and digested as usual, but their ciphertext does not fit in a request |
+
+The field is sent only while the catalog advertises `args_status_v1`; otherwise
+the record goes without it. If a catalog that advertises
+the field answers a request that has it with `400`, the request is sent once more
+without it, and a warning gives the number of records. A second `400` is handled
+like any other.
 
 #### Records that cannot be sent
 

@@ -244,7 +244,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 					return id.ID
 				}
 				return ""
-			}))))
+			}))), keiruntime.WithCatalogFeatures(&features))
 	})
 	if sessions != nil {
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
