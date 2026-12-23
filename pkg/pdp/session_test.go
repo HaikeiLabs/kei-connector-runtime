@@ -538,6 +538,91 @@ func TestRecycledMarkerClearedBeforeSameIDInsertion(t *testing.T) {
 	}
 }
 
+func TestConcurrentReplacementRecycleAndMarkerConsume(t *testing.T) {
+	const id = "ks_reused_concurrently"
+	for range 100 {
+		s := NewSessions()
+		now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+		s.SetNow(func() time.Time { return now })
+		old := &idSession{sub: Subject{UserID: "u-old", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+		s.byID.Store(id, old)
+
+		var ended, recycled atomic.Int32
+		s.OnEnd(func(got string) {
+			if got != id {
+				t.Errorf("onEnd id %q, want %q", got, id)
+			}
+			ended.Add(1)
+		})
+		s.OnRecycle(func(got string) {
+			if got != id {
+				t.Errorf("onRecycle id %q, want %q", got, id)
+			}
+			recycled.Add(1)
+		})
+
+		replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}, startedAt: now.UnixNano()}
+		replacement.lastUsed.Store(now.UnixNano())
+		// Hold the lifecycle lock until every contender has reached the barrier.
+		// Releasing it starts the exact same-ID operations without timing sleeps.
+		lifecycle := &s.recycleMu[recycleShard(id)]
+		lifecycle.Lock()
+		ready := make(chan struct{}, 3)
+		start := make(chan struct{})
+		consumed := make(chan bool, 1)
+		recycleWon := make(chan bool, 1)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			s.insert(id, replacement)
+		}()
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			recycleWon <- s.recycle(id, old)
+		}()
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			consumed <- s.ConsumeRecycled(id)
+		}()
+		for range 3 {
+			<-ready
+		}
+		close(start)
+		lifecycle.Unlock()
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("same-ID replacement/recycle/consume deadlocked")
+		}
+		<-consumed
+		won := <-recycleWon
+
+		if got, ok := s.Get(id); !ok || got.UserID != "u-new" {
+			t.Fatalf("replacement session = %+v, live=%t", got, ok)
+		}
+		if s.ConsumeRecycled(id) {
+			t.Fatal("prior-generation recycle marker was attributed to replacement")
+		}
+		wantCallbacks := int32(0)
+		if won {
+			wantCallbacks = 1
+		}
+		if endCount, recycleCount := ended.Load(), recycled.Load(); endCount != wantCallbacks || recycleCount != wantCallbacks {
+			t.Fatalf("recycle won=%t: callbacks onEnd=%d onRecycle=%d, want %d each", won, endCount, recycleCount, wantCallbacks)
+		}
+	}
+}
+
 func TestConcurrentEvaluateConsumesOneRecycleReason(t *testing.T) {
 	useV2Fixtures(t)
 	s := NewSessions()
