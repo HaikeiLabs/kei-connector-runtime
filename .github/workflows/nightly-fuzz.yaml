@@ -1,9 +1,10 @@
 name: Nightly fuzz
 
 # The formal property tests for longer than a pull request can wait: fuzzing of
-# the arguments digest and of the canonical form of arguments, and the argument
-# canary with many random seeds. Pull requests run the committed seeds of the
-# same tests in ci.yaml.
+# the arguments digest and of the canonical form of arguments, the argument
+# canary with many random seeds, and long random plans for the recipient cache
+# and the audit spool. Pull requests run the committed seeds and short plans of
+# the same tests in ci.yaml.
 #
 # There is no pull_request trigger, so code from a fork never reaches this
 # self-hosted runner through this workflow. The runner has no cloud or cluster
@@ -27,7 +28,7 @@ jobs:
     # A fork inherits the schedule but not the runner.
     if: github.repository == 'HaikeiLabs/kei-connector-runtime'
     runs-on: kei-docker-ci
-    timeout-minutes: 60
+    timeout-minutes: 90 # more than the limits of all steps together
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,6 +68,16 @@ jobs:
         env:
           KEI_FORMAL_ALL_TOOLS: "1"
         run: go test . -run '^(TestArgumentsAppearOnlyEncrypted|TestConnectorPlanArgumentsAreNotRecorded)$' -count 10 -timeout 12m
+
+      - name: Records are encrypted to the listed keys
+        if: ${{ !cancelled() }}
+        run: go test ./internal/auditcrypto -run '^(TestRecipientCacheFollowsTheModel|TestBackgroundRefreshDropsADisabledKey|TestConcurrentCallersUseOneList)$' -count 1 -timeout 10m -rapid.checks 50000
+
+      - name: The audit spool stays bounded and counts losses
+        if: ${{ !cancelled() }}
+        env:
+          KEI_SPOOL_KILL_ROUNDS: "100"
+        run: go test ./runtime -run '^(TestSpoolProperties|TestSpoolSurvivesKilledWriters)$' -count 1 -timeout 10m -rapid.checks 300
 
       - name: Show the failing inputs
         if: failure()
