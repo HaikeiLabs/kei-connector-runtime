@@ -2,6 +2,7 @@ package transcripts
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -124,10 +126,19 @@ func (s fileSource) Read(ctx context.Context, prior SourceCursor) (SourceBatch, 
 		id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00truncated:%d:%d", identity, info.Size(), info.ModTime().UnixNano()))
 	}
 	if prior.SourceID == id && prior.Offset >= 0 && prior.Offset <= info.Size() {
-		if prior.BoundaryFingerprint == "" || prior.BoundaryFingerprint == fileBoundaryFingerprint(path, prior.Offset) {
-			offset = prior.Offset
+		if prior.Offset == 0 {
+			offset = 0
+		} else if prior.BoundaryFingerprint == "" {
+			id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00unverifiable:%d", identity, prior.Offset))
 		} else {
-			id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00rewritten:%d:%s", identity, prior.Offset, prior.BoundaryFingerprint))
+			fingerprint, fingerprintErr := fileBoundaryFingerprint(path, prior.Offset)
+			if fingerprintErr == nil && prior.BoundaryFingerprint == fingerprint {
+				offset = prior.Offset
+			} else {
+				// An unverifiable boundary is no safer than a rewritten file:
+				// use a fresh source identity and reread from the beginning.
+				id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00rewritten:%d:%s", identity, prior.Offset, prior.BoundaryFingerprint))
+			}
 		}
 	}
 	f, err := os.Open(path)
@@ -172,7 +183,10 @@ func (s fileSource) Read(ctx context.Context, prior SourceCursor) (SourceBatch, 
 		}
 	}
 	batch.Cursor.Offset = pos
-	batch.Cursor.BoundaryFingerprint = fileBoundaryFingerprint(path, pos)
+	batch.Cursor.BoundaryFingerprint, err = fileBoundaryFingerprint(path, pos)
+	if err != nil {
+		return SourceBatch{}, fmt.Errorf("fingerprint %s transcript boundary: %w", s.kind, err)
+	}
 	return batch, nil
 }
 
@@ -184,9 +198,26 @@ func (s openCodeSource) Read(ctx context.Context, prior SourceCursor) (SourceBat
 	if err != nil {
 		return SourceBatch{}, err
 	}
-	content, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
-		return SourceBatch{}, fmt.Errorf("read OpenCode export: %w", err)
+		return SourceBatch{}, fmt.Errorf("open OpenCode export: %w", err)
+	}
+	content, readErr := io.ReadAll(io.LimitReader(file, maxNativeRecordBytes+1))
+	closeErr := file.Close()
+	if readErr != nil {
+		return SourceBatch{}, fmt.Errorf("read OpenCode export prefix: %w", readErr)
+	}
+	if closeErr != nil {
+		return SourceBatch{}, fmt.Errorf("close OpenCode export: %w", closeErr)
+	}
+	var records []NativeRecord
+	if len(content) <= maxNativeRecordBytes {
+		records, err = openCodeRecords(content)
+	} else {
+		records, err = openCodeJSONLFile(path)
+	}
+	if err != nil {
+		return SourceBatch{}, err
 	}
 	id := stableSourceID("opencode", s.config.SessionID)
 	lastID := ""
@@ -195,11 +226,8 @@ func (s openCodeSource) Read(ctx context.Context, prior SourceCursor) (SourceBat
 	}
 	batch := SourceBatch{SourceID: id, Cursor: SourceCursor{SourceID: id, MessageID: lastID}}
 	seenCursor := lastID == ""
-	records, err := openCodeRecords(content)
-	if err != nil {
-		return SourceBatch{}, err
-	}
-	for _, raw := range records {
+	for _, record := range records {
+		raw := record.Raw
 		var envelope struct {
 			Info struct {
 				ID string `json:"id"`
@@ -207,7 +235,7 @@ func (s openCodeSource) Read(ctx context.Context, prior SourceCursor) (SourceBat
 			ID string `json:"id"`
 		}
 		_ = json.Unmarshal(raw, &envelope)
-		messageID := firstNonEmpty(envelope.Info.ID, envelope.ID)
+		messageID := firstNonEmpty(envelope.Info.ID, envelope.ID, record.MessageID)
 		if messageID == "" {
 			return SourceBatch{}, errors.New("OpenCode transcript record has no message ID")
 		}
@@ -217,7 +245,7 @@ func (s openCodeSource) Read(ctx context.Context, prior SourceCursor) (SourceBat
 			}
 			continue
 		}
-		batch.Records = append(batch.Records, NativeRecord{Raw: raw, MessageID: messageID})
+		batch.Records = append(batch.Records, NativeRecord{Raw: raw, MessageID: messageID, TruncatedBytes: record.TruncatedBytes})
 		batch.Cursor.MessageID = messageID
 	}
 	// If an old cursor is absent (for example after history compaction), reread
@@ -228,32 +256,120 @@ func (s openCodeSource) Read(ctx context.Context, prior SourceCursor) (SourceBat
 	return batch, nil
 }
 
-func openCodeRecords(content []byte) ([]json.RawMessage, error) {
-	var exported map[string]json.RawMessage
-	if json.Unmarshal(content, &exported) == nil {
-		if messages, ok := exported["messages"]; ok {
-			var records []json.RawMessage
-			if err := json.Unmarshal(messages, &records); err != nil {
-				return nil, fmt.Errorf("decode OpenCode export messages: %w", err)
+func openCodeRecords(content []byte) ([]NativeRecord, error) {
+	// The exported JSON-object form is decoded as one value. Reject it above
+	// the shared record limit rather than materializing potentially huge nested
+	// message values. JSONL records below are independently bounded.
+	if len(bytesTrimSpace(content)) <= maxNativeRecordBytes {
+		var exported map[string]json.RawMessage
+		if json.Unmarshal(content, &exported) == nil {
+			if messages, ok := exported["messages"]; ok {
+				var records []json.RawMessage
+				if err := json.Unmarshal(messages, &records); err != nil {
+					return nil, fmt.Errorf("decode OpenCode export messages: %w", err)
+				}
+				bounded := make([]NativeRecord, 0, len(records))
+				for _, raw := range records {
+					if len(raw) > maxNativeRecordBytes {
+						return nil, errors.New("OpenCode JSON export contains a message exceeding the 2 MiB record limit")
+					}
+					bounded = append(bounded, NativeRecord{Raw: raw})
+				}
+				return bounded, nil
 			}
-			return records, nil
 		}
+	} else if trimmed := bytesTrimSpace(content); len(trimmed) > 0 && trimmed[0] == '{' && bytes.Contains(trimmed, []byte(`"messages"`)) {
+		return nil, errors.New("OpenCode JSON export exceeds the 2 MiB safe parsing limit")
 	}
-	scanner := bufio.NewScanner(strings.NewReader(string(content)))
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	var records []json.RawMessage
-	for scanner.Scan() {
-		line := bytesTrimSpace(scanner.Bytes())
-		if len(line) == 0 {
+
+	var records []NativeRecord
+	for len(content) > 0 {
+		lineEnd := bytes.IndexByte(content, '\n')
+		lineBytes := len(content)
+		if lineEnd >= 0 {
+			lineBytes = lineEnd + 1
+		}
+		line := content[:lineBytes]
+		content = content[lineBytes:]
+		payload := line
+		if len(payload) > 0 && payload[len(payload)-1] == '\n' {
+			payload = payload[:len(payload)-1]
+		}
+		trimmed := bytesTrimSpace(payload)
+		if len(trimmed) == 0 {
 			continue
 		}
-		if !json.Valid(line) {
+		var raw json.RawMessage
+		var truncated int64
+		if lineBytes > maxNativeRecordBytes {
+			truncated = int64(lineBytes - maxNativeRecordBytes)
+			raw = json.RawMessage(`{"truncated":true}`)
+		} else if !json.Valid(trimmed) {
 			return nil, errors.New("decode OpenCode transcript record: invalid JSON")
+		} else {
+			raw = append(json.RawMessage(nil), trimmed...)
 		}
-		records = append(records, append(json.RawMessage(nil), line...))
+		records = append(records, NativeRecord{Raw: raw, TruncatedBytes: truncated})
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read OpenCode export: %w", err)
+	return records, nil
+}
+
+// openCodeJSONLFile streams large exports one bounded JSONL record at a time.
+// Oversized records become the same deterministic marker used by file sources.
+var openCodeInfoIDPattern = regexp.MustCompile(`"info"\s*:\s*\{[^}]*"id"\s*:\s*("(?:\\.|[^"\\])*")`)
+
+func openCodeRecordID(prefix []byte) string {
+	match := openCodeInfoIDPattern.FindSubmatch(prefix)
+	if len(match) != 2 {
+		return ""
+	}
+	var id string
+	if err := json.Unmarshal(match[1], &id); err != nil {
+		return ""
+	}
+	return id
+}
+
+func openCodeJSONLFile(path string) ([]NativeRecord, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open OpenCode JSONL export: %w", err)
+	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
+	var records []NativeRecord
+	for {
+		line, total, readErr := readBoundedLine(reader, maxNativeRecordBytes)
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			line = line[:len(line)-1]
+		}
+		trimmed := bytesTrimSpace(line)
+		if len(trimmed) > 0 {
+			var raw json.RawMessage
+			var truncated int64
+			if total > maxNativeRecordBytes {
+				truncated = total - maxNativeRecordBytes
+				raw = json.RawMessage(`{"truncated":true}`)
+			} else if !json.Valid(trimmed) {
+				return nil, errors.New("decode OpenCode transcript record: invalid JSON")
+			} else {
+				raw = append(json.RawMessage(nil), trimmed...)
+			}
+			messageID := ""
+			if truncated > 0 {
+				messageID = openCodeRecordID(line)
+				if messageID == "" {
+					return nil, errors.New("oversized OpenCode record has no readable message ID; refusing to advance its message cursor")
+				}
+			}
+			records = append(records, NativeRecord{Raw: raw, MessageID: messageID, TruncatedBytes: truncated})
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read OpenCode JSONL export: %w", readErr)
+		}
 	}
 	return records, nil
 }
@@ -284,9 +400,9 @@ func readBoundedLine(reader *bufio.Reader, limit int) ([]byte, int64, error) {
 	}
 }
 
-func fileBoundaryFingerprint(path string, offset int64) string {
+func fileBoundaryFingerprint(path string, offset int64) (string, error) {
 	if offset <= 0 {
-		return ""
+		return "", nil
 	}
 	start := offset - fileBoundaryBytes
 	if start < 0 {
@@ -294,18 +410,18 @@ func fileBoundaryFingerprint(path string, offset int64) string {
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer file.Close()
 	if _, err := file.Seek(start, io.SeekStart); err != nil {
-		return ""
+		return "", err
 	}
 	boundary := make([]byte, offset-start)
 	if _, err := io.ReadFull(file, boundary); err != nil {
-		return ""
+		return "", err
 	}
 	sum := sha256.Sum256(boundary)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func fileSourceID(kind, path string, info os.FileInfo) string {

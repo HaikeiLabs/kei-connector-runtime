@@ -31,7 +31,11 @@ transcript content. File cursor identity includes the file path and inode, and
 same-inode rewrites are detected with a durable fingerprint of bytes before the
 cursor. File JSONL records are read with a 2 MiB bound; oversized records are
 represented by a deterministic truncation marker and carry `truncated_bytes`
-through normalization. OpenCode cursors use message IDs scoped to one session.
+through normalization. OpenCode JSONL exports stream records with that same
+per-record bound. OpenCode's JSON-object export format is accepted only when
+the complete export is at most 2 MiB; larger objects fail closed because the
+current object parser cannot safely bound nested message values. OpenCode
+cursors use message IDs scoped to one session.
 `FileCursorStore` persists cursor metadata through
 an atomic rename with owner-only permissions; losing it makes a source reread
 from the beginning with its deterministic source ID.

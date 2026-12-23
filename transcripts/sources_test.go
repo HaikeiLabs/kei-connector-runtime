@@ -45,6 +45,26 @@ func TestFileSourceRotationAndLostCursorReread(t *testing.T) {
 	}
 }
 
+func TestFileSourceUnverifiableBoundaryRereadsFromStart(t *testing.T) {
+	home, cwd := t.TempDir(), "/work/project"
+	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
+	writeLocatorFixture(t, transcript, `{"type":"user","message":"first"}`+"\n")
+	source, err := NewClaudeSource(locator(t, "claude", LocatorDeps{HomeDir: home, Cwd: cwd}), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || len(first.Records) != 1 {
+		t.Fatalf("initial read = %+v, %v", first, err)
+	}
+	unverifiable := first.Cursor
+	unverifiable.BoundaryFingerprint = ""
+	next, err := source.Read(context.Background(), unverifiable)
+	if err != nil || len(next.Records) != 1 || next.SourceID == first.SourceID {
+		t.Fatalf("unverifiable boundary = %+v, %v; want fresh identity and reread", next, err)
+	}
+}
+
 func TestFileSourceTruncationChangesAndKeepsSourceID(t *testing.T) {
 	home, cwd := t.TempDir(), "/work/project"
 	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
@@ -135,6 +155,39 @@ func TestFileCursorStorePersistsAndSeparatesSources(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("cursor permissions = %v, %v; want 0600", info, err)
+	}
+}
+
+func TestOpenCodeJSONLRecordsAreBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "export.jsonl")
+	oversized := `{"info":{"id":"large"},"parts":["` + strings.Repeat("x", maxNativeRecordBytes+64) + `"]}`
+	content := oversized + "\n" + `{"info":{"id":"small"},"parts":[]}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	records, err := openCodeJSONLFile(path)
+	if err != nil || len(records) != 2 {
+		t.Fatalf("OpenCode JSONL records = %d, %v", len(records), err)
+	}
+	want := int64(len([]byte(oversized+"\n")) - maxNativeRecordBytes)
+	if records[0].TruncatedBytes != want || len(records[0].Raw) > 64 || !json.Valid(records[0].Raw) || records[0].MessageID != "large" {
+		t.Fatalf("oversized OpenCode record = %+v; want bounded marker and exact truncation", records[0])
+	}
+	if !strings.Contains(string(records[1].Raw), `"id":"small"`) {
+		t.Fatalf("reader did not continue after oversized OpenCode record: %s", records[1].Raw)
+	}
+}
+
+func TestOpenCodeOversizedObjectExportFailsClosed(t *testing.T) {
+	content := []byte(`{"messages":[{"info":{"id":"m"},"parts":["` + strings.Repeat("x", maxNativeRecordBytes) + `"]}]}`)
+	if _, err := openCodeRecords(content); err == nil || !strings.Contains(err.Error(), "2 MiB") {
+		t.Fatalf("oversized object export error = %v; want fail-closed 2 MiB error", err)
+	}
+}
+
+func TestFileBoundaryFingerprintFailureIsReported(t *testing.T) {
+	if _, err := fileBoundaryFingerprint(filepath.Join(t.TempDir(), "missing"), 1); err == nil {
+		t.Fatal("missing file boundary fingerprint unexpectedly succeeded")
 	}
 }
 
