@@ -12,17 +12,18 @@ import (
 // TranscriptRecord is one redacted v1 pipeline record. ObservedAt is always
 // present and null when the source did not provide a timestamp.
 type TranscriptRecord struct {
-	V           int             `json:"v"`
-	Trace       json.RawMessage `json:"trace"`
-	SourceID    string          `json:"source_id"`
-	RecordSeq   uint64          `json:"record_seq"`
-	ObservedAt  *string         `json:"observed_at"`
-	HarnessKind string          `json:"harness_kind"`
-	Role        string          `json:"role"`
-	Kind        string          `json:"kind"`
-	ToolName    string          `json:"tool_name,omitempty"`
-	ToolUseID   string          `json:"tool_use_id,omitempty"`
-	Native      json.RawMessage `json:"native"`
+	V              int             `json:"v"`
+	Trace          json.RawMessage `json:"trace"`
+	SourceID       string          `json:"source_id"`
+	RecordSeq      uint64          `json:"record_seq"`
+	ObservedAt     *string         `json:"observed_at"`
+	HarnessKind    string          `json:"harness_kind"`
+	Role           string          `json:"role"`
+	Kind           string          `json:"kind"`
+	ToolName       string          `json:"tool_name,omitempty"`
+	ToolUseID      string          `json:"tool_use_id,omitempty"`
+	Native         json.RawMessage `json:"native"`
+	TruncatedBytes int64           `json:"truncated_bytes,omitempty"`
 }
 
 // NormalizeContext supplies the canonical, already-established ADR-054 IDs.
@@ -68,6 +69,7 @@ func (HarnessNormalizer) Normalize(harness, sourceID string, recordSeq uint64, r
 		V: 1, Trace: append(json.RawMessage(nil), context.Trace...), SourceID: sourceID,
 		RecordSeq: recordSeq, ObservedAt: nativeTimestamp(harness, native), HarnessKind: harness,
 		Role: role, Kind: kind, ToolName: toolName, ToolUseID: toolUseID, Native: encodedNative,
+		TruncatedBytes: record.TruncatedBytes,
 	}, true, nil
 }
 
@@ -182,10 +184,13 @@ func nativeTimestamp(harness string, value any) *string {
 			}
 		case json.Number:
 			if n, err := strconv.ParseInt(string(timestamp), 10, 64); err == nil {
+				var instant time.Time
 				if harness == "opencode" && n > 1_000_000_000_000 {
-					n /= 1000
+					instant = time.UnixMilli(n).UTC()
+				} else {
+					instant = time.Unix(n, 0).UTC()
 				}
-				formatted := time.Unix(n, 0).UTC().Format(time.RFC3339Nano)
+				formatted := instant.Format(time.RFC3339Nano)
 				return &formatted
 			}
 		}

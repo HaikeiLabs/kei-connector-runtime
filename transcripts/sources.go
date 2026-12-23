@@ -21,6 +21,7 @@ type SourceCursor struct {
 	SourceID            string `json:"source_id"`
 	FileIdentity        string `json:"file_identity,omitempty"`
 	Offset              int64  `json:"offset,omitempty"`
+	BoundaryFingerprint string `json:"boundary_fingerprint,omitempty"`
 	MessageID           string `json:"message_id,omitempty"`
 	NextRecordSeq       uint64 `json:"next_record_seq,omitempty"`
 	NextChunkSeq        uint64 `json:"next_chunk_seq,omitempty"`
@@ -30,9 +31,10 @@ type SourceCursor struct {
 // NativeRecord is one complete source record, with the source's byte range
 // retained so a cursor advances only after the record has been consumed.
 type NativeRecord struct {
-	Raw       json.RawMessage
-	MessageID string
-	EndOffset int64
+	Raw            json.RawMessage
+	MessageID      string
+	EndOffset      int64
+	TruncatedBytes int64
 }
 
 // SourceBatch is a loss-tolerant read. A missing or invalid cursor causes a
@@ -92,6 +94,9 @@ func NewSource(kind string, config SourceConfig) (Source, error) {
 	}
 }
 
+const maxNativeRecordBytes = 2 * 1024 * 1024
+const fileBoundaryBytes = 4096
+
 type fileSource struct {
 	kind   string
 	config SourceConfig
@@ -119,7 +124,11 @@ func (s fileSource) Read(ctx context.Context, prior SourceCursor) (SourceBatch, 
 		id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00truncated:%d:%d", identity, info.Size(), info.ModTime().UnixNano()))
 	}
 	if prior.SourceID == id && prior.Offset >= 0 && prior.Offset <= info.Size() {
-		offset = prior.Offset
+		if prior.BoundaryFingerprint == "" || prior.BoundaryFingerprint == fileBoundaryFingerprint(path, prior.Offset) {
+			offset = prior.Offset
+		} else {
+			id = stableSourceID(canonicalHarness(s.kind), fmt.Sprintf("%s\x00rewritten:%d:%s", identity, prior.Offset, prior.BoundaryFingerprint))
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -133,18 +142,26 @@ func (s fileSource) Read(ctx context.Context, prior SourceCursor) (SourceBatch, 
 	pos := offset
 	batch := SourceBatch{SourceID: id, Cursor: SourceCursor{SourceID: id, FileIdentity: identity, Offset: offset}}
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		consumed := int64(len(line))
+		line, total, readErr := readBoundedLine(reader, maxNativeRecordBytes)
+		end := pos + total
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			line = line[:len(line)-1]
 		}
-		end := pos + consumed
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed != "" {
-			if !json.Valid([]byte(trimmed)) {
+		trimmed := bytesTrimSpace(line)
+		if len(trimmed) != 0 {
+			var raw json.RawMessage
+			var truncated int64
+			if total > maxNativeRecordBytes {
+				truncated = total - maxNativeRecordBytes
+				// A clipped JSON prefix is not necessarily valid JSON. Represent the
+				// cut deterministically without retaining an unbounded source record.
+				raw = json.RawMessage(`{"truncated":true}`)
+			} else if !json.Valid(trimmed) {
 				return SourceBatch{}, fmt.Errorf("decode %s transcript record at byte %d: invalid JSON", s.kind, pos)
+			} else {
+				raw = append(json.RawMessage(nil), trimmed...)
 			}
-			batch.Records = append(batch.Records, NativeRecord{Raw: append(json.RawMessage(nil), []byte(trimmed)...), EndOffset: end})
+			batch.Records = append(batch.Records, NativeRecord{Raw: raw, EndOffset: end, TruncatedBytes: truncated})
 		}
 		pos = end
 		if readErr != nil {
@@ -155,6 +172,7 @@ func (s fileSource) Read(ctx context.Context, prior SourceCursor) (SourceBatch, 
 		}
 	}
 	batch.Cursor.Offset = pos
+	batch.Cursor.BoundaryFingerprint = fileBoundaryFingerprint(path, pos)
 	return batch, nil
 }
 
@@ -238,6 +256,56 @@ func openCodeRecords(content []byte) ([]json.RawMessage, error) {
 		return nil, fmt.Errorf("read OpenCode export: %w", err)
 	}
 	return records, nil
+}
+
+func readBoundedLine(reader *bufio.Reader, limit int) ([]byte, int64, error) {
+	initialCapacity := limit
+	if initialCapacity > 64*1024 {
+		initialCapacity = 64 * 1024
+	}
+	line := make([]byte, 0, initialCapacity)
+	var total int64
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		total += int64(len(fragment))
+		remaining := limit - len(line)
+		if remaining > 0 {
+			if len(fragment) > remaining {
+				fragment = fragment[:remaining]
+			}
+			line = append(line, fragment...)
+		}
+		if err == nil || err == io.EOF {
+			return line, total, err
+		}
+		if err != bufio.ErrBufferFull {
+			return nil, total, err
+		}
+	}
+}
+
+func fileBoundaryFingerprint(path string, offset int64) string {
+	if offset <= 0 {
+		return ""
+	}
+	start := offset - fileBoundaryBytes
+	if start < 0 {
+		start = 0
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	boundary := make([]byte, offset-start)
+	if _, err := io.ReadFull(file, boundary); err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(boundary)
+	return hex.EncodeToString(sum[:])
 }
 
 func fileSourceID(kind, path string, info os.FileInfo) string {

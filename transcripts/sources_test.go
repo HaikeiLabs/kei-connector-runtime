@@ -70,6 +70,50 @@ func TestFileSourceTruncationChangesAndKeepsSourceID(t *testing.T) {
 	}
 }
 
+func TestFileSourceDetectsSameInodeTruncateAndRegrow(t *testing.T) {
+	home, cwd := t.TempDir(), "/work/project"
+	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
+	writeLocatorFixture(t, transcript, `{"type":"user","message":{"role":"user","content":"first old record"}}`+"\n")
+	source, err := NewClaudeSource(locator(t, "claude", LocatorDeps{HomeDir: home, Cwd: cwd}), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || len(first.Records) != 1 {
+		t.Fatalf("initial read = %+v, %v", first, err)
+	}
+	// Truncate and regrow the same inode beyond the old offset before polling.
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"rewritten longer record"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := source.Read(context.Background(), first.Cursor)
+	if err != nil || next.SourceID == first.SourceID || len(next.Records) != 1 || !strings.Contains(string(next.Records[0].Raw), "rewritten") {
+		t.Fatalf("rewrite read = %+v, %v; expected rewritten record under new source ID", next, err)
+	}
+}
+
+func TestFileSourceBoundsOversizedJSONLRecord(t *testing.T) {
+	home, cwd := t.TempDir(), "/work/project"
+	transcript := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), "session.jsonl")
+	oversized := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("x", maxNativeRecordBytes+128) + `"}}`
+	writeLocatorFixture(t, transcript, oversized+"\n"+`{"type":"user","message":"after"}`+"\n")
+	source, err := NewClaudeSource(locator(t, "claude", LocatorDeps{HomeDir: home, Cwd: cwd}), "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := source.Read(context.Background(), SourceCursor{})
+	if err != nil || len(batch.Records) != 2 {
+		t.Fatalf("bounded read = %d records, %v", len(batch.Records), err)
+	}
+	wantTruncated := int64(len([]byte(oversized+"\n")) - maxNativeRecordBytes)
+	if batch.Records[0].TruncatedBytes != wantTruncated || len(batch.Records[0].Raw) > 64 || !json.Valid(batch.Records[0].Raw) {
+		t.Fatalf("oversized record = %+v; expected bounded valid marker and exact cut count", batch.Records[0])
+	}
+	if !strings.Contains(string(batch.Records[1].Raw), "after") {
+		t.Fatalf("reader did not resume after oversized line: %s", batch.Records[1].Raw)
+	}
+}
+
 func TestFileCursorStorePersistsAndSeparatesSources(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "cursors.json")
 	store := NewFileCursorStore(path)
@@ -128,6 +172,24 @@ func TestOpenCodeMessageIDCursorIsSourceLocal(t *testing.T) {
 	var raw map[string]any
 	if err := json.Unmarshal(second.Records[0].Raw, &raw); err != nil || raw["info"].(map[string]any)["id"] != "session-two-m1" {
 		t.Fatalf("second source first message = %s, %v", second.Records[0].Raw, err)
+	}
+}
+
+func TestOpenCodeNormalizerPreservesMillisecondTimestampAndTruncation(t *testing.T) {
+	trace := json.RawMessage(`{"trace_session_id":"s","agent_run_id":"r","linkage":"none"}`)
+	record, include, err := (HarnessNormalizer{}).Normalize("opencode", "src_test", 1, NativeRecord{
+		Raw:            json.RawMessage(`{"info":{"role":"assistant","time":{"created":1765908251532}},"parts":[]}`),
+		TruncatedBytes: 37,
+	}, NormalizeContext{Trace: trace})
+	if err != nil || !include {
+		t.Fatalf("normalize = %+v, %t, %v", record, include, err)
+	}
+	if record.ObservedAt == nil || *record.ObservedAt != "2025-12-16T18:04:11.532Z" {
+		t.Fatalf("observed_at = %v; want RFC3339Nano milliseconds", record.ObservedAt)
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil || !strings.Contains(string(encoded), `"truncated_bytes":37`) {
+		t.Fatalf("truncation metadata = %s, %v", encoded, err)
 	}
 }
 
