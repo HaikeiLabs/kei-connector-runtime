@@ -317,9 +317,17 @@ func TestSessionsMaxAge(t *testing.T) {
 
 }
 
-// TestSessionsMaxAgeRecycleReason: calling Evaluate/EvaluateConnector/
-// AuthorizeV2Model/AuthorizeV2HarnessTool on a recycled session returns
-// session_revalidation_required exactly once, then session_not_found.
+// BenchmarkSessionWithReasonNormalMiss measures the parallel normal-miss path.
+func BenchmarkSessionWithReasonNormalMiss(b *testing.B) {
+	s := NewSessions()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			s.sessionWithReason("missing")
+		}
+	})
+}
+
 func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
 	s := NewSessions()
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
@@ -334,12 +342,9 @@ func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
 			t.Errorf("onEnd id %q, want %q", got, id)
 		}
 		ended.Add(1)
-		// Callback reentrancy must not run under either lifecycle lock.
-		_ = s.ConsumeRecycled(id)
 	})
 	s.OnRecycle(func(string) {
 		recycled.Add(1)
-		_ = s.ConsumeRecycled(id) // Reentrant lifecycle calls must not deadlock.
 	})
 
 	// The old entry is replaced before its delayed recycle attempt. A stale
@@ -386,10 +391,8 @@ func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
 	if ended.Load() != 1 || recycled.Load() != 1 {
 		t.Fatalf("recycle hooks: onEnd=%d onRecycle=%d, want once", ended.Load(), recycled.Load())
 	}
-	// The winning recycler's reentrant onEnd consumes the marker; all other
-	// callers observe no marker. This checks the documented one-shot contract.
-	if gotMarker.Load() > 1 || s.ConsumeRecycled(id) {
-		t.Fatal("recycled marker was consumed more than once or remained after callback")
+	if gotMarker.Load() != 1 || s.ConsumeRecycled(id) {
+		t.Fatal("recycled marker should be consumed once by a caller, not by a callback")
 	}
 }
 
@@ -401,6 +404,62 @@ func TestRecycledMarkerClearedBeforeSameIDInsertion(t *testing.T) {
 	s.insert(id, replacement)
 	if s.ConsumeRecycled(id) {
 		t.Fatal("prior generation marker leaked into replacement")
+	}
+}
+
+func TestConcurrentEvaluateConsumesOneRecycleReason(t *testing.T) {
+	useV2Fixtures(t)
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	var ended, recycled atomic.Int32
+	s.OnEnd(func(string) { ended.Add(1) })
+	s.OnRecycle(func(string) { recycled.Add(1) })
+	e, _, _ := newTestEvaluator(t, testNow, v2SnapshotBundle(t, testNow, 42, v2Identities()), s)
+
+	sid, err := s.Create(Subject{UserID: "u-alice", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(SessionMaxAge + time.Second)
+
+	const callers = 32
+	start := make(chan struct{})
+	results := make(chan ReasonCode, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			d, err := e.Evaluate(context.Background(), Request{Session: sid, Tool: "github.create_issue"})
+			if err != nil {
+				results <- "unexpected_error"
+				return
+			}
+			results <- d.ReasonCode
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var revalidation, notFound int
+	for reason := range results {
+		switch reason {
+		case ReasonSessionRevalidationRequired:
+			revalidation++
+		case ReasonSessionNotFound:
+			notFound++
+		default:
+			t.Errorf("unexpected Evaluate reason %q", reason)
+		}
+	}
+	if revalidation != 1 || notFound != callers-1 {
+		t.Errorf("concurrent Evaluate reasons: revalidation=%d not_found=%d, want 1 and %d", revalidation, notFound, callers-1)
+	}
+	if ended.Load() != 1 || recycled.Load() != 1 {
+		t.Errorf("recycle callbacks: onEnd=%d onRecycle=%d, want once each", ended.Load(), recycled.Load())
 	}
 }
 
