@@ -18,8 +18,9 @@ const logFileEnv = "KEI_LOG_FILE"
 // instead of stderr, which the command got as its stderr. It returns where the
 // command writes from now on. Call it before the command starts anything that
 // logs, and done when the command ends. Call it only once the arguments and
-// settings are good: what is wrong with them belongs where the user looks. A file that cannot be used is reported
-// on stderr, and the command logs there as if the setting were absent.
+// settings are good: what is wrong with them belongs where the user looks. A
+// file that cannot be used is reported on stderr, and the command logs there as
+// if the setting were absent.
 func useLogFile(stderr io.Writer) (out io.Writer, done func()) {
 	path := os.Getenv(logFileEnv)
 	if path == "" {
@@ -39,6 +40,19 @@ func useLogFile(stderr io.Writer) (out io.Writer, done func()) {
 // logStuckAfter is how long the end of a command waits for one line to reach
 // the file. It waits longer as long as lines still move.
 const logStuckAfter = 5 * time.Second
+
+// stderrLogger logs to the real stderr while the log goes to a file. It is nil
+// otherwise.
+var stderrLogger *slog.Logger
+
+// logFatal logs the error that ends the command. If the log goes to a file, the
+// error is also on stderr, for whoever started the command by hand.
+func logFatal(msg string, args ...any) {
+	if stderrLogger != nil {
+		stderrLogger.Error(msg, args...)
+	}
+	slog.Error(msg, args...)
+}
 
 // moveLogs sends this process's log to file until done is called.
 //
@@ -71,11 +85,11 @@ func moveLogs(file io.WriteCloser, stuckAfter time.Duration) (done func(), err e
 		}
 	}()
 	stderr, logger := os.Stderr, slog.Default()
-	os.Stderr = w
+	os.Stderr, stderrLogger = w, logger
 	slog.SetDefault(slog.New(slog.NewJSONHandler(file, nil)))
 	return func() {
 		slog.SetDefault(logger)
-		os.Stderr = stderr
+		os.Stderr, stderrLogger = stderr, nil
 		_ = w.Close()
 		for {
 			select {

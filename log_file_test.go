@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 // TestMainForLogFile is not a test: it is the process the tests below start.
@@ -23,6 +27,9 @@ func TestMainForLogFile(t *testing.T) {
 	if args == "" {
 		t.Skip("helper process")
 	}
+	// TestMain made a state directory of its own. Exit below skips its cleanup.
+	_ = os.RemoveAll(filepath.Dir(os.Getenv("KEI_RUNTIME_STATE_DIR")))
+	_ = os.Setenv("KEI_RUNTIME_STATE_DIR", os.Getenv("LOG_FILE_TEST_STATE_DIR"))
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	switch args {
 	case "all-kinds":
@@ -60,7 +67,7 @@ func startLogFile(t *testing.T, args, logFile string, env ...string) (string, in
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainForLogFile$")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "LOG_FILE_TEST_ARGS=" + args,
-		"KEI_RUNTIME_STATE_DIR=" + t.TempDir(), "KEI_RUNTIME_CONTROL_PLANE_URL=http://127.0.0.1:1", "KEI_RUNTIME_TOKEN=kh_live_test_token_not_real_0000",
+		"LOG_FILE_TEST_STATE_DIR=" + t.TempDir(), "KEI_RUNTIME_CONTROL_PLANE_URL=http://127.0.0.1:1", "KEI_RUNTIME_TOKEN=kh_live_test_token_not_real_0000",
 		// No one can create a socket below a file, not even root, so serve ends.
 		"KEI_RUNTIME_SOCKET_PATH=/dev/null/runtime.sock"}
 	if logFile != "" {
@@ -116,9 +123,8 @@ func TestLogFileLeavesACrashOnStderr(t *testing.T) {
 // never do, and without the setting stderr is what it always was.
 func TestLogFileCommands(t *testing.T) {
 	for args, uses := range map[string]bool{
-		"runtime heartbeat --timeout 1s": true,
-		"serve":                          true,
-		"runtime bootstrap --timeout 1s": false,
+		"runtime heartbeat --timeout 1s":                           true,
+		"runtime bootstrap --timeout 1s":                           false,
 		"collector --jsonl /dev/null/x --control-plane-url ://bad": false,
 		"policy sync":     false,
 		"no-such-command": false,
@@ -141,6 +147,51 @@ func TestLogFileCommands(t *testing.T) {
 			}
 			if stderr != "" || readLog(t, path) == "" {
 				t.Errorf("stderr %q, file %q", stderr, readLog(t, path))
+			}
+		})
+	}
+}
+
+// TestLogFileServeEndsWithAnError: serve finds out late that a setting is
+// unusable. Whoever started it by hand reads why where they look, once, and the
+// file has it too.
+func TestLogFileServeEndsWithAnError(t *testing.T) {
+	refuses := httptest.NewServer(http.NotFoundHandler())
+	defer refuses.Close()
+	dir, err := os.MkdirTemp("", "k") // a socket path must be short
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	owned := t.TempDir()
+	release, err := keiruntime.ClaimStateDir(owned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	socket := "KEI_RUNTIME_SOCKET_PATH=" + filepath.Join(dir, "s")
+	for _, tc := range []struct {
+		want string
+		env  []string
+	}{
+		{"runtime_unix_listener_failed", nil},
+		{"runtime_state_dir_unavailable", []string{"LOG_FILE_TEST_STATE_DIR=" + owned}},
+		{"runtime_http_listener_failed", []string{socket, "KEI_PROXY_LISTEN_ADDR=nonsense"}},
+		{"runtime_serve_stopped", []string{socket, "KEI_PROXY_LISTEN_ADDR=127.0.0.1:0", "KEI_RUNTIME_CONTROL_PLANE_URL=" + refuses.URL}},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			want := `"msg":"` + tc.want + `"`
+			path := filepath.Join(t.TempDir(), "kei.log")
+			plain, code := startLogFile(t, "serve", "", tc.env...)
+			if code == 0 || strings.Count(plain, want) != 1 {
+				t.Fatalf("without the setting: exit %d, stderr %q", code, plain)
+			}
+			stderr, gotCode := startLogFile(t, "serve", path, tc.env...)
+			if gotCode != code || strings.Count(stderr, "\n") != 1 || !strings.Contains(stderr, want) {
+				t.Errorf("exit %d (want %d), stderr %q, want only the error", gotCode, code, stderr)
+			}
+			if got := readLog(t, path); strings.Count(got, want) != 1 {
+				t.Errorf("file %q", got)
 			}
 		})
 	}

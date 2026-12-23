@@ -685,13 +685,16 @@ absolute path. A `~` is not expanded.
   file, so they are lost if it was deleted. To make space, stop kei-proxy first or
   delete only `<path>.1` and `<path>.2`.
 - **Still on stderr:** a crash report, and what the command says when it cannot
-  start as asked: `--help`, a wrong argument, or a missing or invalid setting.
-  Later errors go to the file, for example when `serve` cannot open its socket or
-  the control plane does not answer. Output on stdout never moves. Keep sending
-  stderr and stdout somewhere.
-- **At the end** the command waits until its last lines are in the file. If the
-  disk takes no line for 5 seconds, it logs `kei_log_file_incomplete` on stderr
-  and ends without them.
+  start as asked: `--help`, a wrong argument, or, for `runtime heartbeat` and
+  `collector --poll`, a missing or invalid token or control plane URL. When
+  `serve` ends with an error, for example because of a bad
+  `KEI_PROXY_LISTEN_ADDR`, that error is on stderr and in the file. `serve` runs
+  on without a valid token, and its warnings about that are only in the file.
+  Output on stdout never moves. Keep sending stderr and stdout somewhere.
+- **At the end** the command waits as long as lines still reach the file, so a
+  slow disk costs time but no lines. A service manager may kill it first:
+  launchd waits 20 seconds by default. If the disk hangs completely, the command
+  can stay until it is killed, as it does when stderr goes to a disk that hangs.
 
 The lock file is empty and stays after kei-proxy stops. Do not delete it while
 kei-proxy runs: a second process could then use the same log. The state cleaner
