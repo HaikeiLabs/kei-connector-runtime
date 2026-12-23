@@ -1,8 +1,9 @@
 name: Nightly fuzz
 
 # The formal property tests for longer than a pull request can wait: fuzzing of
-# the arguments digest, and the argument canary with many random seeds. Pull
-# requests run the committed seeds of the same tests in ci.yaml.
+# the arguments digest and of the canonical form of arguments, and the argument
+# canary with many random seeds. Pull requests run the committed seeds of the
+# same tests in ci.yaml.
 #
 # There is no pull_request trigger, so code from a fork never reaches this
 # self-hosted runner through this workflow. The runner has no cloud or cluster
@@ -44,6 +45,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test ./internal/hooks -run '^$' -fuzz '^FuzzArgsDigestSeparatesArguments$' -fuzztime 12m
 
+      - name: The canonical form keeps every value
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          for target in FuzzOneValueHasOneForm FuzzDifferentValuesHaveDifferentForms FuzzOrdinaryInputIsUnchanged; do
+            go test ./internal/canonicaljson -run '^$' -fuzz "^$target\$" -fuzztime 2m || status=1
+          done
+          exit "$status"
+
       - name: Arguments appear only encrypted
         if: ${{ !cancelled() }}
         env:
@@ -54,7 +64,7 @@ jobs:
         if: failure()
         # Add each one to the committed corpus with the fix.
         run: |
-          git ls-files --others --exclude-standard -- 'internal/hooks/testdata/fuzz' | while read -r file; do
+          git ls-files --others --exclude-standard -- 'internal/hooks/testdata/fuzz' 'internal/canonicaljson/testdata/fuzz' | while read -r file; do
             echo "== $file"
             cat "$file"
           done
