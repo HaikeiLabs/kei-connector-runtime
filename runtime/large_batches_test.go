@@ -570,6 +570,9 @@ func (q *largeQueue) wantWaiting(why string) {
 	if len(q.kept()) != 0 {
 		q.t.Fatalf("%s: set aside %d records", why, len(q.kept()))
 	}
+	if lines := q.logs.lines("flush succeeded"); len(lines) != 0 {
+		q.t.Fatalf("%s: logged as a success: %v", why, lines)
+	}
 }
 
 // TestRefusedRequestSetsNothingAside: when no record is accepted, the request

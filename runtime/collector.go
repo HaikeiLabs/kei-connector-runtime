@@ -1122,7 +1122,9 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		if err != nil {
 			return len(b.decisions), err
 		}
-		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		if len(res.Refused) == 0 {
+			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		}
 		skipped.unsent = append(skipped.unsent, res.Unsent...)
 		skipped.refused = res
 		c.trace.adopt(res.Canonical)
