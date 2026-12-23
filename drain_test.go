@@ -165,7 +165,45 @@ func TestDrainWithNothingQueued(t *testing.T) {
 	_, url := newDrainPlane(t)
 	dir := drainEnv(t, url)
 	code, out, _ := drain()
-	wantDrain(t, code, out, 0, filepath.Join(dir, "audit", "harness-tool.jsonl")+": 0 records left")
+	queue := filepath.Join(dir, "audit", "harness-tool.jsonl")
+	wantDrain(t, code, out, 0, queue+": no queue here yet")
+
+	// The directory alone is no queue, and neither is what a first drain adds.
+	if err := os.Mkdir(filepath.Dir(queue), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		code, out, _ = drain()
+		wantDrain(t, code, out, 0, queue+": no queue here yet")
+	}
+
+	queueHookRecord(t, dir, "a")
+	for range 2 {
+		code, out, _ = drain()
+		wantDrain(t, code, out, 0, queue+": 0 records left")
+	}
+}
+
+// TestDrainReportsACutLine: a line that a crash cut short is not "everything is
+// sent".
+func TestDrainReportsACutLine(t *testing.T) {
+	_, url := newDrainPlane(t)
+	dir := drainEnv(t, url)
+	queueHookRecord(t, dir, "sent")
+	f, err := os.OpenFile(filepath.Join(dir, "audit", "harness-tool.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"event_class":"harness_tool","tool_us`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := drain()
+	wantDrain(t, code, out, 1, "1 records left", "1 set aside in this run: unreadable")
+	code, out, _ = drain()
+	wantDrain(t, code, out, 3, "0 records left", "1 set aside earlier: unreadable")
 }
 
 // TestDrainQueueNotFound: a wrong path or a volume that is not mounted is no
