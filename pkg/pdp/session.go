@@ -65,9 +65,11 @@ const SessionMaxAge = 8 * time.Hour
 // Id sessions are independent: each has its own lock, and the registry is a
 // sync.Map, so concurrent calls on different sessions never wait on each
 // other. There is no session cap; the limit is the host.
+const recycleShardCount = 64
+
 type Sessions struct {
-	recycleMu sync.Mutex // orders byID insertion/removal with recycled marker consume/publication
-	byID      sync.Map   // id -> *idSession
+	recycleMu [recycleShardCount]sync.Mutex // per-ID ordering for entry and marker lifecycle
+	byID      sync.Map                      // id -> *idSession
 	idleTTL   atomic.Int64
 	now       func() time.Time
 	onEnd     atomic.Pointer[func(id string)]
@@ -182,12 +184,23 @@ func (s *Sessions) create(sub Subject, pinned bool) (string, error) {
 	return id, nil
 }
 
+// recycleShard selects the lifecycle lock shared by all operations for id.
+// FNV-1a is stable, allocation-free, and collisions only reduce concurrency.
+func recycleShard(id string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(id); i++ {
+		h = (h ^ uint32(id[i])) * 16777619
+	}
+	return h % recycleShardCount
+}
+
 // insert installs a session generation and clears any marker left by the
-// previous generation of the same id. Lock order is recycleMu before e.mu;
-// code must never acquire recycleMu while holding an entry lock.
+// previous generation of the same id. Lock order is shard lock before e.mu;
+// code must never acquire a shard lock while holding an entry lock.
 func (s *Sessions) insert(id string, e *idSession) {
-	s.recycleMu.Lock()
-	defer s.recycleMu.Unlock()
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
+	defer mu.Unlock()
 	s.recycled.LoadAndDelete(id)
 	s.byID.Store(id, e)
 }
@@ -276,11 +289,12 @@ func (s *Sessions) EndID(id string) bool {
 // endID removes e if it is still the session stored under id, and runs the
 // end hook once.
 func (s *Sessions) endID(id string, e *idSession) bool {
-	s.recycleMu.Lock()
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
 	e.mu.Lock()
 	ended := s.byID.CompareAndDelete(id, e)
 	e.mu.Unlock()
-	s.recycleMu.Unlock()
+	mu.Unlock()
 	if ended {
 		s.callOnEnd(id)
 	}
@@ -291,14 +305,15 @@ func (s *Sessions) endID(id string, e *idSession) bool {
 // one-shot marker. Losing a race to EndID or replacement has no marker or
 // callbacks. Hooks run after both lifecycle locks are released.
 func (s *Sessions) recycle(id string, e *idSession) bool {
-	s.recycleMu.Lock()
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
 	e.mu.Lock()
 	recycled := s.byID.CompareAndDelete(id, e)
 	if recycled {
 		s.recycled.Store(id, struct{}{})
 	}
 	e.mu.Unlock()
-	s.recycleMu.Unlock()
+	mu.Unlock()
 	if recycled {
 		s.callOnEnd(id)
 		if fn := s.onReuse.Load(); fn != nil {
@@ -319,8 +334,9 @@ func (s *Sessions) callOnEnd(id string) {
 // that id consumes it; later callers see session_not_found. Re-inserting the
 // same id clears the prior generation's marker.
 func (s *Sessions) ConsumeRecycled(id string) bool {
-	s.recycleMu.Lock()
-	defer s.recycleMu.Unlock()
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
+	defer mu.Unlock()
 	_, loaded := s.recycled.LoadAndDelete(id)
 	return loaded
 }

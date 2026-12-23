@@ -317,15 +317,146 @@ func TestSessionsMaxAge(t *testing.T) {
 
 }
 
-// BenchmarkSessionWithReasonNormalMiss measures the parallel normal-miss path.
-func BenchmarkSessionWithReasonNormalMiss(b *testing.B) {
+// BenchmarkSessionWithReasonParallel compares hot-key and distributed-key
+// normal misses. The hot key intentionally retains per-ID serialization.
+func BenchmarkSessionWithReasonParallel(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		ids  int
+	}{
+		{name: "same_id", ids: 1},
+		{name: "many_ids", ids: 1024},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := NewSessions()
+			ids := make([]string, tc.ids)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("missing-%d", i)
+			}
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					s.sessionWithReason(ids[i%len(ids)])
+					i++
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkSessionWithReasonLive compares hit performance for one hot session
+// and a distributed set of live sessions.
+func BenchmarkSessionWithReasonLive(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		ids  int
+	}{
+		{name: "same_id", ids: 1},
+		{name: "many_ids", ids: 1024},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := NewSessions()
+			ids := make([]string, tc.ids)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("live-%d", i)
+				e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, pinned: true}
+				s.insert(ids[i], e)
+			}
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					s.sessionWithReason(ids[i%len(ids)])
+					i++
+				}
+			})
+		})
+	}
+}
+
+func TestRecycleShardsIsolateDifferentIDsButSerializeCollisions(t *testing.T) {
+	const heldID = "shard-lock-held"
+	otherShard := "other-shard"
+	for recycleShard(otherShard) == recycleShard(heldID) {
+		otherShard += "x"
+	}
+	collision := "collision"
+	for recycleShard(collision) != recycleShard(heldID) {
+		collision += "x"
+	}
+
 	s := NewSessions()
-	b.ReportAllocs()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			s.sessionWithReason("missing")
+	mu := &s.recycleMu[recycleShard(heldID)]
+	mu.Lock()
+	completed := make(chan string, 2)
+	go func() { s.ConsumeRecycled(otherShard); completed <- "other" }()
+	select {
+	case name := <-completed:
+		if name != "other" {
+			t.Fatalf("completed %q, want other shard", name)
 		}
+	case <-time.After(time.Second):
+		t.Fatal("different shard was blocked by held shard")
+	}
+	go func() { s.ConsumeRecycled(collision); completed <- "collision" }()
+	select {
+	case name := <-completed:
+		t.Fatalf("same-shard operation completed while lock held: %s", name)
+	case <-time.After(10 * time.Millisecond):
+	}
+	mu.Unlock()
+	select {
+	case name := <-completed:
+		if name != "collision" {
+			t.Fatalf("completed %q, want collision", name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("same-shard operation did not resume")
+	}
+}
+
+func TestRecycleHooksCanReenterSessionLifecycle(t *testing.T) {
+	s := NewSessions()
+	now := time.Now()
+	s.SetNow(func() time.Time { return now })
+	id := "hook-reentry"
+	e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	s.byID.Store(id, e)
+	called := make(chan struct{}, 2)
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("hook id %q, want %q", got, id)
+		}
+		s.ConsumeRecycled(id)
+		called <- struct{}{}
 	})
+	s.OnRecycle(func(got string) {
+		if got != id {
+			t.Errorf("recycle hook id %q, want %q", got, id)
+		}
+		s.insert(id, &idSession{sub: Subject{UserID: "new", Status: StatusLinked}, pinned: true})
+		called <- struct{}{}
+	})
+	done := make(chan bool, 1)
+	go func() { done <- s.recycle(id, e) }()
+	select {
+	case recycled := <-done:
+		if !recycled {
+			t.Fatal("expected session recycle")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("recycle hook deadlocked while reentering lifecycle")
+	}
+	for range 2 {
+		<-called
+	}
+	if got, ok := s.Get(id); !ok || got.UserID != "new" {
+		t.Fatalf("hook replacement = %+v, live=%t", got, ok)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("hook consumed marker left stale")
+	}
 }
 
 func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
