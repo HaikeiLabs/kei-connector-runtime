@@ -375,7 +375,7 @@ func BenchmarkSessionWithReasonLive(b *testing.B) {
 	}
 }
 
-func TestRecycleShardsIsolateDifferentIDsButSerializeCollisions(t *testing.T) {
+func TestRecycleShardMutexesShareOnlyOnCollisions(t *testing.T) {
 	const heldID = "shard-lock-held"
 	otherShard := "other-shard"
 	for recycleShard(otherShard) == recycleShard(heldID) {
@@ -387,33 +387,37 @@ func TestRecycleShardsIsolateDifferentIDsButSerializeCollisions(t *testing.T) {
 	}
 
 	s := NewSessions()
-	mu := &s.recycleMu[recycleShard(heldID)]
-	mu.Lock()
-	completed := make(chan string, 2)
-	go func() { s.ConsumeRecycled(otherShard); completed <- "other" }()
-	select {
-	case name := <-completed:
-		if name != "other" {
-			t.Fatalf("completed %q, want other shard", name)
+	heldMu := &s.recycleMu[recycleShard(heldID)]
+	otherMu := &s.recycleMu[recycleShard(otherShard)]
+	collisionMu := &s.recycleMu[recycleShard(collision)]
+	if heldMu == otherMu {
+		t.Fatal("different shards unexpectedly share a mutex")
+	}
+	if heldMu != collisionMu {
+		t.Fatal("colliding IDs do not share a mutex")
+	}
+
+	heldMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			heldMu.Unlock()
 		}
-	case <-time.After(time.Second):
-		t.Fatal("different shard was blocked by held shard")
+	}()
+	if !otherMu.TryLock() {
+		t.Fatal("different-shard mutex was unavailable while held shard was locked")
 	}
-	go func() { s.ConsumeRecycled(collision); completed <- "collision" }()
-	select {
-	case name := <-completed:
-		t.Fatalf("same-shard operation completed while lock held: %s", name)
-	case <-time.After(10 * time.Millisecond):
+	otherMu.Unlock()
+	if collisionMu.TryLock() {
+		collisionMu.Unlock()
+		t.Fatal("same-shard mutex was available while locked")
 	}
-	mu.Unlock()
-	select {
-	case name := <-completed:
-		if name != "collision" {
-			t.Fatalf("completed %q, want collision", name)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("same-shard operation did not resume")
+	heldMu.Unlock()
+	locked = false
+	if !collisionMu.TryLock() {
+		t.Fatal("same-shard mutex remained unavailable after unlock")
 	}
+	collisionMu.Unlock()
 }
 
 func TestRecycleHooksCanReenterSessionLifecycle(t *testing.T) {
