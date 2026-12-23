@@ -264,7 +264,7 @@ func runCommand(args []string, stdout, stderr io.Writer, cfg Config, parentEnv [
 		fields = appendUnique(fields, ref.field)
 		if *connectorID != "" && *connectorID != ref.connectorID {
 			fmt.Fprintf(stderr, "Connector credential %s/%s does not match --connector.\n", ref.connectorID, ref.field)
-			appendRunAudit(stderr, cfg, connectorIDs, fields, "", childArgs, "credential_reference_mismatch", 1)
+			appendRunAudit(stderr, cfg, connectorIDs, fields, childArgs[0], childArgs, "credential_reference_mismatch", 1)
 			return 1
 		}
 		secret, connectURL, err := resolver.Resolve(session.WithID(context.Background(), cfg.SessionID), ref.connectorID, ref.field)
