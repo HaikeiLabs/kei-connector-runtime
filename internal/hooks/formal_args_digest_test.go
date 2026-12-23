@@ -29,9 +29,9 @@ import (
 // are kept unit by unit. Key order, white space, string escapes and the
 // spelling of a number (1, 1.0, 10e-1) do not make arguments different.
 //
-// The cases production is known to get wrong are in knownDigestGaps. The fuzz
-// targets step over those classes only, and TestKnownDigestGaps fails when one
-// of them is fixed, so that the exception is removed with it.
+// Arguments that are not valid UTF-8 are digested as they were sent, so for
+// them only the second half holds: spelling them differently does change the
+// digest. formerDigestGaps are pairs that production once got wrong.
 
 // argValue is one JSON value. num is set for a number, fields for an object,
 // items for an array; text is a string's exact content or a literal's name.
@@ -43,12 +43,10 @@ type argValue struct {
 	items  []argValue
 }
 
-// argTraits are the features of a document that a known gap is about.
+// argTraits are the features of a document that limit what is checked.
 type argTraits struct {
-	duplicateKey bool // an object names one key twice
-	badUnicode   bool // a string is not valid Unicode
-	negativeZero bool
-	outOfRange   bool // a number this test does not compare; never a finding
+	notUTF8    bool // digested as sent
+	outOfRange bool // a number this test does not compare; never a finding
 }
 
 // argParser reads a document that json.Valid already accepted.
@@ -91,10 +89,7 @@ func (p *argParser) value() argValue {
 			p.space()
 			key := p.str()
 			p.next(':')
-			if _, ok := v.fields[key]; ok {
-				p.traits.duplicateKey = true
-			}
-			v.fields[key] = p.value()
+			v.fields[key] = p.value() // the last of a repeated key counts
 		}
 		return v
 	case '[':
@@ -123,13 +118,6 @@ func (p *argParser) number() argValue {
 		p.pos++
 	}
 	text := string(p.in[start:p.pos])
-	f, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		p.traits.outOfRange = true
-	}
-	if f == 0 && strings.HasPrefix(text, "-") {
-		p.traits.negativeZero = true
-	}
 	if i := strings.IndexAny(text, "eE"); i >= 0 {
 		if exp, err := strconv.Atoi(text[i+1:]); err != nil || exp > 1000 || exp < -1000 {
 			p.traits.outOfRange = true
@@ -157,7 +145,7 @@ func (p *argParser) str() string {
 		case c != '\\':
 			r, n := utf8.DecodeRune(p.in[p.pos:])
 			if r == utf8.RuneError && n == 1 {
-				p.traits.badUnicode = true
+				p.traits.notUTF8 = true
 			}
 			out = append(out, p.in[p.pos:p.pos+n]...)
 			p.pos += n
@@ -178,7 +166,6 @@ func (p *argParser) str() string {
 				}
 				p.pos = back
 			}
-			p.traits.badUnicode = true
 			out = append(out, byte(0xE0|hi>>12), byte(0x80|hi>>6&0x3F), byte(0x80|hi&0x3F))
 		}
 	}
@@ -194,31 +181,20 @@ func (p *argParser) unit() int {
 	return int(n)
 }
 
-// equalArgs compares two values, with sameNumber deciding for numbers.
-func equalArgs(a, b argValue, sameNumber func(x, y *big.Rat) bool) bool {
+func equalArgs(a, b argValue) bool {
 	if a.kind != b.kind {
 		return false
 	}
-	same := func(x, y argValue) bool { return equalArgs(x, y, sameNumber) }
 	switch a.kind {
 	case 'n':
-		return sameNumber(a.num, b.num)
+		return a.num.Cmp(b.num) == 0
 	case 'o':
-		return maps.EqualFunc(a.fields, b.fields, same)
+		return maps.EqualFunc(a.fields, b.fields, equalArgs)
 	case 'a':
-		return slices.EqualFunc(a.items, b.items, same)
+		return slices.EqualFunc(a.items, b.items, equalArgs)
 	default:
 		return a.text == b.text
 	}
-}
-
-func exactly(x, y *big.Rat) bool { return x.Cmp(y) == 0 }
-
-// afterRounding is number equality once both are rounded to float64.
-func afterRounding(x, y *big.Rat) bool {
-	fx, _ := x.Float64()
-	fy, _ := y.Float64()
-	return fx == fy
 }
 
 // respell writes v again with random key order, white space, number spelling
@@ -285,8 +261,11 @@ func respellNumber(r *rand.Rand, n *big.Rat) string {
 func respellString(r *rand.Rand, s string) string {
 	var out strings.Builder
 	out.WriteByte('"')
-	for _, c := range s {
+	for i, c := range s {
 		switch {
+		case c == utf8.RuneError && s[i] == 0xED: // a lone surrogate, as str keeps it
+			fmt.Fprintf(&out, []string{`\u%04x`, `\u%04X`}[r.IntN(2)], 0xD000|int(s[i+1]&0x3F)<<6|int(s[i+2]&0x3F))
+		case c == utf8.RuneError && s[i] != 0xEF: // the rest of one
 		case c > 0xFFFF && r.IntN(2) == 0:
 			fmt.Fprintf(&out, `\u%04x\u%04X`, 0xD800+(c-0x10000)>>10, 0xDC00+(c-0x10000)&0x3FF)
 		case c < 0x20 || c == '"' || c == '\\' || c <= 0xFFFF && r.IntN(4) == 0:
@@ -335,11 +314,11 @@ func checkRespelled(digest digestFunc, raw []byte, seed uint64) string {
 		return ""
 	}
 	v, traits := parseArgs(raw)
-	if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.outOfRange {
+	if traits.notUTF8 || traits.outOfRange {
 		return ""
 	}
 	again := []byte(respell(rand.New(rand.NewPCG(seed, 0)), v))
-	if w, _ := parseArgs(again); !json.Valid(again) || !equalArgs(v, w, exactly) {
+	if w, _ := parseArgs(again); !json.Valid(again) || !equalArgs(v, w) {
 		return fmt.Sprintf("test bug: respelled %q as %q", raw, again)
 	}
 	first, ok1 := digest(raw)
@@ -351,21 +330,19 @@ func checkRespelled(digest digestFunc, raw []byte, seed uint64) string {
 }
 
 // checkPair is both halves for two documents: one digest if and only if they
-// are equal.
+// are equal, or, for bytes that are not UTF-8, if they are the same bytes.
 func checkPair(digest digestFunc, a, b []byte) string {
 	if len(a) > 4096 || len(b) > 4096 || !json.Valid(a) || !json.Valid(b) {
 		return ""
 	}
 	va, ta := parseArgs(a)
 	vb, tb := parseArgs(b)
-	for _, traits := range []argTraits{ta, tb} {
-		if traits.duplicateKey || traits.badUnicode || traits.negativeZero || traits.outOfRange {
-			return ""
-		}
+	if ta.outOfRange || tb.outOfRange {
+		return ""
 	}
-	equal := equalArgs(va, vb, exactly)
-	if !equal && equalArgs(va, vb, afterRounding) {
-		return "" // known gap: numbers beyond float64 precision
+	equal := equalArgs(va, vb)
+	if ta.notUTF8 || tb.notUTF8 {
+		equal = bytes.Equal(a, b)
 	}
 	da, ok1 := digest(a)
 	db, ok2 := digest(b)
@@ -426,7 +403,7 @@ func FuzzArgsDigestIgnoresSpelling(f *testing.F) {
 // FuzzArgsDigestSeparatesArguments: one digest only for equal arguments.
 func FuzzArgsDigestSeparatesArguments(f *testing.F) {
 	digest := productionDigest(f)
-	for _, p := range digestPairs {
+	for _, p := range slices.Concat(digestPairs, formerDigestGaps) {
 		f.Add([]byte(p[0]), []byte(p[1]))
 	}
 	f.Fuzz(func(t *testing.T, a, b []byte) {
@@ -452,40 +429,38 @@ func TestHookRecordsShareTheDigest(t *testing.T) {
 		return record.ArgsDigest
 	}
 	for _, kind := range []string{"claude", "codex", "opencode", "cursor", "pi"} {
-		for _, p := range digestPairs {
+		for _, p := range slices.Concat(digestPairs, formerDigestGaps) {
 			va, _ := parseArgs([]byte(p[0]))
 			vb, _ := parseArgs([]byte(p[1]))
-			if want, got := equalArgs(va, vb, exactly), digestOf(kind, p[0]) == digestOf(kind, p[1]); got != want {
+			if want, got := equalArgs(va, vb), digestOf(kind, p[0]) == digestOf(kind, p[1]); got != want {
 				t.Errorf("%s: %s and %s share a digest = %v, want %v", kind, p[0], p[1], got, want)
 			}
 		}
 	}
 }
 
-// knownDigestGaps are the smallest inputs that break the property today.
-var knownDigestGaps = []struct{ name, a, b string }{
-	// Different arguments, one digest.
-	{"integer beyond 2^53", `9007199254740992`, `9007199254740993`},
-	{"decimal beyond float64 precision", `0.1`, `0.10000000000000001`},
-	{"lone surrogate", `"\ud800"`, `"\ud801"`},
-	{"byte that is not UTF-8", "\"\x80\"", "\"\x81\""},
-	// Equal numbers, two digests.
-	{"negative zero", `0`, `-0`},
+// formerDigestGaps are the smallest inputs that broke the property while
+// numbers were read as float64 and strings as Go strings.
+var formerDigestGaps = [][2]string{
+	// Different arguments that had one digest.
+	{`9007199254740992`, `9007199254740993`},
+	{`0.1`, `0.10000000000000001`},
+	{`"\ud800"`, `"\ud801"`},
+	{"\"\x80\"", "\"\x81\""},
+	{"\"\x80\"", `"\ufffd"`},
+	// Equal numbers that had two digests.
+	{`0`, `-0`},
+	{`-0.0`, `0e5`},
+	// Numbers that were refused.
+	{`1e309`, `10e308`},
+	{`1e309`, `1e310`},
 }
 
-// TestKnownDigestGaps pins each gap. A failure here means that one was fixed:
-// remove it from knownDigestGaps, and its class from checkRespelled and
-// checkPair.
-func TestKnownDigestGaps(t *testing.T) {
+func TestFormerDigestGapsAreClosed(t *testing.T) {
 	digest := productionDigest(t)
-	for _, gap := range knownDigestGaps {
-		va, _ := parseArgs([]byte(gap.a))
-		vb, _ := parseArgs([]byte(gap.b))
-		equal := equalArgs(va, vb, exactly)
-		da, _ := digest([]byte(gap.a))
-		db, _ := digest([]byte(gap.b))
-		if (da == db) == equal {
-			t.Errorf("%s: %q and %q now have the right digests; remove the exception", gap.name, gap.a, gap.b)
+	for _, p := range formerDigestGaps {
+		if problem := checkPair(digest, []byte(p[0]), []byte(p[1])); problem != "" {
+			t.Error(problem)
 		}
 	}
 }
@@ -501,7 +476,7 @@ func TestDigestChecksCatchBrokenVariants(t *testing.T) {
 				}
 			}
 		}
-		for _, p := range digestPairs {
+		for _, p := range slices.Concat(digestPairs, formerDigestGaps) {
 			if problem := checkPair(digest, []byte(p[0]), []byte(p[1])); problem != "" {
 				return problem
 			}
@@ -520,6 +495,9 @@ func TestDigestChecksCatchBrokenVariants(t *testing.T) {
 		return string(out), err == nil
 	}
 	for name, broken := range map[string]digestFunc{
+		"numbers as float64, as before": func(raw []byte) (string, bool) {
+			return decoded(raw, func(v any) any { return v })
+		},
 		"raw bytes": func(raw []byte) (string, bool) { return string(raw), true },
 		"white space only": func(raw []byte) (string, bool) {
 			var b bytes.Buffer

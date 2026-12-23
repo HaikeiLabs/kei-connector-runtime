@@ -132,7 +132,7 @@ func TestCostGrowsWithTheInput(t *testing.T) {
 		if len(got) > maxGrowth*len(in) {
 			t.Errorf("%s: %d bytes became %d", name, len(in), len(got))
 		}
-		if allocated > 256<<20 {
+		if allocated > 64<<20 {
 			t.Errorf("%s: allocated %d MiB for %d bytes", name, allocated>>20, len(in))
 		}
 		if took > 20*time.Second { // far above any normal run, race detector included

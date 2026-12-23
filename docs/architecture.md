@@ -379,6 +379,16 @@ batch. A `429` waits for `Retry-After` (capped at 5 minutes); any other error,
 including other 4xx (such as `401`) and 5xx responses, keeps the spool and retries with
 exponential backoff (1 second to 15 minutes, with jitter).
 
+#### Form of the arguments
+
+A hook digests and encrypts the arguments in one canonical form, so that equal
+arguments have equal digests, and a decrypted record has the numbers that the
+agent sent. Object keys are sorted, and numbers are kept exactly: `1`, `1.0` and
+`10e-1` are all `1`, `-0` is `0`, and `9007199254740993` is not rounded.
+Arguments that are not valid UTF-8, or that have an exponent of more than 100
+digits, are digested and encrypted as sent. `internal/canonicaljson` describes
+the form, and `docs/contracts/golden/canonical_args.json` has test vectors.
+
 #### Incomplete arguments
 
 A hook reads its input as a stream and skips the tool's result. A call whose

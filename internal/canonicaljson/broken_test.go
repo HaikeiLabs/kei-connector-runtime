@@ -1,17 +1,49 @@
 package canonicaljson
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+// A broken rule can loop for ever and append to its output all the while. Each
+// run ends at these limits, which counts as caught.
+const (
+	brokenRunTime   = 20 * time.Second
+	brokenRunMemory = 1 << 30
+	brokenRunEnv    = "KEI_TEST_BROKEN_RULE"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv(brokenRunEnv) != "" {
+		go stopAt(brokenRunMemory)
+	}
+	os.Exit(m.Run())
+}
+
+// stopAt ends the process when it has taken more than limit bytes.
+func stopAt(limit uint64) {
+	for {
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		if stats.Sys > limit {
+			fmt.Printf("stopped: over the memory limit, %d MiB\n", stats.Sys>>20)
+			os.Exit(1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 // TestBrokenRulesAreCaught breaks one rule at a time in a copy of
 // canonicaljson.go and runs this package's other tests against the copy. They
-// must fail. The file itself is not touched.
+// must fail. The file itself is not touched. At most two copies run at a time.
 func TestBrokenRulesAreCaught(t *testing.T) {
 	if testing.Short() {
 		t.Skip("compiles the package once for each rule")
@@ -24,12 +56,13 @@ func TestBrokenRulesAreCaught(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	slots := make(chan struct{}, 2)
 	for _, rule := range []struct{ name, from, to string }{
 		{"nothing broken", "", ""},
-		{"numbers are exact", `return layout(negative, strings.TrimRight(digits, "0"), point)`,
-			`digits = strings.TrimRight(digits[:min(len(digits), 17)], "0"); return layout(negative, digits, point)`},
+		{"numbers are exact", `return layout(out, negative, strings.TrimRight(digits, "0"), point)`,
+			`digits = strings.TrimRight(digits[:min(len(digits), 17)], "0"); return layout(out, negative, digits, point)`},
 		{"one spelling for equal numbers", `strings.TrimRight(digits, "0"), point)`, `digits, point)`},
-		{"negative zero is zero", `return []byte("0")`, `if negative { return []byte("-0") }; return []byte("0")`},
+		{"negative zero is zero", `return append(out, '0')`, `if negative { return append(out, "-0"...) }; return append(out, '0')`},
 		{"plain digits from 1e-6", `big.NewInt(-6)`, `big.NewInt(-7)`},
 		{"plain digits below 1e21", `big.NewInt(21)`, `big.NewInt(22)`},
 		{"plus sign on a large exponent", `out = append(out, '+')`, ``},
@@ -37,23 +70,28 @@ func TestBrokenRulesAreCaught(t *testing.T) {
 		{"exponent limit is not lower", `maxExponentDigits = 100`, `maxExponentDigits = 99`},
 		{"leading zeros do not count", `strings.TrimLeft(exponent, "+0")`, `strings.TrimLeft(exponent, "+")`},
 		{"over the limit is as sent, not refused", "if r.exponentTooLong {\n\t\treturn raw, nil", "if r.exponentTooLong {\n\t\treturn nil, ErrInvalid"},
-		{"over the limit, all of it is as sent", `r.exponentTooLong = true`, `return []byte(text)`},
+		{"over the limit, all of it is as sent", `r.exponentTooLong = true`, `r.exponentTooLong = false`},
 		{"bytes that are not UTF-8 are as sent", `if !utf8.Valid(raw) {`, `raw = []byte(strings.ToValidUTF8(string(raw), "\ufffd")); if !utf8.Valid(raw) {`},
 		{"unpaired surrogates are kept", `escape(0xD000 | rune(s[i+1]&0x3F)<<6 | rune(s[i+2]&0x3F))`, `escape(utf8.RuneError)`},
 		{"surrogates are in lower case", `"0123456789abcdef"`, `"0123456789ABCDEF"`},
-		{"a low surrogate needs a high one", `if low := r.hex(); isLow(low) {`, `if low := r.hex(); isLow(low) || isHigh(low) {`},
+		{"a low surrogate needs a high one", `if low := codeUnit(in[2:]); isLow(low) {`, `if low := codeUnit(in[2:]); isLow(low) || isHigh(low) {`},
 		{"html characters are escaped", `"<>&\u2028\u2029"`, `"\u2028\u2029"`},
 		{"line separators are escaped", `"<>&\u2028\u2029"`, `"<>&"`},
 		{"short escapes are used", "strings.ContainsRune(\"\\b\\f\\n\\r\\t\", c):", "strings.ContainsRune(\"\\n\\r\\t\", c):"},
-		{"keys are sorted", `strings.Compare(a.key, b.key)`, `0`},
+		{"keys are sorted", `if !sorted {`, `if false {`},
+		{"objects out of order are sorted", `strings.Compare(a.key, b.key)`, `0`},
 		{"keys are sorted by code point", `strings.Compare(a.key, b.key)`,
 			`slices.Compare(utf16.Encode([]rune(a.key)), utf16.Encode([]rune(b.key)))`},
-		{"the last equal key counts", `if i+1 < len(v.members) && v.members[i+1].key == m.key {`, `if i > 0 && len(last) > 0 && last[len(last)-1].key == m.key {`},
-		{"equal keys are dropped", `v.members[i+1].key == m.key {`, `false {`},
+		{"the last equal key counts", `a.value-b.value`, `b.value-a.value`},
+		{"equal keys are dropped", `members[i+1].key == m.key {`, `false {`},
+		{"equal keys in a row are found", `.key < m.key)`, `.key <= m.key)`},
+		{"writing goes on after a sorted object", `r.pos = o.end`, `r.pos = o.start`}, // loops for ever
 		{"only JSON is accepted", `if !json.Valid(raw) {`, `if !json.Valid(raw) && len(raw) < 2 {`},
 	} {
 		t.Run(rule.name, func(t *testing.T) {
 			t.Parallel()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			if rule.from != "" && strings.Count(string(source), rule.from) != 1 {
 				t.Fatalf("canonicaljson.go does not have this once: %s", rule.from)
 			}
@@ -76,10 +114,17 @@ func TestBrokenRulesAreCaught(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			out, err := exec.Command("go", "test", "-short", "-vet=off", "-count=1", "-overlay", overlay, ".").CombinedOutput()
-			if strings.Contains(string(out), "[build failed]") || strings.Contains(string(out), "[setup failed]") {
-				t.Fatalf("the copy does not compile:\n%s", out)
+			// The test binary is started here and not by "go test", so that
+			// stopping it leaves no process behind.
+			binary := filepath.Join(dir, "broken.test")
+			if out, err := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlay, "-o", binary, ".").CombinedOutput(); err != nil {
+				t.Fatalf("the copy does not compile: %v\n%s", err, out)
 			}
+			ctx, cancel := context.WithTimeout(context.Background(), brokenRunTime+5*time.Second)
+			defer cancel()
+			run := exec.CommandContext(ctx, binary, "-test.short", "-test.timeout="+brokenRunTime.String())
+			run.Env = append(os.Environ(), brokenRunEnv+"=1")
+			out, err := run.CombinedOutput()
 			if caught := err != nil; caught != (rule.from != "") {
 				t.Errorf("tests failed = %v:\n%.600s", caught, out)
 			} else if caught {
