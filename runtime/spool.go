@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -67,6 +68,7 @@ func NewAuditSpool(path string, maxBytes int64) *AuditSpool {
 	if maxBytes <= 0 {
 		maxBytes = defaultAuditMaxBytes
 	}
+	maxBytes = min(maxBytes, math.MaxInt64/100) // room for the percentage below
 	return &AuditSpool{path: path, maxBytes: maxBytes, dirMode: 0o755, fileMode: 0o644}
 }
 
