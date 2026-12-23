@@ -982,7 +982,6 @@ type skippedRecords struct {
 	lifecycle   int
 	harnessTool int
 	credential  int
-	unknown     int
 	// quarantined holds harness_tool records dropped since the collector
 	// state was last written, by reason code.
 	quarantined map[string]int
@@ -1051,7 +1050,6 @@ func (s *skippedRecords) add(b parsedBatch, lifecycleShipped, harnessToolShipped
 	if !credentialShipped {
 		s.credential += len(b.credential)
 	}
-	s.unknown += b.unknown
 	s.unsent = append(s.unsent, b.unsent...)
 }
 
@@ -1064,9 +1062,6 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 	if s.credential > 0 {
 		logger.Warn("audit collector skipped credential records; no credential flush route is configured or the catalog has none", "path", path, "records", s.credential)
-	}
-	if s.unknown > 0 {
-		logger.Warn("audit collector skipped records with an unknown event_class", "path", path, "records", s.unknown)
 	}
 }
 
@@ -1277,8 +1272,7 @@ type parsedBatch struct {
 	lifecycle   []json.RawMessage
 	harnessTool []json.RawMessage
 	credential  []json.RawMessage
-	unknown     int
-	// unsent holds the lines that are no audit record.
+	// unsent holds the lines that this release cannot send.
 	unsent []UnsentRecord
 
 	// decisionKS is each decision's raw ks_ session (spool session_id),
@@ -1334,7 +1328,7 @@ func parseBatch(lines []string) parsedBatch {
 		case EventClassCredential:
 			out.credential = append(out.credential, json.RawMessage(raw))
 		default:
-			out.unknown++
+			out.unsent = append(out.unsent, UnsentRecord{Reason: unsentUnknownClass, Record: raw})
 		}
 	}
 	return out

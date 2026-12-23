@@ -184,26 +184,33 @@ func TestDrainWithNothingQueued(t *testing.T) {
 	}
 }
 
-// TestDrainReportsACutLine: a line that a crash cut short is not "everything is
-// sent".
-func TestDrainReportsACutLine(t *testing.T) {
-	_, url := newDrainPlane(t)
-	dir := drainEnv(t, url)
-	queueHookRecord(t, dir, "sent")
-	f, err := os.OpenFile(filepath.Join(dir, "audit", "harness-tool.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
+// TestDrainReportsASkippedLine: with a line that a crash cut short, or a record
+// of a newer release, not everything is sent.
+func TestDrainReportsASkippedLine(t *testing.T) {
+	for reason, line := range map[string]string{
+		"unreadable":    `{"event_class":"harness_tool","tool_us`,
+		"unknown_class": `{"event_class":"newer"}` + "\n",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			_, url := newDrainPlane(t)
+			dir := drainEnv(t, url)
+			queueHookRecord(t, dir, "sent")
+			f, err := os.OpenFile(filepath.Join(dir, "audit", "harness-tool.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(line); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			code, out, _ := drain()
+			wantDrain(t, code, out, 1, "1 records left", "1 set aside in this run: "+reason)
+			code, out, _ = drain()
+			wantDrain(t, code, out, 3, "0 records left", "1 set aside earlier: "+reason)
+		})
 	}
-	if _, err := f.WriteString(`{"event_class":"harness_tool","tool_us`); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	code, out, _ := drain()
-	wantDrain(t, code, out, 1, "1 records left", "1 set aside in this run: unreadable")
-	code, out, _ = drain()
-	wantDrain(t, code, out, 3, "0 records left", "1 set aside earlier: unreadable")
 }
 
 // TestDrainQueueNotFound: a wrong path or a volume that is not mounted is no

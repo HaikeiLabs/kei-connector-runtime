@@ -390,10 +390,13 @@ is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
 | `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
 | `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
 | `unreadable` | The line is not JSON, for example because the disk was full while it was written. It was not sent, and `record` holds its text |
+| `unknown_class` | This release does not know the record's `event_class`: a newer kei-proxy wrote it, for example before a rollback. It was not sent |
 
 Lines that are `unreadable`, or JSON but no audit record (`malformed`), are kept
 here whatever their class. A line that was cut short never damages the record
-after it.
+after it. Up to 0.22, kei-proxy only logs the number of `unknown_class` records
+and does not keep them. When several processes share a queue, upgrade the one
+that sends it first.
 
 A `400` or `422` for a whole request never counts against a record: the catalog
 gives the same answer for one bad record and for a request it cannot read at

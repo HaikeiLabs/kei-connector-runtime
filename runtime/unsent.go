@@ -21,6 +21,9 @@ const (
 	// unsentUnreadable: the line is not JSON, for example because its write was
 	// cut short.
 	unsentUnreadable = "unreadable"
+	// unsentUnknownClass: this release does not know the event_class. A newer
+	// one wrote the record.
+	unsentUnknownClass = "unknown_class"
 )
 
 // auditFlushBodyMax is the catalog's limit on the encoded body of an
@@ -127,7 +130,7 @@ func (c *Collector) keepUnsent(records []UnsentRecord, st *collectorState) error
 	}
 	for _, reason := range sortedKeys(counts) {
 		st.Unsent[reason] += int64(counts[reason])
-		c.logger.Warn("audit records the control plane does not take as they are; kept on disk",
+		c.logger.Warn("audit records that cannot be sent as they are; kept on disk",
 			"path", path, "reason", reason, "records", counts[reason], "file_bytes", size, "catalog_error", answers[reason])
 	}
 	return nil
