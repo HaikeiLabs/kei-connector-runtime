@@ -30,8 +30,17 @@ type installationsPlane struct {
 	offline bool
 	// holdWhoami, when set, delays whoami until it is closed.
 	holdWhoami chan struct{}
+	// loseAnswer files the next audit records but never answers, so the sender
+	// cannot know that they arrived.
+	loseAnswer bool
 	whoamis    int
+	sends      int
 	filed      map[string][]string // installation -> tool_use_ids
+	// seen holds the records of each installation. The runtime sends a record
+	// again when it got no answer, for example because it was stopped. Like the
+	// real control plane, the fake files such a repeat once. A record with any
+	// difference is another record.
+	seen map[string]bool
 }
 
 func newInstallationsPlane(t *testing.T) (*installationsPlane, string) {
@@ -39,6 +48,7 @@ func newInstallationsPlane(t *testing.T) (*installationsPlane, string) {
 	p := &installationsPlane{
 		tokens: map[string]string{"kh_live_installation-a": "installation-a", "kh_live_installation-b": "installation-b"},
 		filed:  map[string][]string{},
+		seen:   map[string]bool{},
 	}
 	srv := httptest.NewServer(p)
 	t.Cleanup(srv.Close)
@@ -74,16 +84,30 @@ func (p *installationsPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			Records []struct {
-				ToolUseID string `json:"tool_use_id"`
-			} `json:"records"`
+			Records []json.RawMessage `json:"records"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		p.mu.Lock()
-		for _, rec := range body.Records {
+		for _, raw := range body.Records {
+			key := installation + string(raw)
+			if p.seen[key] {
+				continue
+			}
+			p.seen[key] = true
+			var rec struct {
+				ToolUseID string `json:"tool_use_id"`
+			}
+			_ = json.Unmarshal(raw, &rec)
 			p.filed[installation] = append(p.filed[installation], rec.ToolUseID)
 		}
+		p.sends++
+		lose := p.loseAnswer
+		p.loseAnswer = false
 		p.mu.Unlock()
+		if lose {
+			<-r.Context().Done()
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]int{"upserted": len(body.Records)})
 	case "/api/v1/runtime/harness-tool-events:batchCreate":
 		if offline {
@@ -224,6 +248,27 @@ func TestOldQueueOfAnotherInstallation(t *testing.T) {
 				t.Errorf("filed under B: %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestRecordSentAgainAtShutdown: serve is stopped before it hears that its
+// record arrived, so it sends the record once more. That is one record.
+func TestRecordSentAgainAtShutdown(t *testing.T) {
+	plane, url := newInstallationsPlane(t)
+	plane.set(func(p *installationsPlane) { p.loseAnswer = true })
+	dir := t.TempDir()
+	queueHookRecord(t, dir, "old")
+	cfg := supervisedServeConfig(url, dir)
+	cfg.RuntimeToken = "kh_live_installation-b"
+	run := startServe(t, cfg)
+	eventually(t, "the first send", func() bool { return len(plane.filedUnder("installation-b")) > 0 })
+	run.cancel()
+	run.exit(t)
+	if got := plane.filedUnder("installation-b"); !slices.Equal(got, []string{"old"}) {
+		t.Errorf("filed under B: %v, want one record", got)
+	}
+	if plane.sends != 2 {
+		t.Errorf("%d sends, want 2: the record was not sent again", plane.sends)
 	}
 }
 
