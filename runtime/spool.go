@@ -142,11 +142,11 @@ func (s *AuditSpool) Append(class string, record []byte) error {
 	}
 	switch class {
 	case EventClassDecision:
-	case EventClassLifecycle:
-		if got := recordEventClass(record); got != EventClassLifecycle {
-			return fmt.Errorf("audit spool: lifecycle record has event_class %q", got)
+	case EventClassLifecycle, EventClassHarnessTool, EventClassCredential:
+		// Without its class the record would be read back as a decision.
+		if got := recordEventClass(record); got != class {
+			return fmt.Errorf("audit spool: %s record has event_class %q", class, got)
 		}
-	case EventClassHarnessTool, EventClassCredential:
 	default:
 		return fmt.Errorf("audit spool: unknown event class %q", class)
 	}

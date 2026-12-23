@@ -415,9 +415,13 @@ func TestSpoolRejectsMislabelledAndOversizeRecords(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	s := NewAuditSpool(path, 1000)
 
-	// A lifecycle record without its class would be read back as a decision.
-	if err := s.Append(EventClassLifecycle, []byte(`{"event_type":"runtime.started"}`)); err == nil {
-		t.Fatal("lifecycle record without event_class was accepted")
+	// A record without its class would be read back as a decision.
+	for _, class := range []string{EventClassLifecycle, EventClassHarnessTool, EventClassCredential} {
+		for _, record := range []string{`{"event_type":"runtime.started"}`, `{"event_class":"decision"}`} {
+			if err := s.Append(class, []byte(record)); err == nil {
+				t.Errorf("%s record %s was accepted", class, record)
+			}
+		}
 	}
 	if err := s.Append("telemetry", []byte(`{}`)); err == nil {
 		t.Fatal("unknown event class was accepted")
