@@ -56,6 +56,7 @@ func decodeFirstPartyBatch(t *testing.T, raw string) struct {
 					Key   string `json:"key"`
 					Value struct {
 						StringValue string `json:"stringValue"`
+						IntValue    string `json:"intValue"`
 					} `json:"value"`
 				} `json:"attributes"`
 			} `json:"logRecords"`
@@ -83,6 +84,7 @@ func decodeFirstPartyBatch(t *testing.T, raw string) struct {
 						Key   string `json:"key"`
 						Value struct {
 							StringValue string `json:"stringValue"`
+							IntValue    string `json:"intValue"`
 						} `json:"value"`
 					} `json:"attributes"`
 				} `json:"logRecords"`
@@ -164,9 +166,23 @@ func TestFirstPartyEmittedKeysAreAllowlisted(t *testing.T) {
 		}
 		e.sendBatch(context.Background(), <-e.queue)
 	}
+	// Lifecycle events exercise their names and the transcript count key so
+	// the exact-set property covers them.
+	if !e.RecordHeartbeatFailedLog() {
+		t.Fatal("heartbeat_failed was not queued")
+	}
+	e.sendBatch(context.Background(), <-e.queue)
+	if !e.RecordBundleStaleLog() {
+		t.Fatal("bundle_stale was not queued")
+	}
+	e.sendBatch(context.Background(), <-e.queue)
+	if !e.RecordTranscriptCaptureDropsLog(2) {
+		t.Fatal("transcript_capture_drops was not queued")
+	}
+	e.sendBatch(context.Background(), <-e.queue)
 	sent := bodies()
-	if len(sent) != len(events)+1+8 {
-		t.Fatalf("sent %d batches for %d events", len(sent), len(events)+1+8)
+	if len(sent) != len(events)+1+8+3 {
+		t.Fatalf("sent %d batches for %d events", len(sent), len(events)+1+8+3)
 	}
 	emittedResource := map[string]bool{}
 	emittedRecord := map[string]bool{}

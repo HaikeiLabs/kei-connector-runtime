@@ -35,7 +35,7 @@ func TestServeHeartbeatRecordsContractFeatures(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- serveHeartbeat(cfg, featureAdvertisingClient{features: []string{keiruntime.FeatureTraceRefV1}}, func() *keiruntime.Identity { return nil }, &features)(ctx)
+		done <- serveHeartbeat(cfg, featureAdvertisingClient{features: []string{keiruntime.FeatureTraceRefV1}}, func() *keiruntime.Identity { return nil }, &features, nil)(ctx)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for !features.Has(keiruntime.FeatureTraceRefV1) {
