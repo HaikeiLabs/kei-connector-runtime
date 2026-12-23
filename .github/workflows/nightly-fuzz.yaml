@@ -27,7 +27,7 @@ jobs:
     # A fork inherits the schedule but not the runner.
     if: github.repository == 'HaikeiLabs/kei-connector-runtime'
     runs-on: kei-docker-ci
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,6 +53,14 @@ jobs:
             go test ./internal/canonicaljson -run '^$' -fuzz "^$target\$" -fuzztime 2m || status=1
           done
           exit "$status"
+
+      - name: Any arguments leave a record
+        if: ${{ !cancelled() }}
+        run: go test ./internal/hooks -run '^$' -fuzz '^FuzzCallLeavesARecord$' -fuzztime 6m
+
+      - name: Any hook input leaves a record
+        if: ${{ !cancelled() }}
+        run: go test ./internal/hooks -run '^$' -fuzz '^FuzzHookInputLeavesARecord$' -fuzztime 6m
 
       - name: Arguments appear only encrypted
         if: ${{ !cancelled() }}

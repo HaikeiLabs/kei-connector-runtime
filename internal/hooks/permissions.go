@@ -2,8 +2,6 @@ package hooks
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/shellword"
@@ -45,19 +44,22 @@ type permissionEvent struct {
 	// KEI_PARENT variables (eng spec spawned-harness-subagent §3); a partial
 	// or malformed set is ignored (§7). Spool-only: the flush mappers never
 	// forward it as is — the collector turns it into the spawned linkage.
-	SpawnedBy        *spawnedByField `json:"spawned_by,omitempty"`
-	ToolUseID        string          `json:"tool_use_id,omitempty"`
-	Phase            string          `json:"phase"`
-	Tool             string          `json:"tool"`
-	Skill            string          `json:"skill,omitempty"`
-	ArgsDigest       string          `json:"args_digest"`
-	DigestKeyID      string          `json:"digest_key_id,omitempty"`
-	ArgsCiphertext   string          `json:"args_ciphertext,omitempty"`
-	RecipientKeyIDs  []string        `json:"recipient_key_ids,omitempty"`
-	NativeDecision   string          `json:"native_decision"`
-	Argv0            string          `json:"argv0,omitempty"`
-	ResourcesTouched []string        `json:"resources_touched,omitempty"`
-	Failed           bool            `json:"failed,omitempty"`
+	SpawnedBy      *spawnedByField `json:"spawned_by,omitempty"`
+	ToolUseID      string          `json:"tool_use_id,omitempty"`
+	Phase          string          `json:"phase"`
+	Tool           string          `json:"tool"`
+	Skill          string          `json:"skill,omitempty"`
+	ArgsDigest     string          `json:"args_digest"`
+	DigestKeyID    string          `json:"digest_key_id,omitempty"`
+	ArgsCiphertext string          `json:"args_ciphertext,omitempty"`
+	// ArgsStatus says why the arguments are incomplete; such a record has no
+	// ciphertext.
+	ArgsStatus       string   `json:"args_status,omitempty"`
+	RecipientKeyIDs  []string `json:"recipient_key_ids,omitempty"`
+	NativeDecision   string   `json:"native_decision"`
+	Argv0            string   `json:"argv0,omitempty"`
+	ResourcesTouched []string `json:"resources_touched,omitempty"`
+	Failed           bool     `json:"failed,omitempty"`
 	// Result is how the call ended, on a post record whose callback says
 	// so (postResult). The flush mappers never forward it as is.
 	Result     *postResult `json:"result,omitempty"`
@@ -144,10 +146,15 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		return 0
 	}
 	spawnedBy := spawnedByFrom(*parentInstallation, *parentTraceSession, *parentAgentRun)
-	in, err := ReadInput(stdin)
-	if err != nil {
+	newDigest := auditcrypto.PlainDigest
+	if cfg.AuditCrypto != nil {
+		newDigest = cfg.AuditCrypto.NewDigest
+	}
+	read, ok := readInput(stdin, newDigest)
+	if !ok {
 		return 0
 	}
+	in := read.ToolInput
 	sessionSource := ""
 	if in.SessionID == "" {
 		in.SessionID = strconv.Itoa(os.Getppid())
@@ -159,16 +166,16 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		// reference it already holds, so the hook always reports the zero value.
 		cfg.FirstPartyDiagnostics.RecordToolOutcomeLog(event, diagnostics.TraceRef{})
 	}
-	canonical := CanonicalJSON(in.ToolInput)
-	var argsDigest, digestKeyID string
+	digest := read.raw
+	if read.argsStatus == "" {
+		digest = newDigest()
+		_, _ = digest.Write(read.canonical)
+	}
+	argsDigest, digestKeyID := digest.Sum()
 	var argsCiphertext string
 	var recipientKeyIDs []string
-	if cfg.AuditCrypto != nil {
-		argsDigest, digestKeyID = cfg.AuditCrypto.Digest(canonical)
-		argsCiphertext, recipientKeyIDs = cfg.AuditCrypto.Encrypt(canonical)
-	} else {
-		digest := sha256.Sum256(canonical)
-		argsDigest = "sha256:" + hex.EncodeToString(digest[:])
+	if cfg.AuditCrypto != nil && read.argsStatus == "" {
+		argsCiphertext, recipientKeyIDs = cfg.AuditCrypto.Encrypt(read.canonical)
 	}
 	phase := in.Phase
 	if phase == "" {
@@ -196,14 +203,20 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		ctx := newClaudeEventContext(in, kind, harnessID, sessionID, tool, argv0, skill, registered, argsDigest, digestKeyID, argsCiphertext, recipientKeyIDs)
 		ctx.sessionSource = sessionSource
 		ctx.spawnedBy = spawnedBy
+		ctx.argsStatus = read.argsStatus
+		ctx.namesNoCall = read.incomplete && in.ToolUseID == ""
 		return handleClaudeEvent(in, ctx, stdout, cfg)
+	}
+	if kind == "claude" && read.incomplete {
+		// This may have been the event that says how an open call ended.
+		markCallsLost(in.SessionID, sessionSource, cfg)
 	}
 	if in.ToolName == "" {
 		handleSessionEvent(kind, in, cfg)
 		return 0
 	}
 	resources := harnessResources(tool, argv0, in.CWD)
-	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, SpawnedBy: spawnedBy, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
+	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, SpawnedBy: spawnedBy, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, ArgsStatus: read.argsStatus, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
 	if kind == "codex" && phase == "post" {
 		// Codex fires PostToolUse only after a successful call.
 		event.Result = &postResult{DurationMs: validDuration(in.DurationMs)}

@@ -582,8 +582,8 @@ func (c *harnessToolFlushClient) FlushHarnessTool(ctx context.Context, records [
 			continue
 		}
 		events = append(events, harnessToolIngestEvent{
-			Tool:        rec.Tool,
-			Skill:       rec.Skill,
+			Tool:        storableText(rec.Tool, maxToolNameChars),
+			Skill:       storableText(rec.Skill, anyLength),
 			HarnessKind: canonicalHarnessKind(rec.HarnessKind),
 			ObservedAt:  rec.ObservedAt,
 		})

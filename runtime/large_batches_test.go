@@ -157,6 +157,17 @@ func (q *largeQueue) call(id, tool string, n int) {
 	q.append(EventClassHarnessTool, fmt.Sprintf(`{"event_class":"harness_tool","harness_kind":"claude","session_id":"ks_secret","harness_session_id":"sess-1","tool_use_id":%q,"phase":"pre","tool":%q,%s"native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":%q}`, id, tool, cipher, at))
 }
 
+// wide queues a hook record that names this resource, with a ciphertext of n
+// characters.
+func (q *largeQueue) wide(id, resource string, n int) {
+	q.t.Helper()
+	cipher := ""
+	if n > 0 {
+		cipher = `"args_ciphertext":"` + strings.Repeat("QUFB", n/4) + `",`
+	}
+	q.append(EventClassHarnessTool, fmt.Sprintf(`{"event_class":"harness_tool","harness_kind":"claude","tool_use_id":%q,"phase":"pre","tool":"Bash",%s"resources_touched":[%q],"native_decision":"allow","args_digest":"hmac-sha256:abc","observed_at":"2026-10-06T12:00:00Z"}`, id, cipher, resource))
+}
+
 // credentialRun queues a credential record whose ciphertext has n bytes.
 func (q *largeQueue) credentialRun(id, command string, n int) {
 	q.t.Helper()
@@ -276,13 +287,13 @@ func TestBodyOfExactlyTheLimit(t *testing.T) {
 	for _, over := range []int{0, 1} {
 		q := newLargeQueue(t)
 		q.call("a", "Bash", 400<<10)
-		q.call("b", "Bash", 0)
+		q.wide("b", "", 0)
 		q.run()
 		pad := catalogBodyLimit - q.catalog.bodySizes[0] + over
 		q = newLargeQueue(t)
 		q.call("a", "Bash", 400<<10)
 		// < is one byte in the queue and six in the encoded body.
-		q.call("b", "Bash"+strings.Repeat("<", pad/6)+strings.Repeat("x", pad%6), 0)
+		q.wide("b", strings.Repeat("<", pad/6)+strings.Repeat("x", pad%6), 0)
 		q.run()
 		q.wantArrived("a", "b")
 		if q.catalog.requests != 1+over || slices.Contains(q.catalog.statuses, http.StatusRequestEntityTooLarge) {
@@ -352,7 +363,7 @@ func TestRecordThatCannotBeSent(t *testing.T) {
 	q.call("a", "Bash", 100)
 	q.call("bad", "malformed", 100)
 	q.append(EventClassHarnessTool, `{"event_class":"harness_tool","harness_kind":"claude","tool_use_id":"cipher","phase":"pre","tool":"Bash","native_decision":"allow","args_digest":"hmac-sha256:abc","args_ciphertext":"not base64","observed_at":"2026-10-06T12:00:00Z"}`)
-	q.call("wide", strings.Repeat("x", 1100<<10), 100)
+	q.wide("wide", strings.Repeat("x", 1100<<10), 100)
 	q.append(EventClassHarnessTool, `{"event_class":"harness_tool","harness_kind":"other","tool_use_id":"unmapped"}`)
 	q.call("b", "Bash", 100)
 	q.run()

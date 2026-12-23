@@ -73,9 +73,11 @@ type harnessAuditRecord struct {
 	DigestKeyID      string   `json:"digest_key_id,omitempty"`
 	ArgsCiphertext   string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs  []string `json:"recipient_key_ids,omitempty"`
-	HarnessSessionID string   `json:"harness_session_id,omitempty"`
-	ToolUseID        string   `json:"tool_use_id,omitempty"`
-	ObservedAt       string   `json:"observed_at"`
+	// ArgsStatus is sent only to an args_status_v1 catalog.
+	ArgsStatus       string `json:"args_status,omitempty"`
+	HarnessSessionID string `json:"harness_session_id,omitempty"`
+	ToolUseID        string `json:"tool_use_id,omitempty"`
+	ObservedAt       string `json:"observed_at"`
 	// Caller metadata (HAI-527), the same columns the authorize path fills.
 	// caller_origin is never set: no hook input says interactive or
 	// automation, so it stays unknown.
@@ -120,6 +122,7 @@ type spoolHarnessToolRecord struct {
 	DigestKeyID      string   `json:"digest_key_id"`
 	ArgsCiphertext   string   `json:"args_ciphertext"`
 	RecipientKeyIDs  []string `json:"recipient_key_ids"`
+	ArgsStatus       string   `json:"args_status"`
 	HarnessSessionID string   `json:"harness_session_id"`
 	ToolUseID        string   `json:"tool_use_id"`
 	ObservedAt       string   `json:"observed_at"`
@@ -155,16 +158,17 @@ func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 		EventClass:       EventClassHarnessTool,
 		HarnessAgentID:   rec.HarnessID,
 		HarnessKind:      rec.HarnessKind,
-		Tool:             rec.Tool,
-		Skill:            rec.Skill,
+		Tool:             storableText(rec.Tool, maxToolNameChars),
+		Skill:            storableText(rec.Skill, anyLength),
 		Phase:            rec.Phase,
 		NativeDecision:   rec.NativeDecision,
 		ArgsDigest:       rec.ArgsDigest,
-		ResourcesTouched: rec.ResourcesTouched,
+		ResourcesTouched: storableTexts(rec.ResourcesTouched),
 		DigestKeyID:      rec.DigestKeyID,
 		ArgsCiphertext:   rec.ArgsCiphertext,
 		RecipientKeyIDs:  rec.RecipientKeyIDs,
-		HarnessSessionID: rec.HarnessSessionID,
+		ArgsStatus:       sendableArgsStatus(rec.ArgsStatus, rec.ArgsCiphertext),
+		HarnessSessionID: storableText(rec.HarnessSessionID, maxSessionIDChars),
 		ToolUseID:        rec.ToolUseID,
 		ObservedAt:       rec.ObservedAt,
 		CallerHarness:    canonicalHarnessKind(rec.HarnessKind),
@@ -184,6 +188,7 @@ type harnessAuditFlushClient struct {
 	requestMu   sync.Mutex
 	nextRequest time.Time
 	pause       time.Duration // between requests
+	features    FeatureSource // nil when not known
 }
 
 // NewHarnessAuditFlushClientFromConfig returns nil without a runtime token:
@@ -213,9 +218,10 @@ func (i *harnessAuditItem) encode() (err error) {
 	return err
 }
 
-// dropCiphertext leaves the ciphertext out. The recipient keys stay.
-func (i *harnessAuditItem) dropCiphertext() error {
-	i.rec.ArgsCiphertext = ""
+// dropCiphertext leaves the ciphertext out and sets status. The recipient keys
+// stay.
+func (i *harnessAuditItem) dropCiphertext(status string) error {
+	i.rec.ArgsCiphertext, i.rec.ArgsStatus = "", status
 	return i.encode()
 }
 
@@ -253,11 +259,18 @@ func harnessAuditFits(items []harnessAuditItem) int {
 func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (HarnessAuditFlushResult, error) {
 	var res HarnessAuditFlushResult
 	items := make([]harnessAuditItem, 0, len(records))
+	sendStatus, tooLargeStatus := c.sendsArgsStatus(), ""
+	if sendStatus {
+		tooLargeStatus = argsCiphertextTooLarge
+	}
 	for _, raw := range records {
 		rec, ok := harnessAuditRecordFrom(raw)
 		if !ok {
 			res.Unsent = append(res.Unsent, UnsentRecord{Reason: quarantineMalformed, Record: raw})
 			continue
+		}
+		if !sendStatus {
+			rec.ArgsStatus = ""
 		}
 		item := harnessAuditItem{raw: raw, rec: rec}
 		if err := item.encode(); err != nil {
@@ -265,7 +278,11 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		}
 		_, badCiphertext := base64.StdEncoding.DecodeString(rec.ArgsCiphertext)
 		if badCiphertext != nil || harnessAuditFits([]harnessAuditItem{item}) == 0 && rec.ArgsCiphertext != "" {
-			if err := item.dropCiphertext(); err != nil {
+			status := tooLargeStatus
+			if badCiphertext != nil {
+				status = ""
+			}
+			if err := item.dropCiphertext(status); err != nil {
 				return res, fmt.Errorf("marshal harness_tool audit flush: %w", err)
 			}
 			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentCiphertext, Record: raw})
@@ -277,7 +294,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		items = append(items, item)
 	}
 
-	send := func(items []harnessAuditItem) error {
+	post := func(items []harnessAuditItem) error {
 		n, canonical, err := c.flushChunk(ctx, harnessAuditBody(items))
 		if err == nil {
 			res.Upserted += n
@@ -285,10 +302,11 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		}
 		return err
 	}
+	send := func(items []harnessAuditItem) error { return sendWithoutRefusedStatus(items, post) }
 	alone := func(item harnessAuditItem, answer string) error {
 		reason := unsentTooLarge
 		if item.rec.ArgsCiphertext != "" {
-			if err := item.dropCiphertext(); err != nil {
+			if err := item.dropCiphertext(tooLargeStatus); err != nil {
 				return fmt.Errorf("marshal harness_tool audit flush: %w", err)
 			}
 			if err := send([]harnessAuditItem{item}); err == nil {
