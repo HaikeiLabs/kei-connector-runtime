@@ -39,9 +39,13 @@ type fileSession struct {
 }
 
 // MaxSessions is the most sessions a persisted Resolver keeps. Every write
-// first drops the ones above it: process ID sessions, then those unused the
-// longest.
+// first drops the ones unused the longest above it.
 const MaxSessions = 5000
+
+// maxPIDSessions is the most process ID sessions kept, beside MaxSessions. They
+// live in memory only; 100 is more harness processes than one machine is
+// likely to run at once.
+const maxPIDSessions = 100
 
 // Trim counts what Open dropped from the file, and what it kept.
 type Trim struct{ Expired, OverLimit, Kept int }
@@ -274,28 +278,32 @@ func (e *entry) capLastUsed(now time.Time) {
 	}
 }
 
-// prune drops expired sessions, then sessions above MaxSessions, and every key
-// pointing at a dropped one. Process ID sessions go first, because they are
-// never saved; then those unused the longest.
+// prune drops expired sessions, then those unused the longest above
+// MaxSessions, and every key pointing at a dropped one. Process ID sessions
+// are never saved, so they have their own limit, maxPIDSessions.
 func (r *Resolver) prune(now time.Time) {
+	pids := 0
 	for id, e := range r.sessions {
 		e.capLastUsed(now)
 		if r.expired(e, now) {
 			delete(r.sessions, id)
+		} else if e.session.Source == SourcePIDFallback {
+			pids++
 		}
 	}
-	if over := len(r.sessions) - MaxSessions; over > 0 {
-		entries := slices.SortedFunc(maps.Values(r.sessions), func(a, b *entry) int {
-			if aPID := a.session.Source == SourcePIDFallback; aPID != (b.session.Source == SourcePIDFallback) {
-				if aPID {
-					return -1
-				}
-				return 1
-			}
-			return cmp.Compare(a.used, b.used)
+	if saved := len(r.sessions) - pids; saved > MaxSessions || pids > maxPIDSessions {
+		newestFirst := slices.SortedFunc(maps.Values(r.sessions), func(a, b *entry) int {
+			return cmp.Compare(b.used, a.used)
 		})
-		for _, e := range entries[:over] {
-			delete(r.sessions, e.session.TraceSessionID)
+		saved, pids = 0, 0
+		for _, e := range newestFirst {
+			kept, limit := &saved, MaxSessions
+			if e.session.Source == SourcePIDFallback {
+				kept, limit = &pids, maxPIDSessions
+			}
+			if *kept++; *kept > limit {
+				delete(r.sessions, e.session.TraceSessionID)
+			}
 		}
 	}
 	for k, id := range r.harness {

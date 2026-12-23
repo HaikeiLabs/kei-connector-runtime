@@ -137,9 +137,9 @@ func TestLimitWhenTheClockIsSetBack(t *testing.T) {
 	}
 }
 
-// TestLimitDropsProcessIDSessionsFirst: they are never saved, so they must not
-// push saved conversations out, even when those are older.
-func TestLimitDropsProcessIDSessionsFirst(t *testing.T) {
+// TestProcessIDSessionsHaveTheirOwnLimit: they are never saved, so they must
+// not push saved conversations out, even when those are older.
+func TestProcessIDSessionsHaveTheirOwnLimit(t *testing.T) {
 	dir, c := t.TempDir(), newClock()
 	r := mustOpen(t, dir, c)
 	for i := range 100 {
@@ -147,15 +147,48 @@ func TestLimitDropsProcessIDSessionsFirst(t *testing.T) {
 	}
 	c.set(c.now().Add(time.Hour))
 	for i := range MaxSessions {
-		mustResolve(t, r, Request{HarnessKind: "codex", HarnessSessionID: fmt.Sprint(i + 1), PIDFallback: true})
+		mustResolve(t, r, pidReq(i+1))
 	}
 	mustClose(t, r)
 	if got := len(readSessions(t, dir)); got != 100 {
 		t.Errorf("file holds %d conversations, want 100", got)
 	}
-	if len(r.sessions) != MaxSessions {
-		t.Errorf("memory holds %d sessions, want %d", len(r.sessions), MaxSessions)
+	if got := len(r.sessions) - 100; got != maxPIDSessions {
+		t.Errorf("memory holds %d process ID sessions, want %d", got, maxPIDSessions)
 	}
+	if _, ok := r.harness[harnessKey{kind: "codex", native: fmt.Sprint(MaxSessions)}]; !ok {
+		t.Error("the newest process ID session was dropped")
+	}
+}
+
+// TestProcessIDSessionInUseIsKept: a write between the records of a process ID
+// session must not drop it when the map is full of saved conversations.
+func TestProcessIDSessionInUseIsKept(t *testing.T) {
+	dir, c := t.TempDir(), newClock()
+	start := c.now()
+	writeSessions(t, dir, MaxSessions, func(int) time.Time { return start })
+	r := mustOpen(t, dir, c)
+	first := mustResolve(t, r, pidReq(77))
+	for i := range 10 {
+		c.set(c.now().Add(time.Second))
+		s := mustResolve(t, r, pidReq(77))
+		if s.TraceSessionID != first.TraceSessionID {
+			t.Fatalf("record %d: the session in use changed its ID", i)
+		}
+		if err := r.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.RunID(s.TraceSessionID, RootRun); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+	if got := len(readSessions(t, dir)); got != MaxSessions {
+		t.Errorf("file holds %d conversations, want %d", got, MaxSessions)
+	}
+}
+
+func pidReq(pid int) Request {
+	return Request{HarnessKind: "codex", HarnessSessionID: fmt.Sprint(pid), PIDFallback: true}
 }
 
 // TestOpenTrimIgnoresFileOrder: sessions are not sorted in the file, so the
