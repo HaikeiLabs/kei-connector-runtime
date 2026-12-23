@@ -127,9 +127,15 @@ func nativeClassification(harness string, value any) (role, kind, toolName, tool
 		toolUseID = firstNonEmpty(stringField(payload, "call_id"), stringField(payload, "tool_use_id"))
 	case "pi":
 		message, _ := root["message"].(map[string]any)
-		role = normalizedRole(stringField(message, "role"))
+		messageRole := stringField(message, "role")
+		role = normalizedRole(messageRole)
 		if role == "human" || role == "agent" || role == "system" {
 			kind = "message"
+		}
+		if messageRole == "toolResult" {
+			role, kind = "tool", "tool_result"
+			toolName = stringField(message, "toolName")
+			toolUseID = stringField(message, "toolCallId")
 		}
 		content, _ := message["content"].([]any)
 		for _, item := range content {

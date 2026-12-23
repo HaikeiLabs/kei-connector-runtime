@@ -22,7 +22,7 @@ func TestPiSourceReadsReportedSessionFileFixture(t *testing.T) {
 		t.Fatalf("Pi source harness = %q", source.Harness())
 	}
 	batch, err := source.Read(context.Background(), SourceCursor{})
-	if err != nil || len(batch.Records) != 3 {
+	if err != nil || len(batch.Records) != 4 {
 		t.Fatalf("Pi fixture read = %d records, %v", len(batch.Records), err)
 	}
 	if batch.SourceID == "" || batch.Cursor.Offset == 0 || batch.Cursor.FileIdentity == "" {
@@ -38,6 +38,17 @@ func TestPiSourceReadsReportedSessionFileFixture(t *testing.T) {
 	}
 	if record.ObservedAt == nil || *record.ObservedAt != "2026-12-23T10:00:01.000Z" {
 		t.Fatalf("Pi observed_at = %v", record.ObservedAt)
+	}
+	call, include, err := (HarnessNormalizer{}).Normalize("pi", batch.SourceID, 2, batch.Records[2], NormalizeContext{Trace: trace})
+	if err != nil || !include || call.Role != "agent" || call.Kind != "tool_call" || call.ToolName != "read_file" || call.ToolUseID != "tool-call-1" {
+		t.Fatalf("Pi fixture tool call = %+v, include=%t, err=%v", call, include, err)
+	}
+	result, include, err := (HarnessNormalizer{}).Normalize("pi", batch.SourceID, 3, batch.Records[3], NormalizeContext{Trace: trace})
+	if err != nil || !include || result.Role != "tool" || result.Kind != "tool_result" || result.ToolName != "read_file" || result.ToolUseID != call.ToolUseID {
+		t.Fatalf("Pi fixture tool result = %+v, include=%t, err=%v", result, include, err)
+	}
+	if !strings.Contains(string(result.Native), "Project overview and setup instructions.") {
+		t.Fatalf("Pi tool-result content was not retained: %s", result.Native)
 	}
 }
 
