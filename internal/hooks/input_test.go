@@ -81,9 +81,11 @@ func TestEveryCallLeavesARecord(t *testing.T) {
 		noID     bool
 	}{
 		{name: "plain", input: call(args, ""), tool: "Write", digestOf: canonical},
+		{name: "number beyond float64", input: call(`{"n":1e309}`, ""), tool: "Write", digestOf: `{"n":1e+309}`},
+		{name: "duplicate key, first beyond float64", input: call(`{"n":1e309,"n":1}`, ""), tool: "Write", digestOf: `{"n":1}`},
+		{name: "exponent over the limit", input: call(`{"b":1, "a":1e`+strings.Repeat("9", 101)+`}`, ""), tool: "Write", digestOf: `{"b":1, "a":1e` + strings.Repeat("9", 101) + `}`},
+		{name: "not UTF-8", input: call("{\"b\":1, \"a\":\"\x80\"}", ""), tool: "Write", digestOf: "{\"b\":1, \"a\":\"\x80\"}"},
 		// Arguments that are not readable JSON.
-		{name: "number out of range", input: call(`{"n":1e309}`, ""), status: "input_unreadable", tool: "Write", digestOf: `{"n":1e309}`},
-		{name: "duplicate key, first out of range", input: call(`{"n":1e309,"n":1}`, ""), status: "input_unreadable", tool: "Write", digestOf: `{"n":1e309,"n":1}`},
 		{name: "nested too deeply", input: call(deep, ""), status: "input_unreadable", tool: "Write", digestOf: deep},
 		{name: "NaN", input: call(`{"n":NaN}`, ""), status: "input_unreadable", tool: "Write", digestOf: `{"n":NaN}`},
 		{name: "NaN alone", input: call(`NaN`, ""), status: "input_unreadable", tool: "Write", digestOf: `NaN`},
@@ -316,9 +318,9 @@ func TestLostCallOfAnotherSession(t *testing.T) {
 // The closing record of a call says the same about its arguments as the first.
 func TestClosingRecordKeepsTheMark(t *testing.T) {
 	dir := t.TempDir()
-	runHook(t, dir, "claude", strings.NewReader(callInput("claude", "pre", `{"n":1e309}`, "")))
+	runHook(t, dir, "claude", strings.NewReader(callInput("claude", "pre", `{"n":NaN}`, "")))
 	records := runHook(t, dir, "claude", strings.NewReader(`{"session_id":"s-1","hook_event_name":"Stop"}`))
-	if len(records) != 1 || records[0].ArgsStatus != "input_unreadable" || records[0].ArgsDigest != plainDigest(`{"n":1e309}`) {
+	if len(records) != 1 || records[0].ArgsStatus != "input_unreadable" || records[0].ArgsDigest != plainDigest(`{"n":NaN}`) {
 		t.Fatalf("records %+v, want one with the mark and digest of the call", records)
 	}
 }
@@ -344,8 +346,8 @@ func TestLargeCiphertextIsNotKeptWithTheOpenCall(t *testing.T) {
 // to it, because both carry the same argument bytes.
 func TestPermissionRequestMatchesUnreadableArguments(t *testing.T) {
 	dir := t.TempDir()
-	runHook(t, dir, "claude", strings.NewReader(callInput("claude", "pre", `{"n":1e309}`, "")))
-	records := runHook(t, dir, "claude", strings.NewReader(`{"session_id":"s-1","hook_event_name":"PermissionRequest","tool_name":"Write","tool_input":{"n":1e309}}`))
+	runHook(t, dir, "claude", strings.NewReader(callInput("claude", "pre", `{"n":NaN}`, "")))
+	records := runHook(t, dir, "claude", strings.NewReader(`{"session_id":"s-1","hook_event_name":"PermissionRequest","tool_name":"Write","tool_input":{"n":NaN}}`))
 	if len(records) != 1 || records[0].NativeDecision != "ask" || records[0].ToolUseID != "tu-1" {
 		t.Fatalf("records %+v, want the ask of tu-1", records)
 	}
