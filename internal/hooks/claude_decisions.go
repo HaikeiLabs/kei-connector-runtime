@@ -411,6 +411,9 @@ type claudeEventContext struct {
 	sessionSource    string
 	agentID          string
 	agentType        string
+	// spawnedBy is the harness that launched this one (eng spec
+	// spawned-harness-subagent §3), already validated; nil means none.
+	spawnedBy        *spawnedByField
 	tool             string
 	argv0            string
 	skill            string
@@ -460,6 +463,7 @@ func writeEventResult(ctx claudeEventContext, phase, nativeDecision string, tool
 		SessionSource:     ctx.sessionSource,
 		AgentID:           ctx.agentID,
 		AgentType:         ctx.agentType,
+		SpawnedBy:         ctx.spawnedBy,
 		ToolUseID:         toolUseID,
 		Phase:             phase,
 		Tool:              ctx.tool,

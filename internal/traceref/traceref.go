@@ -20,6 +20,10 @@ const (
 	LinkageHook Linkage = "hook"
 	// LinkageSDK: the parent came from the SDK (Agentware Delegate).
 	LinkageSDK Linkage = "sdk"
+	// LinkageSpawned: every record of a harness another harness launched,
+	// the parent being the launching run. The parent run must also be the
+	// launching harness's own installation, checked by the daemon.
+	LinkageSpawned Linkage = "spawned"
 	// LinkageUnknown: the harness cannot say whether a parent exists.
 	LinkageUnknown Linkage = "unknown"
 )
@@ -37,7 +41,13 @@ type TraceRef struct {
 	TraceSessionID   uuid.UUID  `json:"trace_session_id"`
 	AgentRunID       uuid.UUID  `json:"agent_run_id"`
 	ParentAgentRunID *uuid.UUID `json:"parent_agent_run_id,omitempty"`
-	Linkage          Linkage    `json:"linkage"`
+	// SpawnedByAgentRunID is the run of the harness that launched this
+	// harness, on every record of a spawned harness, its own subagents
+	// included. Linkage alone is not enough: a subagent inside a spawned
+	// harness has linkage hook. A catalog accepts it only with contract
+	// feature spawned_runs_v1.
+	SpawnedByAgentRunID *uuid.UUID `json:"spawned_by_agent_run_id,omitempty"`
+	Linkage             Linkage    `json:"linkage"`
 	// NativeAgentID and AgentType are the harness's own subagent fields. A
 	// catalog accepts them only with contract feature subagent_fields_v1.
 	NativeAgentID string `json:"native_agent_id,omitempty"`
@@ -61,14 +71,19 @@ func (t TraceRef) Validate() error {
 			return err
 		}
 	}
+	if t.SpawnedByAgentRunID != nil {
+		if err := checkV7("spawned_by_agent_run_id", *t.SpawnedByAgentRunID); err != nil {
+			return err
+		}
+	}
 	if len(t.NativeAgentID) > MaxNativeAgentID || len(t.AgentType) > MaxAgentType {
 		return fmt.Errorf("traceref: native_agent_id or agent_type is longer than %d or %d bytes", MaxNativeAgentID, MaxAgentType)
 	}
 	switch t.Linkage {
-	case LinkageNone, LinkageHook, LinkageSDK, LinkageUnknown:
+	case LinkageNone, LinkageHook, LinkageSDK, LinkageSpawned, LinkageUnknown:
 		return nil
 	default:
-		return fmt.Errorf("traceref: linkage %q is not none, hook, sdk or unknown", t.Linkage)
+		return fmt.Errorf("traceref: linkage %q is not none, hook, sdk, spawned or unknown", t.Linkage)
 	}
 }
 

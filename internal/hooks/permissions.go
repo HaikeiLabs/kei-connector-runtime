@@ -17,7 +17,9 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/shellword"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
+	"github.com/google/uuid"
 )
 
 type permissionEvent struct {
@@ -37,24 +39,61 @@ type permissionEvent struct {
 	// AgentID and AgentType name the Claude Code subagent that made the call
 	// (empty for the main agent). The daemon's collector turns them into a
 	// child run (ADR-054 §3); the flush mappers never forward them as is.
-	AgentID          string   `json:"agent_id,omitempty"`
-	AgentType        string   `json:"agent_type,omitempty"`
-	ToolUseID        string   `json:"tool_use_id,omitempty"`
-	Phase            string   `json:"phase"`
-	Tool             string   `json:"tool"`
-	Skill            string   `json:"skill,omitempty"`
-	ArgsDigest       string   `json:"args_digest"`
-	DigestKeyID      string   `json:"digest_key_id,omitempty"`
-	ArgsCiphertext   string   `json:"args_ciphertext,omitempty"`
-	RecipientKeyIDs  []string `json:"recipient_key_ids,omitempty"`
-	NativeDecision   string   `json:"native_decision"`
-	Argv0            string   `json:"argv0,omitempty"`
-	ResourcesTouched []string `json:"resources_touched,omitempty"`
-	Failed           bool     `json:"failed,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	AgentType string `json:"agent_type,omitempty"`
+	// SpawnedBy is the harness that launched this harness, from the three
+	// KEI_PARENT variables (eng spec spawned-harness-subagent §3); a partial
+	// or malformed set is ignored (§7). Spool-only: the flush mappers never
+	// forward it as is — the collector turns it into the spawned linkage.
+	SpawnedBy        *spawnedByField `json:"spawned_by,omitempty"`
+	ToolUseID        string          `json:"tool_use_id,omitempty"`
+	Phase            string          `json:"phase"`
+	Tool             string          `json:"tool"`
+	Skill            string          `json:"skill,omitempty"`
+	ArgsDigest       string          `json:"args_digest"`
+	DigestKeyID      string          `json:"digest_key_id,omitempty"`
+	ArgsCiphertext   string          `json:"args_ciphertext,omitempty"`
+	RecipientKeyIDs  []string        `json:"recipient_key_ids,omitempty"`
+	NativeDecision   string          `json:"native_decision"`
+	Argv0            string          `json:"argv0,omitempty"`
+	ResourcesTouched []string        `json:"resources_touched,omitempty"`
+	Failed           bool            `json:"failed,omitempty"`
 	// Result is how the call ended, on a post record whose callback says
 	// so (postResult). The flush mappers never forward it as is.
 	Result     *postResult `json:"result,omitempty"`
 	ObservedAt time.Time   `json:"observed_at"`
+}
+
+// spawnedByField is the spawned_by spool field: the three KEI_PARENT
+// values, verbatim from the environment or the flags.
+type spawnedByField struct {
+	InstallationID string `json:"installation_id"`
+	TraceSessionID string `json:"trace_session_id"`
+	AgentRunID     string `json:"agent_run_id"`
+}
+
+// spawnedByFrom accepts the three parent variables, from the flags or the
+// environment. All three must be present and well formed (§7): the
+// installation in the lowercase hyphenated UUID form, the trace session and
+// the run as UUIDv7. Anything else is ignored, so a spawned_by field only
+// appears when the daemon can trust the parent.
+func spawnedByFrom(installation, traceSession, agentRun string) *spawnedByField {
+	if installation == "" || traceSession == "" || agentRun == "" {
+		return nil
+	}
+	inst, err := uuid.Parse(installation)
+	if err != nil || inst.String() != installation || (inst.Version() != 4 && inst.Version() != 7) {
+		return nil
+	}
+	session, err := traceref.ParseID(traceSession)
+	if err != nil || session.String() != traceSession {
+		return nil
+	}
+	run, err := traceref.ParseID(agentRun)
+	if err != nil || run.String() != agentRun {
+		return nil
+	}
+	return &spawnedByField{InstallationID: installation, TraceSessionID: traceSession, AgentRunID: agentRun}
 }
 
 // pidFallbackSource is session_source for a session keyed by the parent pid
@@ -95,9 +134,16 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	flags.SetOutput(io.Discard)
 	harnessID := flags.String("harness", "", "registered harness id")
 	sessionID := flags.String("session", session.IDFromEnv(), "kei-proxy daemon session id (default $KEI_SESSION_ID)")
+	parentInstallation := flags.String("parent-installation", os.Getenv("KEI_PARENT_INSTALLATION_ID"),
+		"installation of the harness that launched this one (default $KEI_PARENT_INSTALLATION_ID)")
+	parentTraceSession := flags.String("parent-trace-session", os.Getenv("KEI_PARENT_TRACE_SESSION_ID"),
+		"trace session of the harness that launched this one (default $KEI_PARENT_TRACE_SESSION_ID)")
+	parentAgentRun := flags.String("parent-agent-run", os.Getenv("KEI_PARENT_AGENT_RUN_ID"),
+		"run of the harness that launched this one (default $KEI_PARENT_AGENT_RUN_ID)")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return 0
 	}
+	spawnedBy := spawnedByFrom(*parentInstallation, *parentTraceSession, *parentAgentRun)
 	in, err := ReadInput(stdin)
 	if err != nil {
 		return 0
@@ -149,6 +195,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 	if kind == "claude" && in.EventName != "" {
 		ctx := newClaudeEventContext(in, kind, harnessID, sessionID, tool, argv0, skill, registered, argsDigest, digestKeyID, argsCiphertext, recipientKeyIDs)
 		ctx.sessionSource = sessionSource
+		ctx.spawnedBy = spawnedBy
 		return handleClaudeEvent(in, ctx, stdout, cfg)
 	}
 	if in.ToolName == "" {
@@ -156,7 +203,7 @@ func ReportPermissions(args []string, stdin io.Reader, stdout io.Writer, cfg Con
 		return 0
 	}
 	resources := harnessResources(tool, argv0, in.CWD)
-	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
+	event := permissionEvent{Schema: "kei.harness-tool-event/v1", EventClass: "harness_tool", HarnessID: *harnessID, HarnessKind: kind, HarnessRegistered: registered, HarnessSessionID: in.SessionID, SessionID: *sessionID, SessionSource: sessionSource, AgentID: in.AgentID, AgentType: in.AgentType, SpawnedBy: spawnedBy, ToolUseID: in.ToolUseID, Phase: phase, Tool: tool, Skill: skill, ArgsDigest: argsDigest, DigestKeyID: digestKeyID, ArgsCiphertext: argsCiphertext, RecipientKeyIDs: recipientKeyIDs, NativeDecision: decision, Argv0: argv0, ResourcesTouched: resources, ObservedAt: time.Now().UTC()}
 	if kind == "codex" && phase == "post" {
 		// Codex fires PostToolUse only after a successful call.
 		event.Result = &postResult{DurationMs: validDuration(in.DurationMs)}

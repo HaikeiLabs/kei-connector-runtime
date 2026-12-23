@@ -3,9 +3,12 @@ package runtime
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
+	"sync"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	"github.com/google/uuid"
 )
 
 // TraceStamper stamps "trace" (a TraceRef) and "session_ref" on decision and
@@ -20,13 +23,35 @@ import (
 type TraceStamper struct {
 	sessions *sessionid.Resolver
 	features FeatureSource
+	// installation reports this kei-proxy's installation ID, or "" while it
+	// is not known yet. A spawned harness joins its parent only when the
+	// parent's installation is this one; nil is the same as "".
+	installation func() string
+	// warnedInstallations remembers the spawned parents already logged, so
+	// a rejected parent is logged once per parent installation (§6).
+	warnMu              sync.Mutex
+	warnedInstallations map[string]bool
+}
+
+// TraceStamperOption configures a TraceStamper at construction.
+type TraceStamperOption func(*TraceStamper)
+
+// WithInstallationSource sets how the stamper learns this kei-proxy's
+// installation ID. Without it, or before the ID is known, a spawned record
+// stamps as it did before spawned runs existed.
+func WithInstallationSource(fn func() string) TraceStamperOption {
+	return func(s *TraceStamper) { s.installation = fn }
 }
 
 // NewTraceStamper returns a stamper that resolves sessions with sessions and
 // reads the catalog's contract features from features. A nil sessions
 // resolver disables stamping.
-func NewTraceStamper(sessions *sessionid.Resolver, features FeatureSource) *TraceStamper {
-	return &TraceStamper{sessions: sessions, features: features}
+func NewTraceStamper(sessions *sessionid.Resolver, features FeatureSource, opts ...TraceStamperOption) *TraceStamper {
+	s := &TraceStamper{sessions: sessions, features: features}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // EnableTraceStamping makes c stamp trace on the records it ships. Only the
@@ -125,6 +150,56 @@ type spoolHarnessSession struct {
 	// call; empty for the main agent.
 	AgentID   string `json:"agent_id"`
 	AgentType string `json:"agent_type"`
+	// SpawnedBy is the harness that launched this harness (eng spec
+	// spawned-harness-subagent §3), spooled by the hook from the KEI_PARENT
+	// variables. Spool-only: the flush mapper never forwards it as itself.
+	SpawnedBy *spoolSpawnedBy `json:"spawned_by"`
+}
+
+// spoolSpawnedBy is the spawned_by spool field: the three KEI_PARENT values,
+// verbatim from the environment or the flags.
+type spoolSpawnedBy struct {
+	InstallationID string `json:"installation_id"`
+	TraceSessionID string `json:"trace_session_id"`
+	AgentRunID     string `json:"agent_run_id"`
+}
+
+// spawnedParent is the accepted parent of a spawned harness: all three IDs
+// present and well formed (§7). An installation ID keeps its own format (a
+// canonical lowercase UUID); the trace session and run follow the §1 wire
+// rule for UUIDv7.
+type spawnedParent struct {
+	InstallationID uuid.UUID
+	TraceSessionID uuid.UUID
+	AgentRunID     uuid.UUID
+}
+
+// spawnedParentOf parses the spool field. ok is false when the record
+// carries none, or a partial or malformed set, which is ignored (§7).
+func spawnedParentOf(by *spoolSpawnedBy) (spawnedParent, bool) {
+	if by == nil {
+		return spawnedParent{}, false
+	}
+	installation, err := uuid.Parse(by.InstallationID)
+	if err != nil || installation.String() != by.InstallationID {
+		return spawnedParent{}, false
+	}
+	session, err := traceref.ParseID(by.TraceSessionID)
+	if err != nil {
+		return spawnedParent{}, false
+	}
+	run, err := traceref.ParseID(by.AgentRunID)
+	if err != nil {
+		return spawnedParent{}, false
+	}
+	return spawnedParent{InstallationID: installation, TraceSessionID: session, AgentRunID: run}, true
+}
+
+// spawnedRunKey is the run key of a spawned harness's root run, the same key
+// the catalog keeps (eng spec spawned-harness-subagent §5): the parent run,
+// the harness kind and the hashed session reference.
+func spawnedRunKey(parentAgentRunID uuid.UUID, harnessKind, sessionRef string) string {
+	return "spawned:" + parentAgentRunID.String() + ":" + harnessKind + ":" + sessionRef
 }
 
 var (
@@ -141,20 +216,27 @@ func (s *TraceStamper) stampHarness(raw json.RawMessage, active bool) json.RawMe
 	if active {
 		var sess spoolHarnessSession
 		if json.Unmarshal(raw, &sess) == nil {
-			linkage, sub := traceref.LinkageUnknown, subagentRun{}
-			if sess.HarnessKind == "claude" {
-				// Claude Code names the subagent on every hook input inside
-				// one (agent_id, agent_type); without them the record is the
-				// main agent's, the root run.
-				linkage = traceref.LinkageNone
-				sub = subagentRun{NativeAgentID: sess.AgentID, AgentType: sess.AgentType}
+			if by, ok := spawnedParentOf(sess.SpawnedBy); ok && s.spawnedActive() && s.ownInstallationAccepts(by.InstallationID) {
+				// A spawned harness: its records join their parent's trace
+				// session (§6). The resolver is not asked to resolve any
+				// key, so an inherited KEI_SESSION_ID never moves (§11).
+				tr, sessionRef = s.stampSpawned(sess, by)
+			} else {
+				linkage, sub := traceref.LinkageUnknown, subagentRun{}
+				if sess.HarnessKind == "claude" {
+					// Claude Code names the subagent on every hook input inside
+					// one (agent_id, agent_type); without them the record is the
+					// main agent's, the root run.
+					linkage = traceref.LinkageNone
+					sub = subagentRun{NativeAgentID: sess.AgentID, AgentType: sess.AgentType}
+				}
+				tr, sessionRef, _ = s.stamp(sessionid.Request{
+					HarnessKind:      sess.HarnessKind,
+					HarnessSessionID: sess.HarnessSessionID,
+					KSToken:          sess.SessionID,
+					PIDFallback:      sess.SessionSource == sessionid.SourcePIDFallback,
+				}, linkage, sub)
 			}
-			tr, sessionRef, _ = s.stamp(sessionid.Request{
-				HarnessKind:      sess.HarnessKind,
-				HarnessSessionID: sess.HarnessSessionID,
-				KSToken:          sess.SessionID,
-				PIDFallback:      sess.SessionSource == sessionid.SourcePIDFallback,
-			}, linkage, sub)
 		}
 	}
 	hasKeys := bytes.Contains(raw, traceKey) || bytes.Contains(raw, sessionRefKey)
@@ -183,6 +265,87 @@ func (s *TraceStamper) stampHarness(raw json.RawMessage, active bool) json.RawMe
 		return raw
 	}
 	return out
+}
+
+// spawnedActive reports whether the catalog accepts the spawned fields at
+// all: they need their own contract feature, on top of trace_ref_v1.
+func (s *TraceStamper) spawnedActive() bool {
+	return s.features != nil && s.features.Has(FeatureSpawnedRunsV1)
+}
+
+// ownInstallationAccepts reports whether a spawned harness's parent ran on
+// this installation (§6). A parent from another installation, or an own
+// installation not known yet, is ignored; the first rejection per parent
+// installation is logged.
+func (s *TraceStamper) ownInstallationAccepts(parent uuid.UUID) bool {
+	own := ""
+	if s.installation != nil {
+		own = s.installation()
+	}
+	if ownID, err := uuid.Parse(own); err == nil && ownID == parent {
+		return true
+	}
+	reason := "other installation"
+	if own == "" {
+		reason = "own installation not known yet"
+	}
+	s.warnMu.Lock()
+	if s.warnedInstallations == nil {
+		s.warnedInstallations = make(map[string]bool)
+	}
+	logged := s.warnedInstallations[parent.String()]
+	s.warnedInstallations[parent.String()] = true
+	s.warnMu.Unlock()
+	if !logged {
+		slog.Warn("trace stamping ignored a spawned harness's parent", "reason", reason,
+			"parent_installation", parent.String())
+	}
+	return false
+}
+
+// stampSpawned stamps a record of a spawned harness: it joins its parent's
+// trace session (§6) at a run keyed by the parent run, the harness kind and
+// the hashed session reference (§5) — the same key for the harness's root
+// records and its decisions, so both reach one run. A subagent record keeps
+// the hook linkage, keyed by its native ID in the parent session's map, its
+// parent the child's root run (§8).
+func (s *TraceStamper) stampSpawned(sess spoolHarnessSession, by spawnedParent) (*traceref.TraceRef, string) {
+	kind := canonicalHarnessKind(sess.HarnessKind)
+	key := spawnedRunKey(by.AgentRunID, kind, hookCallerSessionRef(sess.HarnessSessionID))
+	root, err := s.sessions.SpawnedRunID(by.TraceSessionID, key)
+	if err != nil {
+		return nil, ""
+	}
+	r := traceref.TraceRef{
+		TraceSessionID:      by.TraceSessionID,
+		AgentRunID:          root,
+		ParentAgentRunID:    &by.AgentRunID,
+		Linkage:             traceref.LinkageSpawned,
+		SpawnedByAgentRunID: &by.AgentRunID,
+	}
+	if sess.AgentID != "" && sess.AgentID != sessionid.RootRun {
+		sub, err := s.sessions.SpawnedRunID(by.TraceSessionID, sess.AgentID)
+		if err != nil {
+			return nil, ""
+		}
+		childRoot := root // a copy, so root runs do not pay for the pointer
+		r.AgentRunID, r.ParentAgentRunID, r.Linkage = sub, &childRoot, traceref.LinkageHook
+		r.NativeAgentID, r.AgentType = sess.AgentID, sess.AgentType
+	}
+	if !s.features.Has(FeatureSubagentFieldsV1) {
+		r = r.WithoutSubagentFields()
+	}
+	if r.Validate() != nil {
+		// Over-long native fields are display-only: drop them, keep the run.
+		r = r.WithoutSubagentFields()
+		if r.Validate() != nil {
+			return nil, ""
+		}
+	}
+	if sess.SessionID != "" {
+		return &r, sessionid.KSRef(sess.SessionID)
+	}
+	return &r, ""
 }
 
 // appendTraceFields adds "trace" and "session_ref" to raw, a JSON object
