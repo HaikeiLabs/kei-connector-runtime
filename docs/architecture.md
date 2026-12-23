@@ -219,7 +219,8 @@ is not recorded. The spool is bounded:
   sealed into `<path>.<seq>` segments at a tenth of the cap.
 - **Overwrite oldest unsent.** When a decision would cross the cap, the oldest
   segments are deleted, sent or not, so the newest records are kept. The loss
-  is counted in `<path>.meta` and the collector logs a warning for it.
+  is counted in `<path>.meta` before they are deleted, and the collector logs a
+  warning for it. After a crash the count can be too high, never too low.
 - **Decisions reserved.** Decision and lifecycle records share the file,
   distinguished by `event_class` (absent means decision). A lifecycle record
   is refused and counted once the spool would reach 90% of the cap, so it can
@@ -230,7 +231,7 @@ is not recorded. The spool is bounded:
 Writers, rotation, eviction, and the collector's sealing of the active file
 are serialized by an `flock` on `<path>.lock`. The collector records its
 position as `{segment, lines_sent}` in `<path>.state`, deletes a segment once
-every line in it is acknowledged, and migrates the older `<path>.offset` line
+every line in it is acknowledged, never sees a segment number twice, and migrates the older `<path>.offset` line
 count on first run. Flushes stay idempotent: the catalog dedupes on `span_id`.
 
 ### One queue, one installation
@@ -388,6 +389,11 @@ is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
 | `too_large` | The record is too large even without ciphertext. It was not sent |
 | `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
 | `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
+| `unreadable` | The line is not JSON, for example because the disk was full while it was written. It was not sent, and `record` holds its text |
+
+Lines that are `unreadable`, or JSON but no audit record (`malformed`), are kept
+here whatever their class. A line that was cut short never damages the record
+after it.
 
 A `400` or `422` for a whole request never counts against a record: the catalog
 gives the same answer for one bad record and for a request it cannot read at
@@ -456,6 +462,7 @@ $ kei-proxy collector --drain
 | `set aside in this run`, `set aside earlier` | In `.unsent`, with the [reason](#records-that-cannot-be-sent), or in the queue of [another installation](#one-queue-one-installation). No run sends them |
 | `sent without their ciphertext` | These arrived. The full records are in `.unsent` |
 | `number of records left unknown` | The queue was not found or cannot be read. Check the path, the volume and the user |
+| `no queue here yet` | The directory is there, but nothing was ever recorded in it. If you expected records, check the path |
 
 | Exit code | Meaning |
 |---|---|
@@ -475,8 +482,8 @@ case $? in
 esac
 ```
 
-A state directory without a queue is an instance that recorded nothing yet, and
-counts as empty. A state directory that does not exist does not.
+A state directory without a queue is an instance that recorded nothing yet: the
+exit code is `0`. For a state directory that does not exist it is `1`.
 
 `--drain` deletes nothing that was not sent. If it is stopped or killed, run it
 again: it goes on where it was.

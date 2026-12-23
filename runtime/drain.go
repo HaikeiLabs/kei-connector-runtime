@@ -10,12 +10,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // QueueLeft says what Drain left of one audit queue.
 type QueueLeft struct {
 	Path string
+	// NoQueue is true when nothing was ever recorded at Path.
+	NoQueue bool
 	// Queued records still wait to be sent. Err says why.
 	Queued int64
 	Err    error
@@ -73,6 +76,7 @@ func (c *Collector) Drain(ctx context.Context, limit time.Duration) QueueLeft {
 	default:
 		left.Err = fmt.Errorf("time limit of %s: %w", limit, orUnfinished(cause))
 	}
+	left.NoQueue = !left.Unknown && neverUsed(c.jsonlPath)
 	left.NoCiphertext = left.SetAside[unsentCiphertext]
 	delete(left.SetAside, unsentCiphertext)
 	delete(earlier, unsentCiphertext)
@@ -87,6 +91,22 @@ func (c *Collector) Drain(ctx context.Context, limit time.Duration) QueueLeft {
 		}
 	}
 	return left
+}
+
+// neverUsed reports whether the queue at path has no file yet. Its lock and its
+// owner do not count: they are there before the first record.
+func neverUsed(path string) bool {
+	files, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	for _, f := range files {
+		suffix, ok := strings.CutPrefix(f.Name(), filepath.Base(path))
+		if ok && (suffix == "" || suffix[0] == '.') && suffix != ".lock" && suffix != ".owner" {
+			return false
+		}
+	}
+	return true
 }
 
 func orUnfinished(cause error) error {
@@ -238,7 +258,7 @@ func countUnsent(path string) (map[string]int64, error) {
 			Reason string `json:"reason"`
 		}
 		if json.Unmarshal(line, &kept) != nil || kept.Reason == "" {
-			kept.Reason = "unreadable" // cut short by a crash
+			kept.Reason = unsentUnreadable // cut short by a crash
 		}
 		counts[kept.Reason]++
 	}
