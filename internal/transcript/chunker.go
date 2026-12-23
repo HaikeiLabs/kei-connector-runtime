@@ -17,11 +17,13 @@ import (
 )
 
 const (
-	PipelineVersion = "chunker=1;redactor=3"
-	MaxChunkRecords = 2000
-	MaxChunkBytes   = 4 << 20
-	MaxRecordBytes  = 2 << 20
-	MaxBatchBytes   = MaxChunkBytes // Bound retained plaintext to one chunk's byte budget.
+	PipelineVersion     = "chunker=1;redactor=3"
+	MaxChunkRecords     = 2000
+	MaxBatchRecords     = 15_000
+	MaxChunkBytes       = 4 << 20
+	MaxRecordBytes      = 2 << 20
+	MaxRecordInputBytes = MaxRecordBytes / 4
+	MaxBatchBytes       = MaxChunkBytes
 )
 
 // Record is the stable C2 transcript envelope. ObservedAt must be nil when the
@@ -62,13 +64,54 @@ type traceRef struct {
 
 func recordTrace(record Record) (traceRef, error) {
 	var trace traceRef
-	if !json.Valid(record.Trace) {
-		return trace, errors.New("transcript record has invalid trace")
+	decoder := json.NewDecoder(bytes.NewReader(record.Trace))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return trace, errors.New("transcript record has invalid trace object")
+	}
+	seen := make(map[string]bool, 2)
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return trace, errors.New("transcript record has invalid trace object")
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return trace, errors.New("transcript record has invalid trace object")
+		}
+		if key == "trace_session_id" || key == "agent_run_id" {
+			if seen[key] {
+				return trace, fmt.Errorf("transcript trace contains duplicate %s key", key)
+			}
+			seen[key] = true
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return trace, errors.New("transcript record has invalid trace object")
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return trace, errors.New("transcript record has invalid trace object")
 	}
 	if err := json.Unmarshal(record.Trace, &trace); err != nil || trace.AgentRunID == "" || trace.TraceSessionID == "" {
 		return trace, errors.New("transcript record requires trace_session_id and agent_run_id")
 	}
 	return trace, nil
+}
+
+// recordInputBound conservatively bounds json.Marshal(record) before creating
+// it: raw JSON is copied verbatim, while each byte of a Go string can expand
+// to six JSON bytes. The fixed allowance covers field names, punctuation, and
+// numeric fields. Callers must keep this estimate <= MaxRecordInputBytes.
+func recordInputBound(record Record) int {
+	bound := len(record.Trace) + len(record.Native) + 256
+	for _, value := range []string{record.SourceID, record.HarnessKind, record.Role, record.Kind, record.ToolName, record.ToolUseID} {
+		bound += 6 * len(value)
+	}
+	if record.ObservedAt != nil {
+		bound += 6 * len(*record.ObservedAt)
+	}
+	return bound
 }
 
 func redactRecord(record Record) (Record, error) {
@@ -79,6 +122,9 @@ func redactRecord(record Record) (Record, error) {
 	result := transcripts.RedactTranscript(encoded)
 	if result.RuntimeTokenLeak {
 		return Record{}, errors.New("transcript redaction detected a runtime-token leak")
+	}
+	if len(result.Content) > MaxRecordBytes {
+		return Record{}, errors.New("redacted transcript record exceeds 2 MiB")
 	}
 	var redacted Record
 	if err := json.Unmarshal(result.Content, &redacted); err != nil {
@@ -97,8 +143,13 @@ func ContentDigest(key []byte, keyID string, plaintext []byte) (string, error) {
 	return "hmac-sha256:" + keyID + ":" + hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-// ChunkRecords redacts every record before sizing, chunking, digesting, and
-// retaining it. A batch is bounded to one chunk's total byte budget.
+// ChunkRecords rejects inputs whose conservative pre-marshal JSON bound exceeds
+// MaxRecordInputBytes (512 KiB), then redacts and retains at most MaxBatchBytes
+// (4 MiB) of JSONL and MaxBatchRecords records. The field payload retained in
+// Records is no larger than its JSONL payload, so both payload copies total at
+// most 8 MiB, plus bounded record/slice headers (15,000 records). Per-record
+// marshal/redaction starts from at most 512 KiB of conservative encoded input;
+// redactor output is explicitly capped at MaxRecordBytes (2 MiB).
 func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chunk, error) {
 	if len(records) > 0 && (len(digestKey) == 0 || digestKeyID == "") {
 		return nil, errors.New("transcript digest key and key ID are required")
@@ -132,9 +183,21 @@ func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chu
 		pending, pendingBytes, pendingTrace, pendingSource = nil, 0, traceRef{}, ""
 		return nil
 	}
-	for _, rawRecord := range records {
+	for recordIndex, rawRecord := range records {
+		if recordIndex >= MaxBatchRecords {
+			return nil, fmt.Errorf("transcript batch exceeds %d-record bound", MaxBatchRecords)
+		}
 		if rawRecord.RecordSeq == 0 || !json.Valid(rawRecord.Native) {
 			return nil, errors.New("transcript record requires sequence and valid native JSON")
+		}
+		if !json.Valid(rawRecord.Trace) {
+			return nil, errors.New("transcript record has invalid trace")
+		}
+		if recordInputBound(rawRecord) > MaxRecordInputBytes {
+			return nil, fmt.Errorf("transcript record input exceeds %d-byte pre-marshal bound", MaxRecordInputBytes)
+		}
+		if _, err := recordTrace(rawRecord); err != nil {
+			return nil, err
 		}
 		record, err := redactRecord(rawRecord)
 		if err != nil {
@@ -215,11 +278,23 @@ func (s Sealer) Seal(chunks []Chunk, binding seal.Binding, recipients []seal.Rec
 	}
 	out := make([]SealedChunk, 0, len(chunks))
 	for i, chunk := range chunks {
-		if len(chunk.Records) == 0 || chunk.SourceID != binding.SourceID || chunk.TraceSessionID != binding.TraceSessionID {
+		if len(chunk.Records) == 0 || len(chunk.Records) > MaxChunkRecords || len(chunk.Plaintext) > MaxChunkBytes {
+			return nil, errors.New("transcript chunk exceeds configured record or byte bounds")
+		}
+		if chunk.SourceID != binding.SourceID || chunk.TraceSessionID != binding.TraceSessionID {
 			return nil, errors.New("transcript chunk source/session does not match sealing binding")
 		}
+		if chunk.FirstRecordSeq != chunk.Records[0].RecordSeq || chunk.LastRecordSeq != chunk.Records[len(chunk.Records)-1].RecordSeq {
+			return nil, errors.New("transcript chunk sequence range does not match its records")
+		}
 		verifiedPlaintext := make([]byte, 0, len(chunk.Plaintext))
-		for _, record := range chunk.Records {
+		for recordIndex, record := range chunk.Records {
+			if recordInputBound(record) > MaxRecordInputBytes {
+				return nil, errors.New("transcript record exceeds configured pre-marshal bound")
+			}
+			if record.RecordSeq == 0 || (recordIndex > 0 && record.RecordSeq <= chunk.Records[recordIndex-1].RecordSeq) {
+				return nil, errors.New("transcript chunk records are not in strictly increasing sequence order")
+			}
 			trace, err := recordTrace(record)
 			if err != nil || record.SourceID != binding.SourceID || trace.TraceSessionID != binding.TraceSessionID || trace.AgentRunID != chunk.AgentRunID {
 				return nil, errors.New("transcript record source/session/run does not match sealing binding")

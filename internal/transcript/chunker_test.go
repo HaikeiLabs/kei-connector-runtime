@@ -61,13 +61,48 @@ func TestChunkRecordsEnforcesRecordAndByteBoundaries(t *testing.T) {
 		t.Fatalf("record-limit chunks: %d / %d, tail=%v/%v", len(chunks), len(chunks[0].Records), chunks[0].Tail, chunks[1].Tail)
 	}
 
-	large := []Record{record(1, "run_1", nil, 1_100_000), record(2, "run_2", nil, 1_100_000)}
+	large := make([]Record, 8)
+	for i := range large {
+		large[i] = record(uint64(i+1), "run_1", nil, 500_000)
+	}
 	chunks, err = ChunkRecords(large, key, "dk_1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chunks) != 2 || len(chunks[0].Records) != 1 || len(chunks[0].Plaintext) > MaxChunkBytes {
-		t.Fatalf("run-bound chunks = %d", len(chunks))
+	if len(chunks) != 1 || len(chunks[0].Records) != 8 || len(chunks[0].Plaintext) > MaxChunkBytes {
+		t.Fatalf("byte-bound chunks = %d / %d", len(chunks), len(chunks[0].Records))
+	}
+}
+
+func TestChunkRecordsRejectsDuplicateTraceIdentityKeys(t *testing.T) {
+	for _, field := range []string{"trace_session_id", "agent_run_id"} {
+		t.Run(field, func(t *testing.T) {
+			r := record(1, "run_1", nil, 1)
+			r.Trace = json.RawMessage(fmt.Sprintf(`{"trace_session_id":"session_1","agent_run_id":"run_1",%q:"other"}`, field))
+			if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "duplicate "+field) {
+				t.Fatalf("duplicate %s err = %v", field, err)
+			}
+		})
+	}
+}
+
+func TestChunkRecordsEnforcesBatchRecordCountBound(t *testing.T) {
+	records := make([]Record, MaxBatchRecords+1)
+	for i := range records {
+		records[i] = record(uint64(i+1), "run_1", nil, 1)
+	}
+	if _, err := ChunkRecords(records, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "record bound") {
+		t.Fatalf("over-count batch err = %v", err)
+	}
+}
+
+func TestChunkRecordsRejectsBeforeMarshalingOversizedInput(t *testing.T) {
+	r := record(1, "run_1", nil, 1)
+	// Even though Native is valid JSON and under MaxRecordBytes, the conservative
+	// pre-marshal estimate rejects it before json.Marshal or the redactor runs.
+	r.Native = json.RawMessage(`{"text":"` + strings.Repeat("x", MaxRecordInputBytes) + `"}`)
+	if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "pre-marshal bound") {
+		t.Fatalf("oversized input err = %v", err)
 	}
 }
 
@@ -100,7 +135,10 @@ func TestChunkRecordsClosesAtSourceAndSessionChangesAndBoundsBatch(t *testing.T)
 		}
 	}
 
-	tooLarge := []Record{record(1, "run_1", nil, 1_100_000), record(2, "run_1", nil, 1_100_000), record(3, "run_1", nil, 1_100_000), record(4, "run_1", nil, 1_100_000)}
+	tooLarge := make([]Record, 9)
+	for i := range tooLarge {
+		tooLarge[i] = record(uint64(i+1), "run_1", nil, 500_000)
+	}
 	if _, err := ChunkRecords(tooLarge, key, "dk_1"); err == nil || !strings.Contains(err.Error(), "batch exceeds") {
 		t.Fatalf("over-budget batch err = %v", err)
 	}
@@ -181,6 +219,23 @@ func TestSealerNoRecipientsProducesNoOutputAndSigns(t *testing.T) {
 	mismatched[0].Plaintext = []byte(`{"source_id":"other_source"}`)
 	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil {
 		t.Fatal("sealer accepted plaintext that differs from the validated records")
+	}
+	mismatched[0] = chunks[0]
+	mismatched[0].FirstRecordSeq = 2
+	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil || !strings.Contains(err.Error(), "sequence range") {
+		t.Fatalf("sealer accepted mismatched first sequence: %v", err)
+	}
+	mismatched[0] = chunks[0]
+	mismatched[0].LastRecordSeq = 2
+	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil || !strings.Contains(err.Error(), "sequence range") {
+		t.Fatalf("sealer accepted mismatched last sequence: %v", err)
+	}
+	ordered, err := ChunkRecords([]Record{record(2, "run_1", nil, 1), record(1, "run_1", nil, 1)}, bytes.Repeat([]byte{0x42}, 32), "dk_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sealer.Seal(ordered, binding, []seal.RecipientPublicKey{parsed}); err == nil || !strings.Contains(err.Error(), "increasing sequence") {
+		t.Fatalf("sealer accepted out-of-order records: %v", err)
 	}
 }
 
