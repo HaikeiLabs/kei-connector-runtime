@@ -106,6 +106,20 @@ func TestChunkRecordsRejectsBeforeMarshalingOversizedInput(t *testing.T) {
 	}
 }
 
+func TestChunkRecordsPreMarshalBoundIncludesRawMessageHTMLEscaping(t *testing.T) {
+	r := record(1, "run_1", nil, 1)
+	// Raw '<', '>', and '&' occupy one byte each but json.Marshal encodes
+	// them as six-byte escape sequences. This fits the old raw-byte estimate
+	// but exceeds the encoded budget.
+	r.Native = json.RawMessage(`{"text":"` + strings.Repeat("<>&", MaxRecordInputBytes/6) + `"}`)
+	if len(r.Native) >= MaxRecordInputBytes {
+		t.Fatal("test input must remain under the pre-marshal budget before escaping")
+	}
+	if _, err := ChunkRecords([]Record{r}, bytes.Repeat([]byte{0x42}, 32), "dk_1"); err == nil || !strings.Contains(err.Error(), "pre-marshal bound") {
+		t.Fatalf("HTML-escaped oversized input err = %v", err)
+	}
+}
+
 func TestChunkRecordsRedactsBeforeChunking(t *testing.T) {
 	input := []Record{record(1, "run_1", nil, 1)}
 	input[0].Native = json.RawMessage(`{"text":"token: supersecretvalue"}`)
@@ -236,6 +250,42 @@ func TestSealerNoRecipientsProducesNoOutputAndSigns(t *testing.T) {
 	}
 	if _, err := sealer.Seal(ordered, binding, []seal.RecipientPublicKey{parsed}); err == nil || !strings.Contains(err.Error(), "increasing sequence") {
 		t.Fatalf("sealer accepted out-of-order records: %v", err)
+	}
+	acrossChunks, err := ChunkRecords([]Record{record(2, "run_1", nil, 1), record(1, "run_2", nil, 1)}, bytes.Repeat([]byte{0x42}, 32), "dk_1")
+	if err != nil || len(acrossChunks) != 2 {
+		t.Fatalf("cross-chunk test setup: chunks=%d err=%v", len(acrossChunks), err)
+	}
+	if _, err := sealer.Seal(acrossChunks, binding, []seal.RecipientPublicKey{parsed}); err == nil || !strings.Contains(err.Error(), "increasing sequence order for source") {
+		t.Fatalf("sealer accepted out-of-order sequences across chunks: %v", err)
+	}
+}
+
+func TestSealerRejectsAggregateBatchLimitsBeforeSigning(t *testing.T) {
+	sealer := Sealer{PipelineVersion: PipelineVersion}
+	binding := seal.Binding{SourceID: "source_1", TraceSessionID: "session_1"}
+	chunks := make([]Chunk, 8)
+	for i := range chunks {
+		first := uint64(i*MaxChunkRecords + 1)
+		records := make([]Record, MaxChunkRecords)
+		for j := range records {
+			records[j] = record(first+uint64(j), "run_1", nil, 1)
+		}
+		chunks[i] = Chunk{
+			Records: records, Plaintext: []byte{0},
+			SourceID: "source_1", TraceSessionID: "session_1",
+			FirstRecordSeq: first, LastRecordSeq: first + MaxChunkRecords - 1,
+		}
+	}
+	if _, err := sealer.Seal(chunks, binding, []seal.RecipientPublicKey{{}}); err == nil || !strings.Contains(err.Error(), "record bound") {
+		t.Fatalf("sealer accepted aggregate record overflow: %v", err)
+	}
+
+	chunks = []Chunk{
+		{Records: []Record{record(1, "run_1", nil, 1)}, Plaintext: make([]byte, MaxChunkBytes), SourceID: "source_1", TraceSessionID: "session_1", FirstRecordSeq: 1, LastRecordSeq: 1},
+		{Records: []Record{record(2, "run_2", nil, 1)}, Plaintext: make([]byte, MaxChunkBytes), SourceID: "source_1", TraceSessionID: "session_1", FirstRecordSeq: 2, LastRecordSeq: 2},
+	}
+	if _, err := sealer.Seal(chunks, binding, []seal.RecipientPublicKey{{}}); err == nil || !strings.Contains(err.Error(), "byte plaintext budget") {
+		t.Fatalf("sealer accepted aggregate plaintext overflow: %v", err)
 	}
 }
 

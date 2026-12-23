@@ -99,12 +99,26 @@ func recordTrace(record Record) (traceRef, error) {
 	return trace, nil
 }
 
+// rawMessageEncodedBound accounts for json.Marshal's HTML escaping of
+// RawMessage. Ordinary bytes remain one byte; '<', '>', and '&' each expand
+// from one byte to a six-byte \\u00XX sequence. JSON compaction can only reduce
+// the encoded size, so this remains a conservative upper bound.
+func rawMessageEncodedBound(raw json.RawMessage) int {
+	bound := len(raw)
+	for _, b := range raw {
+		if b == '<' || b == '>' || b == '&' {
+			bound += 5
+		}
+	}
+	return bound
+}
+
 // recordInputBound conservatively bounds json.Marshal(record) before creating
-// it: raw JSON is copied verbatim, while each byte of a Go string can expand
-// to six JSON bytes. The fixed allowance covers field names, punctuation, and
-// numeric fields. Callers must keep this estimate <= MaxRecordInputBytes.
+// it. RawMessage accounts for HTML escaping; each byte of a Go string can
+// expand to six JSON bytes. The fixed allowance covers field names, punctuation,
+// and numeric fields. Callers must keep this estimate <= MaxRecordInputBytes.
 func recordInputBound(record Record) int {
-	bound := len(record.Trace) + len(record.Native) + 256
+	bound := rawMessageEncodedBound(record.Trace) + rawMessageEncodedBound(record.Native) + 256
 	for _, value := range []string{record.SourceID, record.HarnessKind, record.Role, record.Kind, record.ToolName, record.ToolUseID} {
 		bound += 6 * len(value)
 	}
@@ -144,8 +158,9 @@ func ContentDigest(key []byte, keyID string, plaintext []byte) (string, error) {
 }
 
 // ChunkRecords rejects inputs whose conservative pre-marshal JSON bound exceeds
-// MaxRecordInputBytes (512 KiB), then redacts and retains at most MaxBatchBytes
-// (4 MiB) of JSONL and MaxBatchRecords records. The field payload retained in
+// MaxRecordInputBytes (512 KiB), including worst-case HTML escaping of
+// RawMessage values, then redacts and retains at most MaxBatchBytes (4 MiB) of
+// JSONL and MaxBatchRecords records. The field payload retained in
 // Records is no larger than its JSONL payload, so both payload copies total at
 // most 8 MiB, plus bounded record/slice headers (15,000 records). Per-record
 // marshal/redaction starts from at most 512 KiB of conservative encoded input;
@@ -272,6 +287,33 @@ func (s Sealer) Seal(chunks []Chunk, binding seal.Binding, recipients []seal.Rec
 	}
 	if s.PipelineVersion == "" {
 		return nil, errors.New("transcript pipeline version is required")
+	}
+	// Validate the public batch contract before allocating output or signing any
+	// chunk. Per-chunk limits alone do not bound caller-constructed batches.
+	batchRecords, batchBytes := 0, 0
+	var previousLastSeq uint64
+	for _, chunk := range chunks {
+		if len(chunk.Records) == 0 || len(chunk.Records) > MaxChunkRecords || len(chunk.Plaintext) > MaxChunkBytes {
+			return nil, errors.New("transcript chunk exceeds configured record or byte bounds")
+		}
+		if len(chunk.Records) > MaxBatchRecords-batchRecords {
+			return nil, fmt.Errorf("transcript batch exceeds %d-record bound", MaxBatchRecords)
+		}
+		if len(chunk.Plaintext) > MaxBatchBytes-batchBytes {
+			return nil, fmt.Errorf("transcript batch exceeds %d-byte plaintext budget", MaxBatchBytes)
+		}
+		batchRecords += len(chunk.Records)
+		batchBytes += len(chunk.Plaintext)
+		if chunk.SourceID != binding.SourceID || chunk.TraceSessionID != binding.TraceSessionID {
+			return nil, errors.New("transcript chunk source/session does not match sealing binding")
+		}
+		if chunk.FirstRecordSeq == 0 || chunk.FirstRecordSeq != chunk.Records[0].RecordSeq || chunk.LastRecordSeq != chunk.Records[len(chunk.Records)-1].RecordSeq {
+			return nil, errors.New("transcript chunk sequence range does not match its records")
+		}
+		if previousLastSeq > 0 && chunk.FirstRecordSeq <= previousLastSeq {
+			return nil, errors.New("transcript chunks are not in strictly increasing sequence order for source")
+		}
+		previousLastSeq = chunk.LastRecordSeq
 	}
 	if s.Signer == nil || s.SignerKeyID == "" {
 		return nil, errors.New("registered transcript signing key is required")
