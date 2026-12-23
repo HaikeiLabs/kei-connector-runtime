@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -52,11 +53,6 @@ type HarnessAuditFlushResult struct {
 	Canonical CanonicalIDs
 	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
-	// Refused lists the records answered 400 or 422 alone. Whether they or the
-	// request is at fault is open; see judgeRefused.
-	Refused []UnsentRecord
-
-	accepted map[string]bool // the fields of accepted records
 }
 
 // harnessAuditRecord is the HP harness audit event contract (2026-10-06): the
@@ -139,8 +135,9 @@ type spoolHarnessToolRecord struct {
 }
 
 // harnessAuditRecordFrom maps one spool record to the contract. Records that
-// cannot satisfy the contract's required fields are rejected so a single bad
-// line cannot hold the spool behind a permanent 400.
+// cannot satisfy the contract's required fields, or whose time the catalog's
+// decoder cannot read, are rejected so a single bad line cannot hold the spool
+// behind a permanent 400.
 func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 	var rec spoolHarnessToolRecord
 	if json.Unmarshal(raw, &rec) != nil {
@@ -151,7 +148,7 @@ func harnessAuditRecordFrom(raw json.RawMessage) (harnessAuditRecord, bool) {
 	default:
 		return harnessAuditRecord{}, false
 	}
-	if rec.Tool == "" || rec.Phase == "" || rec.NativeDecision == "" || rec.ArgsDigest == "" || rec.ObservedAt == "" {
+	if rec.Tool == "" || rec.Phase == "" || rec.NativeDecision == "" || rec.ArgsDigest == "" || new(time.Time).UnmarshalText([]byte(rec.ObservedAt)) != nil {
 		return harnessAuditRecord{}, false
 	}
 	out := harnessAuditRecord{
@@ -250,11 +247,11 @@ func harnessAuditFits(items []harnessAuditItem) int {
 // FlushHarnessAudit maps each spool record to the contract and POSTs them in
 // order, in requests within the catalog's record and body limits. Delivery is
 // at-least-once: a failed request returns an error so the collector keeps its
-// cursor and retries. A record the catalog will not take as it is never holds
-// up the others: it is listed in Unsent, and sent without its ciphertext when
-// only that is too large, or in Refused.
+// cursor and retries. A record that is malformed or too large does not hold up
+// the others: it is listed in Unsent, and sent without its ciphertext when only
+// that is at fault.
 func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records []json.RawMessage) (HarnessAuditFlushResult, error) {
-	res := HarnessAuditFlushResult{accepted: map[string]bool{}}
+	var res HarnessAuditFlushResult
 	items := make([]harnessAuditItem, 0, len(records))
 	for _, raw := range records {
 		rec, ok := harnessAuditRecordFrom(raw)
@@ -266,7 +263,8 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		if err := item.encode(); err != nil {
 			return res, fmt.Errorf("marshal harness_tool audit flush: %w", err)
 		}
-		if harnessAuditFits([]harnessAuditItem{item}) == 0 && rec.ArgsCiphertext != "" {
+		_, badCiphertext := base64.StdEncoding.DecodeString(rec.ArgsCiphertext)
+		if badCiphertext != nil || harnessAuditFits([]harnessAuditItem{item}) == 0 && rec.ArgsCiphertext != "" {
 			if err := item.dropCiphertext(); err != nil {
 				return res, fmt.Errorf("marshal harness_tool audit flush: %w", err)
 			}
@@ -284,33 +282,22 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		if err == nil {
 			res.Upserted += n
 			res.Canonical.add(canonical)
-			for _, item := range items {
-				for _, field := range wireFields(item.body) {
-					res.accepted[field] = true
-				}
-			}
 		}
 		return err
 	}
-	alone := func(item harnessAuditItem, answer *decisionFlushHTTPError) error {
-		if answer.tooLarge() && item.rec.ArgsCiphertext != "" {
+	alone := func(item harnessAuditItem, answer string) error {
+		reason := unsentTooLarge
+		if item.rec.ArgsCiphertext != "" {
 			if err := item.dropCiphertext(); err != nil {
 				return fmt.Errorf("marshal harness_tool audit flush: %w", err)
 			}
-			err := send([]harnessAuditItem{item})
-			if err == nil {
-				res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentCiphertext, Record: item.raw})
-				return nil
-			}
-			if answer = refusal(err); answer == nil {
+			if err := send([]harnessAuditItem{item}); err == nil {
+				reason = unsentCiphertext
+			} else if tooLarge(err) == "" {
 				return err
 			}
 		}
-		if answer.tooLarge() {
-			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer.answer(), Record: item.raw})
-		} else {
-			res.Refused = append(res.Refused, UnsentRecord{Reason: quarantineCatalogRejected, CatalogError: answer.answer(), Record: item.raw, fields: wireFields(item.body)})
-		}
+		res.Unsent = append(res.Unsent, UnsentRecord{Reason: reason, CatalogError: answer, Record: item.raw})
 		return nil
 	}
 	for len(items) > 0 {

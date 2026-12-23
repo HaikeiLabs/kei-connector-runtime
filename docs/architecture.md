@@ -376,29 +376,24 @@ exponential backoff (1 second to 15 minutes, with jitter).
 #### Records that cannot be sent
 
 This applies to `harness_tool` records on their way to `audit:flush`, and to the
-`credential` records of `kei-proxy run`. When the catalog refuses a batch, the
-batch is split until the refused record stands alone. Such a record is kept in
-`<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
+`credential` records of `kei-proxy run`. Requests stay within the catalog's
+limits. A `413` answer, for example from a proxy with a lower limit, splits the
+batch until the large record stands alone. A record that cannot be sent as it is
+is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
 `catalog_error` and the `record`:
 
 | `reason` | What happened |
 |---|---|
-| `ciphertext_not_sent` | The ciphertext is over the catalog's limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
+| `ciphertext_not_sent` | The ciphertext is not base64, or over the limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
 | `too_large` | The record is too large even without ciphertext. It was not sent |
-| `catalog_rejected` | The catalog refused the record. It was not sent |
-| `malformed` | The record does not follow the audit event contract. It was not sent |
+| `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
+| `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
 
-`audit:flush` gives the same `400` for one bad record and for a request it cannot
-read at all, for example after a catalog rollback. So a `400` or `422` counts
-against a `harness_tool` record only when the catalog accepted, in the same pass,
-every field that record carries. If the batch does not show that, the collector
-sends up to 60 later records from the queue, one at a time: the next 20, the
-newest 20, and 20 at random. They are sent again in their turn, and the catalog
-ignores the repeat. Until a record with those fields is accepted, the queue
-keeps its position and is retried with backoff, and the error says `the request
-may be at fault, so the queue waits` and names the fields. The records behind it
-wait too. For `credential` records, whose route judges each record by itself, a
-`400` or `422` always waits.
+A `400` or `422` for a whole request never counts against a record: the catalog
+gives the same answer for one bad record and for a request it cannot read at
+all, for example after a catalog rollback. The queue keeps its position, logs
+the answer, and is retried with backoff. So a record that the catalog refuses for
+a reason the runtime does not check holds the queue until the catalog takes it.
 
 `unsent` in `<path>.state` counts the kept records by reason. Each batch that
 adds some logs a warning with the file's path and size. The file is readable by

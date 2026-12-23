@@ -12,8 +12,8 @@ import (
 
 // Reasons for keeping a record on disk instead of sending it as it is.
 const (
-	// unsentCiphertext: the record was sent without its ciphertext, which alone
-	// is over a limit of the control plane.
+	// unsentCiphertext: the record was sent without its ciphertext, which is
+	// over a limit of the control plane or not base64.
 	unsentCiphertext = "ciphertext_not_sent"
 	// unsentTooLarge: too large even without ciphertext.
 	unsentTooLarge = "too_large"
@@ -31,35 +31,26 @@ type UnsentRecord struct {
 	// contents.
 	CatalogError string
 	Record       json.RawMessage
-
-	fields []string // the fields it was sent with, for judgeRefused
 }
 
-// refusal returns the control plane's answer if it may be about the records, so
-// that a smaller request can show which. Any other error is about the
-// connection, the credential or load, and is retried whole.
-func refusal(err error) *decisionFlushHTTPError {
+// tooLarge returns the control plane's answer if it was 413, else "". Only size
+// can be blamed on a record. A 400 is the same answer for a bad record and for
+// a request it cannot read at all, so that, like any other error, is retried
+// whole.
+func tooLarge(err error) string {
 	var answer *decisionFlushHTTPError
-	if errors.As(err, &answer) && answer.rejectsRecords() {
-		return answer
+	if errors.As(err, &answer) && answer.statusCode == http.StatusRequestEntityTooLarge {
+		return fmt.Sprintf("status %d %s", answer.statusCode, answer.detail())
 	}
-	return nil
+	return ""
 }
 
-func (e *decisionFlushHTTPError) tooLarge() bool {
-	return e.statusCode == http.StatusRequestEntityTooLarge
-}
-
-func (e *decisionFlushHTTPError) answer() string {
-	return fmt.Sprintf("status %d %s", e.statusCode, e.detail())
-}
-
-// sendSplitting sends items in order. When the control plane refuses them it
-// halves them until the refused item stands alone, and hands that to alone.
-func sendSplitting[T any](items []T, send func([]T) error, alone func(T, *decisionFlushHTTPError) error) error {
+// sendSplitting sends items in order. When they are too large it halves them
+// until the large item stands alone, and hands that to alone.
+func sendSplitting[T any](items []T, send func([]T) error, alone func(item T, answer string) error) error {
 	err := send(items)
-	answer := refusal(err)
-	if answer == nil {
+	answer := tooLarge(err)
+	if answer == "" {
 		return err
 	}
 	if len(items) == 1 {
@@ -73,9 +64,9 @@ func sendSplitting[T any](items []T, send func([]T) error, alone func(T, *decisi
 }
 
 // keepUnsent appends records to <queue>.unsent and counts them in st. The caller
-// holds the queue's lock, and saves st, with the cursor, only after this succeeds: a crash between
-// the two can keep a record twice, but never loses one. Nothing deletes the
-// file, so the log line carries its size.
+// holds the queue's lock, and saves st, with the cursor, only after this
+// succeeds: a crash between the two can keep a record twice, but never loses
+// one. Nothing deletes the file, so the log line carries its size.
 func (c *Collector) keepUnsent(records []UnsentRecord, st *collectorState) error {
 	if len(records) == 0 {
 		return nil
