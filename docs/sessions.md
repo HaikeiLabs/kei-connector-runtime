@@ -125,8 +125,6 @@ The first harness session keeps the token until its entry expires. "First" means
 
 ### Check it
 
-When kei-proxy drops entries at start, it logs `runtime_session_map_trimmed` once, with how many had `expired`, how many were `over_limit` and how many it `kept`. Entries that expire or are dropped while it runs are not logged.
-
 No kei-proxy command prints the session map, and `kei-proxy status` does not report on it. You can read the file itself; this example uses the root path on Linux and needs `jq`:
 
 ```sh
@@ -137,11 +135,12 @@ jq -r '.sessions[] | [.trace_session_id, .kind, .harness_session_id, .source, .l
 
 Do not edit the file while kei-proxy runs: its next write replaces your change.
 
-kei-proxy logs JSON lines to stderr. Two are about this file:
+kei-proxy logs JSON lines to stderr. Three are about this file:
 
 | `msg` | Meaning |
 | --- | --- |
 | `runtime_session_map_unavailable` | The map could not be opened at startup. `dir` and `error` say where and why |
+| `runtime_session_map_trimmed` | Entries were dropped at start: how many had `expired`, how many were `over_limit`, and how many it `kept`. Entries dropped while kei-proxy runs are not logged |
 | `runtime_session_map_save_failed` | A regular or shutdown write failed. kei-proxy keeps working from memory and tries again within five minutes, but a restart before a write succeeds loses the changes |
 
 A missing file, or one with no sessions, is normal until the first audit record with a session ships. If it stays that way while records ship, the control plane may not accept trace session IDs yet.
