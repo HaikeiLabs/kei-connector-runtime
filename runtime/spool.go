@@ -3,6 +3,7 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,22 +94,46 @@ func (s *AuditSpool) segmentPath(seq uint64) string {
 }
 
 func (s *AuditSpool) withLock(fn func() error) error {
+	return s.withLockContext(context.Background(), fn)
+}
+
+// errSpoolLockHeld means that ctx ended while another process held the lock.
+var errSpoolLockHeld = errors.New("the queue's lock is held by another process")
+
+// withLockContext runs fn under the queue's lock. It waits for the lock until
+// ctx ends, and takes a free lock even after that.
+func (s *AuditSpool) withLockContext(ctx context.Context, fn func() error) error {
 	f, err := os.OpenFile(s.lockPath(), os.O_CREATE|os.O_RDONLY, s.fileMode)
 	if err != nil {
 		return fmt.Errorf("open spool lock: %w", err)
 	}
-	defer func() { _ = f.Close() }()
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
+	err = flock(f, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		locked := make(chan error, 1)
+		go func() { locked <- flock(f, syscall.LOCK_EX) }()
+		select {
+		case err = <-locked:
+		case <-ctx.Done():
+			// The wait cannot be cancelled. Closing the file gives the lock
+			// back as soon as the wait gets it.
+			go func() { <-locked; _ = f.Close() }()
+			return fmt.Errorf("%w: %w", errSpoolLockHeld, ctx.Err())
 		}
 	}
+	defer func() { _ = f.Close() }()
 	if err != nil {
 		return fmt.Errorf("lock spool: %w", err)
 	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = flock(f, syscall.LOCK_UN) }()
 	return fn()
+}
+
+func flock(f *os.File, how int) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), how); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 func (s *AuditSpool) Append(class string, record []byte) error {

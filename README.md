@@ -94,6 +94,7 @@ Run `kei-proxy <command> --help` for flags. `kei-proxy model profile` prints the
 - [Policy bundles](docs/policy-bundles.md) and [policy refresh](docs/policy-refresh.md)
 - [Tool manifest v4](docs/tool-manifest-v4.md), and [how to move a v2 or v3
   manifest to v4](docs/tool-manifest-v3.md)
+- [Before a machine or container goes away](docs/architecture.md#before-a-machine-or-container-goes-away): send the audit queue with `collector --drain`
 - [Log files](docs/architecture.md#log-files): `KEI_LOG_FILE` and rotation
 - [Opt-in diagnostic OTLP export](docs/diagnostics-otlp.md)
 - [Release runbook](docs/release.md)

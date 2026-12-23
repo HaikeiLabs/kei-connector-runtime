@@ -26,6 +26,7 @@ type otlpReceiver struct {
 	traceCalls int
 	logCalls   int
 	failFirst  bool
+	holdLogs   chan struct{} // if set, log exports wait until it is closed
 	// Every accepted export, one after the other: records made a moment apart
 	// can arrive in one export or in several.
 	traceJSON []byte
@@ -68,10 +69,21 @@ type logReceiver struct {
 	state *otlpReceiver
 }
 
-func (r *logReceiver) Export(_ context.Context, req *collectlogs.ExportLogsServiceRequest) (*collectlogs.ExportLogsServiceResponse, error) {
+func (r *logReceiver) Export(ctx context.Context, req *collectlogs.ExportLogsServiceRequest) (*collectlogs.ExportLogsServiceResponse, error) {
 	r.state.mu.Lock()
 	defer r.state.mu.Unlock()
 	r.state.logCalls++
+	if r.state.holdLogs != nil {
+		r.state.mu.Unlock()
+		select {
+		case <-r.state.holdLogs:
+		case <-ctx.Done():
+		}
+		r.state.mu.Lock()
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
 	if r.state.failFirst && r.state.logCalls == 1 {
 		return nil, status.Error(codes.Unavailable, "temporary receiver failure")
 	}
@@ -180,9 +192,6 @@ func TestExportContentFreeSpanAndLogWithRetry(t *testing.T) {
 	endpoint := startOTLPReceiver(t, receiver)
 	cfg := testConfig(endpoint)
 	cfg.Headers = map[string]string{"authorization": "Bearer synthetic-test-token"}
-	// Shutdown sends both records, not a timer before it: an export of logs that
-	// is under way when Shutdown starts is cancelled, and its records are lost.
-	cfg.BatchInterval = time.Minute
 	exporter, err := New(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -329,5 +338,104 @@ func TestConfigBounds(t *testing.T) {
 	cfg.MaxExportBatchSize = cfg.MaxQueueSize + 1
 	if _, err := New(context.Background(), cfg); err == nil {
 		t.Fatal("batch larger than queue was accepted")
+	}
+}
+
+// shutdownDuringExport calls Shutdown while the first export of one log record
+// is under way, and returns its result after calling release.
+func shutdownDuringExport(t *testing.T, receiver *otlpReceiver, cfg Config, limit time.Duration, release func()) (*Exporter, error) {
+	t.Helper()
+	exporter, err := NewLogsOnly(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exporter.RecordToolOutcomeLog(ToolOutcome{Harness: HarnessPi, ToolName: "read_file", Outcome: OutcomeSuccess}, TraceRef{}) {
+		t.Fatal("valid completion was not recorded")
+	}
+	waitFor(t, "the first export", func() bool {
+		receiver.mu.Lock()
+		defer receiver.mu.Unlock()
+		return receiver.logCalls > 0
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- exporter.Shutdown(ctx) }()
+	waitFor(t, "Shutdown to begin", exporter.logs.closed.Load)
+	time.Sleep(20 * time.Millisecond)
+	release()
+	select {
+	case err := <-result:
+		return exporter, err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return")
+		return nil, nil
+	}
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// TestShutdownFinishesTheExportUnderWay: records already taken off the queue
+// arrive, and arrive once.
+func TestShutdownFinishesTheExportUnderWay(t *testing.T) {
+	for _, state := range []string{"sending", "waiting to try again"} {
+		t.Run(state, func(t *testing.T) {
+			receiver := &otlpReceiver{}
+			release := func() {}
+			if state == "sending" {
+				receiver.holdLogs = make(chan struct{})
+				release = func() { close(receiver.holdLogs) }
+			} else {
+				receiver.failFirst = true
+			}
+			cfg := testConfig(startOTLPReceiver(t, receiver))
+			cfg.Retry.InitialInterval, cfg.Retry.MaxInterval = 200*time.Millisecond, 200*time.Millisecond
+			cfg.Retry.MaxElapsedTime = time.Second
+			if _, err := shutdownDuringExport(t, receiver, cfg, time.Second, release); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+			receiver.mu.Lock()
+			defer receiver.mu.Unlock()
+			if n := strings.Count(string(receiver.logsJSON), "read_file"); n != 1 {
+				t.Errorf("the record arrived %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// TestShutdownEndsAHangingExport: a receiver that never answers, or a long wait
+// for the next try, holds Shutdown until its limit only, and the exporter then
+// stops working.
+func TestShutdownEndsAHangingExport(t *testing.T) {
+	for name, receiver := range map[string]*otlpReceiver{
+		"no answer":            {holdLogs: make(chan struct{})},
+		"waiting to try again": {failFirst: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(startOTLPReceiver(t, receiver))
+			cfg.ExportTimeout = 30 * time.Second
+			cfg.Retry.InitialInterval, cfg.Retry.MaxInterval = 20*time.Second, 20*time.Second
+			cfg.Retry.MaxElapsedTime = time.Minute
+			started := time.Now()
+			exporter, err := shutdownDuringExport(t, receiver, cfg, 200*time.Millisecond, func() {})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Shutdown: %v, want the limit", err)
+			}
+			if took := time.Since(started); took > 2*time.Second {
+				t.Errorf("Shutdown took %s with a limit of 200ms", took)
+			}
+			select {
+			case <-exporter.logs.done:
+			case <-time.After(2 * time.Second):
+				t.Error("the exporter still works after Shutdown")
+			}
+		})
 	}
 }

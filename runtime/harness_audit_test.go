@@ -23,7 +23,7 @@ import (
 
 // spoolHarnessLine is a hook spool record as kei-proxy hook writes it, plus a
 // tool_input field the collector must never forward.
-const spoolHarnessLine = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_registered":false,"harness_session_id":"sess-1","tool_use_id":"tu-1","phase":"pre","tool":"shell","skill":"pdf","args_digest":"hmac-sha256:abc","digest_key_id":"dk-1","args_ciphertext":"YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBk+/=","recipient_key_ids":["rk-1","rk-2"],"native_decision":"allow","argv0":"curl","resources_touched":["shell:curl","cwd:~/project"],"tool_input":{"command":"curl -H token:s3cr3t"},"observed_at":"2026-10-06T12:00:00Z"}`
+const spoolHarnessLine = `{"schema":"kei.harness-tool-event/v1","event_class":"harness_tool","harness_id":"agent-7","harness_kind":"claude","harness_registered":false,"harness_session_id":"sess-1","tool_use_id":"tu-1","phase":"pre","tool":"shell","skill":"pdf","args_digest":"hmac-sha256:abc","digest_key_id":"dk-1","args_ciphertext":"YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBk+/8=","recipient_key_ids":["rk-1","rk-2"],"native_decision":"allow","argv0":"curl","resources_touched":["shell:curl","cwd:~/project"],"tool_input":{"command":"curl -H token:s3cr3t"},"observed_at":"2026-10-06T12:00:00Z"}`
 
 var harnessAuditContractFields = map[string]bool{
 	"event_class": true, "harness_agent_id": true, "harness_kind": true, "tool": true, "skill": true,
@@ -308,7 +308,7 @@ func TestHarnessAuditFlushThrottleIsRetryable(t *testing.T) {
 	if delay, ok := lifecycleRetryDelay(err); !ok || delay != 7*time.Second {
 		t.Fatalf("retry delay = %v ok=%v err=%v", delay, ok, err)
 	}
-	var httpErr *harnessAuditFlushHTTPError
+	var httpErr *decisionFlushHTTPError
 	if !errors.As(err, &httpErr) || httpErr.statusCode != http.StatusTooManyRequests {
 		t.Fatalf("err = %v", err)
 	}

@@ -442,8 +442,8 @@ func TestArgumentsAppearOnlyEncrypted(t *testing.T) {
 				t.Errorf("seed %d: %s", seed, leak)
 			}
 			if tc.refuse != 0 {
-				// The queue stops at the first refusal, so not every kind is
-				// sent. The unsent records were searched in the files.
+				// Not every kind is sent. The unsent records were searched in
+				// the files.
 				if len(plane.records) == 0 {
 					t.Error("no record was sent, so no refusal was tested")
 				}

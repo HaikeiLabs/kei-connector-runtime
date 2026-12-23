@@ -81,23 +81,40 @@ func openWith(dir string, ttl time.Duration, now func() time.Time, write func(pa
 	r.ttl = ttl
 	r.now = now
 	r.write = write
-	raw, err := os.ReadFile(r.path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		r.startWriter()
-		return r, nil
-	case err != nil:
-		return nil, fmt.Errorf("sessionid: read %s: %w", r.path, err)
-	}
-	var m fileMap
-	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion {
-		r.load(m, now())
+	if err := r.readFile(r.path); err != nil {
+		return nil, err
 	}
 	r.startWriter()
 	if r.trimmed.Expired+r.trimmed.OverLimit > 0 {
 		r.signal()
 	}
 	return r, nil
+}
+
+// Load returns a Resolver that starts with the map in dir and never writes it,
+// for a process beside the one that opened it.
+func Load(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error) {
+	r := New()
+	r.ttl, r.now = ttl, now
+	if err := r.readFile(filepath.Join(dir, FileName)); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *Resolver) readFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sessionid: read %s: %w", path, err)
+	}
+	var m fileMap
+	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion {
+		r.load(m, r.now())
+	}
+	return nil
 }
 
 func (r *Resolver) load(m fileMap, now time.Time) {

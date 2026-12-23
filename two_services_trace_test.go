@@ -66,7 +66,8 @@ func (c *traceCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.audit = append(c.audit, body.Records...)
-		_ = json.NewEncoder(w).Encode(map[string]int{"upserted": len(body.Records)})
+		n := len(body.Records)
+		_ = json.NewEncoder(w).Encode(map[string]int{"upserted": n, "received": n, "skipped": 0})
 	case "/api/v1/runtime/harness-tool-events:batchCreate":
 		_ = json.NewEncoder(w).Encode(map[string]int{"upserted": 1})
 	default:

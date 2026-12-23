@@ -162,6 +162,7 @@ func TestQueueStaysWithItsInstallation(t *testing.T) {
 			plane, url := newInstallationsPlane(t)
 			dir := t.TempDir()
 			cfg := supervisedServeConfig(url, dir)
+			cfg.FinalFlushTimeout = time.Second // offline, it tries that long
 
 			plane.set(func(p *installationsPlane) { p.offline = true })
 			cfg.RuntimeToken = "kh_live_installation-a"
@@ -284,6 +285,7 @@ func TestNothingIsSentBeforeTheInstallationIsKnown(t *testing.T) {
 	queueHookRecord(t, dir, "early")
 	writePolicyState(t, dir, policyOfA)
 	cfg := supervisedServeConfig(url, dir)
+	cfg.FinalFlushTimeout = time.Second // it tries that long
 	cfg.RuntimeToken = "kh_live_installation-b"
 	run := startServe(t, cfg)
 	eventually(t, "whoami to be asked", func() bool {
