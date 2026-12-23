@@ -3,6 +3,7 @@
 package transcript
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/seal"
+	"github.com/HaikeiLabs/kei-connector-runtime/transcripts"
 )
 
 const (
@@ -19,6 +21,7 @@ const (
 	MaxChunkRecords = 2000
 	MaxChunkBytes   = 4 << 20
 	MaxRecordBytes  = 2 << 20
+	MaxBatchBytes   = MaxChunkBytes // Bound retained plaintext to one chunk's byte budget.
 )
 
 // Record is the stable C2 transcript envelope. ObservedAt must be nil when the
@@ -39,7 +42,7 @@ type Record struct {
 }
 
 // Chunk contains deterministic JSONL plaintext and its stable HMAC digest.
-// Tail marks the final partial chunk; session end never changes this boundary.
+// Tail marks a partial final chunk; session end never changes this boundary.
 type Chunk struct {
 	Records        []Record
 	Plaintext      []byte
@@ -47,22 +50,41 @@ type Chunk struct {
 	FirstRecordSeq uint64
 	LastRecordSeq  uint64
 	AgentRunID     string
+	SourceID       string
+	TraceSessionID string
 	Tail           bool
 }
 
 type traceRef struct {
-	AgentRunID string `json:"agent_run_id"`
+	TraceSessionID string `json:"trace_session_id"`
+	AgentRunID     string `json:"agent_run_id"`
 }
 
-func runID(record Record) (string, error) {
+func recordTrace(record Record) (traceRef, error) {
 	var trace traceRef
 	if !json.Valid(record.Trace) {
-		return "", errors.New("transcript record has invalid trace")
+		return trace, errors.New("transcript record has invalid trace")
 	}
-	if err := json.Unmarshal(record.Trace, &trace); err != nil || trace.AgentRunID == "" {
-		return "", errors.New("transcript record has no agent_run_id")
+	if err := json.Unmarshal(record.Trace, &trace); err != nil || trace.AgentRunID == "" || trace.TraceSessionID == "" {
+		return trace, errors.New("transcript record requires trace_session_id and agent_run_id")
 	}
-	return trace.AgentRunID, nil
+	return trace, nil
+}
+
+func redactRecord(record Record) (Record, error) {
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return Record{}, fmt.Errorf("encode transcript record for redaction: %w", err)
+	}
+	result := transcripts.RedactTranscript(encoded)
+	if result.RuntimeTokenLeak {
+		return Record{}, errors.New("transcript redaction detected a runtime-token leak")
+	}
+	var redacted Record
+	if err := json.Unmarshal(result.Content, &redacted); err != nil {
+		return Record{}, fmt.Errorf("redact transcript record: invalid redacted JSON: %w", err)
+	}
+	return redacted, nil
 }
 
 // ContentDigest returns the workspace-keyed digest specified by ADR-055.
@@ -75,8 +97,8 @@ func ContentDigest(key []byte, keyID string, plaintext []byte) (string, error) {
 	return "hmac-sha256:" + keyID + ":" + hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-// ChunkRecords deterministically emits full chunks at the record/byte/run
-// boundaries. The trailing partial chunk is marked as a replaceable tail.
+// ChunkRecords redacts every record before sizing, chunking, digesting, and
+// retaining it. A batch is bounded to one chunk's total byte budget.
 func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chunk, error) {
 	if len(records) > 0 && (len(digestKey) == 0 || digestKeyID == "") {
 		return nil, errors.New("transcript digest key and key ID are required")
@@ -86,8 +108,9 @@ func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chu
 	}
 	var chunks []Chunk
 	var pending []Record
-	var pendingBytes int
-	var pendingRun string
+	var pendingBytes, batchBytes int
+	var pendingTrace traceRef
+	var pendingSource string
 	flush := func(tail bool) error {
 		if len(pending) == 0 {
 			return nil
@@ -105,17 +128,24 @@ func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chu
 		if err != nil {
 			return err
 		}
-		chunks = append(chunks, Chunk{Records: append([]Record(nil), pending...), Plaintext: plain, ContentDigest: digest, FirstRecordSeq: pending[0].RecordSeq, LastRecordSeq: pending[len(pending)-1].RecordSeq, AgentRunID: pendingRun, Tail: tail})
-		pending, pendingBytes, pendingRun = nil, 0, ""
+		chunks = append(chunks, Chunk{Records: append([]Record(nil), pending...), Plaintext: plain, ContentDigest: digest, FirstRecordSeq: pending[0].RecordSeq, LastRecordSeq: pending[len(pending)-1].RecordSeq, AgentRunID: pendingTrace.AgentRunID, SourceID: pendingSource, TraceSessionID: pendingTrace.TraceSessionID, Tail: tail})
+		pending, pendingBytes, pendingTrace, pendingSource = nil, 0, traceRef{}, ""
 		return nil
 	}
-	for _, record := range records {
-		if record.RecordSeq == 0 || !json.Valid(record.Native) {
+	for _, rawRecord := range records {
+		if rawRecord.RecordSeq == 0 || !json.Valid(rawRecord.Native) {
 			return nil, errors.New("transcript record requires sequence and valid native JSON")
 		}
-		run, err := runID(record)
+		record, err := redactRecord(rawRecord)
 		if err != nil {
 			return nil, err
+		}
+		trace, err := recordTrace(record)
+		if err != nil {
+			return nil, err
+		}
+		if record.SourceID == "" {
+			return nil, errors.New("transcript record requires source_id")
 		}
 		line, err := json.Marshal(record)
 		if err != nil {
@@ -125,7 +155,11 @@ func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chu
 		if size > MaxRecordBytes {
 			return nil, errors.New("transcript record exceeds 2 MiB; truncate it before chunking")
 		}
-		if len(pending) > 0 && run != pendingRun {
+		if batchBytes+size > MaxBatchBytes {
+			return nil, fmt.Errorf("transcript batch exceeds %d-byte plaintext budget", MaxBatchBytes)
+		}
+		batchBytes += size
+		if len(pending) > 0 && (trace.AgentRunID != pendingTrace.AgentRunID || record.SourceID != pendingSource || trace.TraceSessionID != pendingTrace.TraceSessionID) {
 			if err := flush(false); err != nil {
 				return nil, err
 			}
@@ -136,12 +170,13 @@ func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chu
 			}
 		}
 		if len(pending) == 0 {
-			pendingRun = run
+			pendingTrace, pendingSource = trace, record.SourceID
 		}
 		pending = append(pending, record)
 		pendingBytes += size
 	}
-	if err := flush(true); err != nil {
+	finalIsFull := len(pending) >= MaxChunkRecords || pendingBytes >= MaxChunkBytes
+	if err := flush(!finalIsFull); err != nil {
 		return nil, err
 	}
 	return chunks, nil
@@ -180,6 +215,25 @@ func (s Sealer) Seal(chunks []Chunk, binding seal.Binding, recipients []seal.Rec
 	}
 	out := make([]SealedChunk, 0, len(chunks))
 	for i, chunk := range chunks {
+		if len(chunk.Records) == 0 || chunk.SourceID != binding.SourceID || chunk.TraceSessionID != binding.TraceSessionID {
+			return nil, errors.New("transcript chunk source/session does not match sealing binding")
+		}
+		verifiedPlaintext := make([]byte, 0, len(chunk.Plaintext))
+		for _, record := range chunk.Records {
+			trace, err := recordTrace(record)
+			if err != nil || record.SourceID != binding.SourceID || trace.TraceSessionID != binding.TraceSessionID || trace.AgentRunID != chunk.AgentRunID {
+				return nil, errors.New("transcript record source/session/run does not match sealing binding")
+			}
+			line, err := json.Marshal(record)
+			if err != nil {
+				return nil, fmt.Errorf("encode transcript record for binding validation: %w", err)
+			}
+			verifiedPlaintext = append(verifiedPlaintext, line...)
+			verifiedPlaintext = append(verifiedPlaintext, '\n')
+		}
+		if !bytes.Equal(verifiedPlaintext, chunk.Plaintext) {
+			return nil, errors.New("transcript chunk plaintext does not match its validated records")
+		}
 		digest, err := ContentDigest(s.DigestKey, s.DigestKeyID, chunk.Plaintext)
 		if err != nil {
 			return nil, err

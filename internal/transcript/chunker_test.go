@@ -41,6 +41,14 @@ func TestChunkRecordsDeterministicAndRunBounded(t *testing.T) {
 
 func TestChunkRecordsEnforcesRecordAndByteBoundaries(t *testing.T) {
 	key := bytes.Repeat([]byte{0x42}, 32)
+	exact := make([]Record, MaxChunkRecords)
+	for i := range exact {
+		exact[i] = record(uint64(i+1), "run_1", nil, 1)
+	}
+	exactChunks, err := ChunkRecords(exact, key, "dk_1")
+	if err != nil || len(exactChunks) != 1 || exactChunks[0].Tail {
+		t.Fatalf("exact record limit should be a sealed non-tail chunk: chunks=%d err=%v", len(exactChunks), err)
+	}
 	many := make([]Record, MaxChunkRecords+1)
 	for i := range many {
 		many[i] = record(uint64(i+1), "run_1", nil, 1)
@@ -53,13 +61,48 @@ func TestChunkRecordsEnforcesRecordAndByteBoundaries(t *testing.T) {
 		t.Fatalf("record-limit chunks: %d / %d, tail=%v/%v", len(chunks), len(chunks[0].Records), chunks[0].Tail, chunks[1].Tail)
 	}
 
-	large := []Record{record(1, "run_1", nil, 1_100_000), record(2, "run_1", nil, 1_100_000), record(3, "run_1", nil, 1_100_000), record(4, "run_1", nil, 1_100_000)}
+	large := []Record{record(1, "run_1", nil, 1_100_000), record(2, "run_2", nil, 1_100_000)}
 	chunks, err = ChunkRecords(large, key, "dk_1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chunks) != 2 || len(chunks[0].Records) != 3 || len(chunks[0].Plaintext) > MaxChunkBytes {
-		t.Fatalf("byte-limit chunks = %d", len(chunks))
+	if len(chunks) != 2 || len(chunks[0].Records) != 1 || len(chunks[0].Plaintext) > MaxChunkBytes {
+		t.Fatalf("run-bound chunks = %d", len(chunks))
+	}
+}
+
+func TestChunkRecordsRedactsBeforeChunking(t *testing.T) {
+	input := []Record{record(1, "run_1", nil, 1)}
+	input[0].Native = json.RawMessage(`{"text":"token: supersecretvalue"}`)
+	chunks, err := ChunkRecords(input, bytes.Repeat([]byte{0x42}, 32), "dk_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(chunks[0].Plaintext, []byte("supersecretvalue")) || !bytes.Contains(chunks[0].Plaintext, []byte("[REDACTED:generic_secret]")) {
+		t.Fatalf("chunk plaintext was not redacted: %s", chunks[0].Plaintext)
+	}
+}
+
+func TestChunkRecordsClosesAtSourceAndSessionChangesAndBoundsBatch(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, 32)
+	for _, change := range []struct {
+		name string
+		edit func(*Record)
+	}{
+		{"source", func(r *Record) { r.SourceID = "source_2" }},
+		{"session", func(r *Record) { r.Trace = json.RawMessage(`{"trace_session_id":"session_2","agent_run_id":"run_1"}`) }},
+	} {
+		first, second := record(1, "run_1", nil, 1), record(2, "run_1", nil, 1)
+		change.edit(&second)
+		chunks, err := ChunkRecords([]Record{first, second}, key, "dk_1")
+		if err != nil || len(chunks) != 2 || chunks[0].Tail || !chunks[1].Tail {
+			t.Fatalf("%s change did not close chunk: chunks=%#v err=%v", change.name, chunks, err)
+		}
+	}
+
+	tooLarge := []Record{record(1, "run_1", nil, 1_100_000), record(2, "run_1", nil, 1_100_000), record(3, "run_1", nil, 1_100_000), record(4, "run_1", nil, 1_100_000)}
+	if _, err := ChunkRecords(tooLarge, key, "dk_1"); err == nil || !strings.Contains(err.Error(), "batch exceeds") {
+		t.Fatalf("over-budget batch err = %v", err)
 	}
 }
 
@@ -121,6 +164,23 @@ func TestSealerNoRecipientsProducesNoOutputAndSigns(t *testing.T) {
 	}
 	if err := seal.Verify(out[0].Envelope, private.PublicKey()); err != nil {
 		t.Fatalf("signature did not verify: %v", err)
+	}
+
+	mismatched := append([]Chunk(nil), chunks...)
+	mismatched[0].Records = append([]Record(nil), chunks[0].Records...)
+	mismatched[0].Records[0].SourceID = "other_source"
+	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil {
+		t.Fatal("sealer accepted a record whose source does not match the binding")
+	}
+	mismatched[0].Records[0] = chunks[0].Records[0]
+	mismatched[0].Records[0].Trace = json.RawMessage(`{"trace_session_id":"other_session","agent_run_id":"run_1"}`)
+	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil {
+		t.Fatal("sealer accepted a record whose trace session does not match the binding")
+	}
+	mismatched[0] = chunks[0]
+	mismatched[0].Plaintext = []byte(`{"source_id":"other_source"}`)
+	if _, err := sealer.Seal(mismatched, binding, []seal.RecipientPublicKey{parsed}); err == nil {
+		t.Fatal("sealer accepted plaintext that differs from the validated records")
 	}
 }
 

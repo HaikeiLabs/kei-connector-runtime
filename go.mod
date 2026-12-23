@@ -10,6 +10,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets v1.5.1
 	github.com/HaikeiLabs/kei-connector-contracts v0.24.0
 	github.com/HaikeiLabs/kei-connector-runtime/seal v0.0.0
+	github.com/HaikeiLabs/kei-connector-runtime/transcripts v0.0.0
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.52.1
@@ -31,6 +32,8 @@ require (
 )
 
 replace github.com/HaikeiLabs/kei-connector-runtime/seal => ./seal
+
+replace github.com/HaikeiLabs/kei-connector-runtime/transcripts => ./transcripts
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
