@@ -76,6 +76,10 @@ func TestTranscriptSigningKeyLifecyclePersistsPrivateKeySecurelyAndReuses(t *tes
 	if _, keyID, err := loadSigningPrivateKey(dir); err != nil || keyID != "signing-key-1" {
 		t.Fatalf("load signer keyID=%q err=%v", keyID, err)
 	}
+	sealer, err := NewTranscriptSealer(dir, "digest-key-1", []byte("workspace digest secret"))
+	if err != nil || sealer.SignerKeyID != "signing-key-1" || sealer.PipelineVersion == "" {
+		t.Fatalf("registered transcript sealer = %+v, err=%v", sealer, err)
+	}
 }
 
 func TestTranscriptSigningKeyRotatesOnCredentialChangeAndAge(t *testing.T) {

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	transcript "github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 )
 
 const transcriptSigningKeyPath = "transcripts/installation-signing-key.json"
@@ -203,8 +205,23 @@ func TranscriptSigningKeyStatus(stateDir string) transcriptSigningKeyStatus {
 	return transcriptSigningKeyStatus{KeyID: state.KeyID, State: "active", CaptureAvailable: true, RegistrationFailures: state.RegistrationFailures}
 }
 
-// loadSigningPrivateKey is reserved for the future capture signer. It refuses
-// to expose key material until registration has succeeded.
+// NewTranscriptSealer binds the chunk sealer to the active, registered
+// installation key. Unregistered or invalid key state cannot produce chunks.
+func NewTranscriptSealer(stateDir, digestKeyID string, digestKey []byte) (transcript.Sealer, error) {
+	privateKey, keyID, err := loadSigningPrivateKey(stateDir)
+	if err != nil {
+		return transcript.Sealer{}, err
+	}
+	return transcript.Sealer{
+		PipelineVersion: transcript.PipelineVersion,
+		DigestKeyID:     digestKeyID,
+		DigestKey:       append([]byte(nil), digestKey...),
+		SignerKeyID:     keyID,
+		Signer:          privateKey,
+	}, nil
+}
+
+// loadSigningPrivateKey exposes key material only after registration succeeds.
 func loadSigningPrivateKey(stateDir string) (*mldsa.PrivateKey, string, error) {
 	state, err := loadTranscriptSigningKey(stateDir)
 	if err != nil || state == nil || state.Status != "ACTIVE" || state.KeyID == "" || state.RegisteredAt.IsZero() {
