@@ -54,5 +54,21 @@ func (f *CatalogFeatures) Has(feature string) bool {
 // HeartbeatResponse is the catalog's answer to POST /api/v1/runtime:heartbeat.
 // Older catalogs answer 204 with no body, which decodes as no features.
 type HeartbeatResponse struct {
-	ContractFeatures []string `json:"contract_features,omitempty"`
+	ContractFeatures []string                `json:"contract_features,omitempty"`
+	Features         *HeartbeatFeatureBundle `json:"features,omitempty"`
+}
+
+// HeartbeatFeatureBundle carries optional runtime features. Missing fields are
+// unknown, not disabled or enabled, and therefore cannot authorize capture.
+type HeartbeatFeatureBundle struct {
+	TranscriptCapture *TranscriptCaptureFeature `json:"transcript_capture,omitempty"`
+}
+
+// TranscriptCaptureFeature is the catalog-advertised capture state. Epoch is
+// monotonic and the runtime uses a bounded local freshness window per heartbeat.
+type TranscriptCaptureFeature struct {
+	State          TranscriptCaptureState `json:"state"`
+	CaptureEpoch   uint64                 `json:"capture_epoch"`
+	RetentionDays  int                    `json:"retention_days,omitempty"`
+	RecipientsETag string                 `json:"recipients_etag,omitempty"`
 }

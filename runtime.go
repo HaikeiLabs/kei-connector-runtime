@@ -18,6 +18,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/crypto"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/synckey"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
@@ -86,6 +87,7 @@ func runRuntimeBootstrap(args []string, stdout, stderr io.Writer, cfg Config, ne
 	if cfg.ToolManifestPath != "" {
 		syncToolManifest(context.Background(), cfg, *timeout, newClient, stderr)
 	}
+	recordQueueOwner(cfg)
 	if err := SyncPolicyBundle(context.Background(), cfg, identity, *timeout); err != nil {
 		fmt.Fprintf(stderr, "runtime policy bundle bootstrap failed: %v\n", err)
 		return 1
@@ -135,6 +137,7 @@ func runRuntimeHeartbeat(ctx context.Context, args []string, stdin io.Reader, st
 		return heartbeatExitTransient
 	}
 	defer stateDir.release()
+	defer stateDir.startCleaner(ctx, cfg.RuntimeStateDir)()
 	identity, err := bootstrapRuntimeWithClient(ctx, cfg, *timeout, newClient, stderr)
 	if err != nil {
 		if IsRuntimeRevocation(err) {
@@ -204,6 +207,7 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 		return heartbeatExitConfig
 	}
 	defer stateDir.release()
+	defer stateDir.startCleaner(ctx, cfg.RuntimeStateDir)()
 	if attached {
 		if envelope == nil {
 			envelope = &keiruntime.HarnessEnvelope{}
@@ -246,17 +250,28 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 	return heartbeatExitFor(err, events)
 }
 
+// defaultTranscriptCaptureMaxInFlight bounds concurrent redaction/spool work.
+// Capture is best-effort and must not create unbounded local memory or compete
+// with the authorization path; a later uploader configuration owns tuning it.
+const defaultTranscriptCaptureMaxInFlight = 4
+
 // newRuntimeHeartbeatLoop builds the control-plane heartbeat loop shared by
 // `runtime heartbeat` and `serve`. Callers set the report, its version, and
 // where beats and warnings go.
 func newRuntimeHeartbeatLoop(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration) *keiruntime.HeartbeatLoop {
 	auditPath, auditMax := cfg.AuditPath, cfg.AuditMaxBytes
+	capture := keiruntime.NewTranscriptCaptureCoordinator(defaultTranscriptCaptureMaxInFlight)
+	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
+		return appendLifecycleEvent(auditPath, auditMax, e)
+	}
 	return &keiruntime.HeartbeatLoop{
-		Client:   client,
-		Token:    cfg.RuntimeToken,
-		Interval: interval,
-		Now:      time.Now,
-		Jitter:   keiruntime.JitterInterval,
+		Client:                       client,
+		Token:                        cfg.RuntimeToken,
+		Interval:                     interval,
+		TranscriptCaptureCoordinator: capture,
+		TranscriptCaptureBacklog:     keiruntime.EmptyTranscriptCaptureBacklog{},
+		Now:                          time.Now,
+		Jitter:                       keiruntime.JitterInterval,
 		AppendLifecycle: func(e keiruntime.LifecycleEvent) error {
 			return appendLifecycleEvent(auditPath, auditMax, e)
 		},
@@ -289,6 +304,14 @@ func (d heartbeatStateDir) refresherOptions() []keiruntime.RefresherOption {
 	return []keiruntime.RefresherOption{keiruntime.WithClaimedStateDir()}
 }
 
+// startCleaner starts the state cleaner if this process claimed dir.
+func (d heartbeatStateDir) startCleaner(ctx context.Context, dir string) (stop func()) {
+	if !d.claimed {
+		return func() {}
+	}
+	return statecleanup.Start(ctx, dir)
+}
+
 // startHeartbeatCollector starts the audit collector of `runtime heartbeat`,
 // which stamps trace on the records it ships (ADR-054). Claude Code hooks
 // spool into this process's state directory, so no serve daemon ever sees
@@ -306,7 +329,11 @@ func startHeartbeatCollector(ctx context.Context, cfg Config, stateDir heartbeat
 	if stateDir.claimed {
 		sessions = openSessionMap(cfg)
 	}
-	stopCollector := keiruntime.StartCollector(ctx, cfg, keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), collectorPollInterval, shutdownFlushTimeout,
+	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	queueOwner := newQueueOwner(ctx, cfg, auditPath)
+	queueOwner.Confirm(identity.ID)
+	queueOwner.AskBeforeEverySend()
+	stopCollector := keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
 		keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, features)))
 	if sessions == nil {
 		return stopCollector

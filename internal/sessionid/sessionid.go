@@ -117,6 +117,10 @@ type entry struct {
 	session  Session
 	lastUsed time.Time
 	runs     map[string]uuid.UUID // run_key -> agent_run_id
+	// harnessKeyed is true once a harness key points here. The session then
+	// keeps its ks key. Source alone does not say so: a pid session merged
+	// into an SDK session leaves it SourceKS, so that it stays persisted.
+	harnessKeyed bool
 }
 
 // New returns an empty in-memory Resolver: nothing is persisted and entries
@@ -183,11 +187,12 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 			source = SourcePIDFallback
 		}
 		e = r.mint(Session{Kind: req.HarnessKind, HarnessSessionID: req.HarnessSessionID, Source: source}, now)
+		e.harnessKeyed = true
 		r.harness[hk] = e.session.TraceSessionID
 	}
 	e.lastUsed = now
 	if req.KSToken != "" {
-		if cur := r.live(r.ks[kk], now); cur == nil || cur.session.Source == SourceKS {
+		if cur := r.live(r.ks[kk], now); cur == nil || !cur.harnessKeyed {
 			if r.ks[kk] != e.session.TraceSessionID {
 				r.ks[kk] = e.session.TraceSessionID
 				changed = true
@@ -320,23 +325,41 @@ func ksRef(k ksKey) string { return "ks:" + hex.EncodeToString(k[:16]) }
 // example after the state file was lost. Every key that resolved to submitted
 // resolves to canonical afterwards, and the session's runs move with it. If
 // canonical is already in the map, the two entries merge: canonical's runs
-// win, runs it lacks are kept. It reports whether anything changed.
+// win, runs it lacks are kept, and a harness session merged into one that has
+// no native harness ID makes it that harness session. It reports whether
+// anything changed.
 func (r *Resolver) AdoptSession(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	changed := r.adoptSession(submitted, canonical)
+	return r.signalIf(r.adoptSession(submitted, canonical, false))
+}
+
+// AdoptSDKSession is AdoptSession for an answer to a record that names no
+// harness session. Such an answer is about the SDK session only, but a
+// harness session that holds its token submits the same ID. A session that a
+// harness key points to is therefore left as it is, with its token and runs:
+// it follows the answers to its own records.
+func (r *Resolver) AdoptSDKSession(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	return r.signalIf(r.adoptSession(submitted, canonical, true))
+}
+
+// signalIf signals the background writer if changed, and returns changed.
+func (r *Resolver) signalIf(changed bool) bool {
 	if changed {
 		r.signal()
 	}
 	return changed
 }
 
-func (r *Resolver) adoptSession(submitted, canonical uuid.UUID) bool {
+func (r *Resolver) adoptSession(submitted, canonical uuid.UUID, sdkOnly bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.sessions[submitted]
-	if !ok {
+	if !ok || sdkOnly && e.harnessKeyed {
 		return false
 	}
 	delete(r.sessions, submitted)
@@ -351,6 +374,11 @@ func (r *Resolver) adoptSession(submitted, canonical uuid.UUID) bool {
 		}
 		if e.lastUsed.After(into.lastUsed) {
 			into.lastUsed = e.lastUsed
+		}
+		into.harnessKeyed = into.harnessKeyed || e.harnessKeyed
+		if e.session.Source == SourceHarness && into.session.Source != SourceHarness {
+			into.session = e.session
+			into.session.TraceSessionID = canonical
 		}
 	} else {
 		e.session.TraceSessionID = canonical
@@ -376,18 +404,26 @@ func (r *Resolver) AdoptRun(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	changed := r.adoptRun(submitted, canonical)
-	if changed {
-		r.signal()
-	}
-	return changed
+	return r.signalIf(r.adoptRun(submitted, canonical, false))
 }
 
-func (r *Resolver) adoptRun(submitted, canonical uuid.UUID) bool {
+// AdoptSDKRun is AdoptRun for an answer to a record that names no harness
+// session. Like AdoptSDKSession, it leaves a harness session's runs alone.
+func (r *Resolver) AdoptSDKRun(submitted, canonical uuid.UUID) bool {
+	if submitted == canonical || canonical == uuid.Nil {
+		return false
+	}
+	return r.signalIf(r.adoptRun(submitted, canonical, true))
+}
+
+func (r *Resolver) adoptRun(submitted, canonical uuid.UUID, sdkOnly bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	changed := false
 	for _, e := range r.sessions {
+		if sdkOnly && e.harnessKeyed {
+			continue
+		}
 		for k, id := range e.runs {
 			if id == submitted {
 				e.runs[k] = canonical

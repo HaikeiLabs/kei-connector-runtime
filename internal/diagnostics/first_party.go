@@ -155,7 +155,21 @@ func (e *FirstPartyExporter) RecordToolOutcomeLog(event ToolOutcome, trace Trace
 		record.Attributes = append(record.Attributes, stringKeyValue("error.category", "tool_execution"), stringKeyValue("error.code", string(event.ErrorCode)))
 	}
 	record.Attributes = appendTraceAttributes(record.Attributes, trace)
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 func validFirstPartyOutcome(event ToolOutcome) bool {
@@ -292,7 +306,21 @@ func (e *FirstPartyExporter) RecordDecisionLog(d FirstPartyDecision) bool {
 		Body:       stringValue(harnessName + ".policy_decision"),
 		Attributes: attrs,
 	}
-	return e.enqueue(record)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		e.delivery.eventDropped("closed")
+		return false
+	}
+	enqueuedAt := time.Now().UTC()
+	select {
+	case e.queue <- record:
+		e.delivery.eventQueuedAt(enqueuedAt)
+		return true
+	default:
+		e.delivery.eventDropped("queue_full")
+		return false
+	}
 }
 
 // RecordPolicyCheckErrorLog queues the bounded authorization-runtime failure
@@ -328,21 +356,6 @@ func (e *FirstPartyExporter) RecordPolicyCheckErrorLog(harness Harness, toolName
 		Body:       stringValue(harnessName + ".policy_check_error"),
 		Attributes: attrs,
 	}
-	return e.enqueue(record)
-}
-
-func ValidFirstPartyHarness(h Harness) bool {
-	switch h {
-	case HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi:
-		return true
-	default:
-		return false
-	}
-}
-
-// enqueue stores record under the exporter lock, counting queue and closed
-// drops. Callers must not hold e.mu.
-func (e *FirstPartyExporter) enqueue(record *logspb.LogRecord) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -356,6 +369,15 @@ func (e *FirstPartyExporter) enqueue(record *logspb.LogRecord) bool {
 		return true
 	default:
 		e.delivery.eventDropped("queue_full")
+		return false
+	}
+}
+
+func ValidFirstPartyHarness(h Harness) bool {
+	switch h {
+	case HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi:
+		return true
+	default:
 		return false
 	}
 }
