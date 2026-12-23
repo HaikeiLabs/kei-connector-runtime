@@ -53,6 +53,10 @@ func runCollector(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: invalid collector configuration: %v\n", err)
 		return 1
 	}
+	if *poll {
+		_, done := useLogFile(os.Stderr)
+		defer done()
+	}
 
 	client := keiruntime.NewABACFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)
 	lifecycleClient := keiruntime.NewLifecycleFlushClientFromConfig(cfg, time.Duration(*timeout)*time.Second)

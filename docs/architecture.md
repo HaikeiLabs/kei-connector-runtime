@@ -655,6 +655,51 @@ Without `--output jsonl` the legacy contract is unchanged: one identity line on
 stdout, the v1 body `{"runtime_version": ...}`, and exit `1` on a failure that
 a retry cannot clear.
 
+## Log files
+
+kei-proxy logs to stderr, and whatever started it decides where that goes:
+journald, a container log, or a file named by launchd. launchd never shortens
+its file. To let kei-proxy keep its own log small, set `KEI_LOG_FILE` to an
+absolute path. A `~` is not expanded.
+
+| | |
+| --- | --- |
+| Commands that use it | `serve`, `runtime heartbeat` and `collector --poll`. All others, hooks included, stay on stderr |
+| Files | `<path>`, then `<path>.1` and `<path>.2`, the oldest. Each holds at most 5 MiB, so 15 MiB per process. A single longer line is kept whole |
+| Mode | `0600`, also for a file that was there before. A missing folder is created with `0700` |
+| Not set | Nothing changes: everything goes to stderr |
+
+- **One process per file.** The process holds a lock on `<path>.lock`. A second
+  one with the same path logs `kei_log_file_unavailable` and stays on stderr, so
+  give `serve` and `runtime heartbeat` different paths. Do not use a hard link to
+  another process's log: kei-proxy does not notice that both are one file.
+- **The file cannot be used** at start: the folder is read-only, the path is a
+  link or not absolute, it ends in `.1`, `.2` or `.lock`, which are the files
+  beside a log, or stderr or stdout already goes to that file. kei-proxy logs
+  `kei_log_file_unavailable` with the reason and runs on stderr.
+- **The file cannot be written later,** for example on a full disk. That line
+  and the next ones go to stderr, after one `kei_log_file_unavailable` warning.
+  kei-proxy tries the file again after a minute.
+- **The file is deleted or renamed by something else.** kei-proxy notices within
+  a minute of logging and starts a new one. Lines written in between go to the old
+  file, so they are lost if it was deleted. To make space, stop kei-proxy first or
+  delete only `<path>.1` and `<path>.2`.
+- **Still on stderr:** a crash report, and what the command says when it cannot
+  start as asked: `--help`, a wrong argument, or, for `runtime heartbeat` and
+  `collector --poll`, a missing or invalid token or control plane URL. When
+  `serve` ends with an error, for example because of a bad
+  `KEI_PROXY_LISTEN_ADDR`, that error is on stderr and in the file. `serve` runs
+  on without a valid token, and its warnings about that are only in the file.
+  Output on stdout never moves. Keep sending stderr and stdout somewhere.
+- **At the end** the command waits as long as lines still reach the file, so a
+  slow disk costs time but no lines. A service manager may kill it first:
+  launchd waits 20 seconds by default. If the disk hangs completely, the command
+  can stay until it is killed, as it does when stderr goes to a disk that hangs.
+
+The lock file is empty and stays after kei-proxy stops. Do not delete it while
+kei-proxy runs: a second process could then use the same log. The state cleaner
+does not touch log files.
+
 ## Releases
 
 `kei-proxy` is released by `.github/workflows/release.yaml` to the shared
