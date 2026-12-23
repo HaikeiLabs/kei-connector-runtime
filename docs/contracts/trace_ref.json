@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.haikeilabs.com/kei/trace-ref-v1.schema.json",
   "title": "kei.trace-ref/v1",
-  "description": "TraceRef (ADR-054, eng spec id-through-line §4): the agent-run position of one audit record. The one shared schema for spool records, transcript records and the transcript seal binding (ADR-055). Sent only to a catalog that advertises contract_features trace_ref_v1; native_agent_id and agent_type also need subagent_fields_v1; spawned linkage and spawned_by_agent_run_id need spawned_runs_v1.",
+  "description": "TraceRef: the agent-run position of one audit record. The one shared schema for spool records, transcript records and the transcript seal binding. Sent only to a catalog that advertises contract_features trace_ref_v1; native_agent_id and agent_type also need subagent_fields_v1; spawned linkage and spawned_by_agent_run_id need spawned_runs_v1.",
   "type": "object",
   "additionalProperties": false,
   "required": ["trace_session_id", "agent_run_id", "linkage"],
