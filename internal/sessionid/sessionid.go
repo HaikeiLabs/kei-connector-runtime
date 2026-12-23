@@ -88,6 +88,7 @@ type Resolver struct {
 	harness  map[harnessKey]uuid.UUID
 	ks       map[ksKey]uuid.UUID
 	seq      uint64 // snapshots taken, guarded by mu
+	uses     uint64 // uses counted, guarded by mu
 
 	// writeMu serializes file writes, which run outside mu so a write never
 	// blocks Resolve. written is the seq of the last snapshot written.
@@ -117,6 +118,7 @@ type ksKey [sha256.Size]byte
 type entry struct {
 	session  Session
 	lastUsed time.Time
+	used     uint64               // order of last use; unlike lastUsed, safe when the clock is set back
 	runs     map[string]uuid.UUID // run_key -> agent_run_id
 	// harnessKeyed is true once a harness key points here. The session then
 	// keeps its ks key. Source alone does not say so: a pid session merged
@@ -171,7 +173,7 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 
 	if !hasHarness {
 		if e := r.live(r.ks[kk], now); e != nil {
-			e.lastUsed = now
+			r.touch(e, now)
 			return e.session, false, nil
 		}
 		e := r.mint(Session{Kind: kindCustom, HarnessSessionID: ksRef(kk), Source: SourceKS}, now)
@@ -191,7 +193,7 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 		e.harnessKeyed = true
 		r.harness[hk] = e.session.TraceSessionID
 	}
-	e.lastUsed = now
+	r.touch(e, now)
 	if req.KSToken != "" {
 		if cur := r.live(r.ks[kk], now); cur == nil || !cur.harnessKeyed {
 			if r.ks[kk] != e.session.TraceSessionID {
@@ -225,7 +227,7 @@ func (r *Resolver) runID(traceSessionID uuid.UUID, runKey string) (uuid.UUID, bo
 	if e == nil {
 		return uuid.Nil, false, ErrUnknownSession
 	}
-	e.lastUsed = now
+	r.touch(e, now)
 	if id, ok := e.runs[runKey]; ok {
 		return id, false, nil
 	}
@@ -250,9 +252,16 @@ func (r *Resolver) expired(e *entry, now time.Time) bool {
 	return r.ttl > 0 && now.Sub(e.lastUsed) > r.ttl
 }
 
+// touch records a use of e. r.mu must be held.
+func (r *Resolver) touch(e *entry, now time.Time) {
+	r.uses++
+	e.lastUsed, e.used = now, r.uses
+}
+
 func (r *Resolver) mint(s Session, now time.Time) *entry {
 	s.TraceSessionID = newV7()
-	e := &entry{session: s, lastUsed: now}
+	e := &entry{session: s}
+	r.touch(e, now)
 	r.sessions[s.TraceSessionID] = e
 	return e
 }
@@ -334,6 +343,7 @@ func (r *Resolver) adoptSession(submitted, canonical uuid.UUID, sdkOnly bool) bo
 		if e.lastUsed.After(into.lastUsed) {
 			into.lastUsed = e.lastUsed
 		}
+		into.used = max(into.used, e.used)
 		into.harnessKeyed = into.harnessKeyed || e.harnessKeyed
 		if e.session.Source == SourceHarness && into.session.Source != SourceHarness {
 			into.session = e.session

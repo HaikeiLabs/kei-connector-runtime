@@ -82,7 +82,7 @@ func TestOpenSessionMapLogsATrim(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(old) })
 	for range 2 {
 		r := openSessionMap(Config{RuntimeStateDir: dir})
@@ -96,7 +96,7 @@ func TestOpenSessionMapLogsATrim(t *testing.T) {
 	if n := strings.Count(logs.String(), "runtime_session_map_trimmed"); n != 1 {
 		t.Errorf("logged %d times over two starts, want once:\n%s", n, &logs)
 	}
-	if want := "expired=2 over_limit=0 kept=1"; !strings.Contains(logs.String(), want) {
+	if want := `"expired":2,"over_limit":0,"kept":1,"max_unused":"168h0m0s"`; !strings.Contains(logs.String(), want) {
 		t.Errorf("log lacks %q:\n%s", want, &logs)
 	}
 }

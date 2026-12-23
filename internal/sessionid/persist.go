@@ -1,6 +1,7 @@
 package sessionid
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,8 @@ type fileSession struct {
 }
 
 // MaxSessions is the most sessions a persisted Resolver keeps. Every write
-// first drops the ones unused the longest above it.
+// first drops the ones above it: process ID sessions, then those unused the
+// longest.
 const MaxSessions = 5000
 
 // Trim counts what Open dropped from the file, and what it kept.
@@ -95,6 +97,7 @@ func openWith(dir string, ttl time.Duration, now func() time.Time, write func(pa
 }
 
 func (r *Resolver) load(m fileMap, now time.Time) {
+	slices.SortFunc(m.Sessions, func(a, b fileSession) int { return a.LastUsed.Compare(b.LastUsed) })
 	for _, fs := range m.Sessions {
 		if fs.TraceSessionID.Version() != 7 || fs.Source == SourcePIDFallback {
 			continue
@@ -106,13 +109,10 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 				HarnessSessionID: fs.HarnessSessionID,
 				Source:           fs.Source,
 			},
-			lastUsed: fs.LastUsed,
-			runs:     fs.Runs,
+			runs: fs.Runs,
 		}
-		if e.lastUsed.After(now) {
-			// The clock was ahead. Such an entry must not outlive one in use.
-			e.lastUsed = now
-		}
+		r.touch(e, fs.LastUsed)
+		e.capLastUsed(now)
 		if r.expired(e, now) {
 			r.trimmed.Expired++
 			continue
@@ -266,17 +266,33 @@ func (r *Resolver) snapshotLocked() fileMap {
 	return m
 }
 
-// prune drops expired sessions, then those unused the longest above
-// MaxSessions, and every key pointing at a dropped one.
+// capLastUsed limits a last use ahead of the clock to now, so the entry does
+// not expire late.
+func (e *entry) capLastUsed(now time.Time) {
+	if e.lastUsed.After(now) {
+		e.lastUsed = now
+	}
+}
+
+// prune drops expired sessions, then sessions above MaxSessions, and every key
+// pointing at a dropped one. Process ID sessions go first, because they are
+// never saved; then those unused the longest.
 func (r *Resolver) prune(now time.Time) {
 	for id, e := range r.sessions {
+		e.capLastUsed(now)
 		if r.expired(e, now) {
 			delete(r.sessions, id)
 		}
 	}
 	if over := len(r.sessions) - MaxSessions; over > 0 {
 		entries := slices.SortedFunc(maps.Values(r.sessions), func(a, b *entry) int {
-			return a.lastUsed.Compare(b.lastUsed)
+			if aPID := a.session.Source == SourcePIDFallback; aPID != (b.session.Source == SourcePIDFallback) {
+				if aPID {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.used, b.used)
 		})
 		for _, e := range entries[:over] {
 			delete(r.sessions, e.session.TraceSessionID)

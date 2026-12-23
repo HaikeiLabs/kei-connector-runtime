@@ -105,6 +105,78 @@ func TestLimitIgnoresTimesInTheFuture(t *testing.T) {
 	}
 }
 
+// TestLimitWhenTheClockIsSetBack: loaded entries then have times ahead of the
+// clock. A write between the two lookups of one record must not drop the
+// session that record belongs to.
+func TestLimitWhenTheClockIsSetBack(t *testing.T) {
+	dir, c := t.TempDir(), newClock()
+	start := c.now()
+	writeSessions(t, dir, MaxSessions, func(int) time.Time { return start.Add(-time.Minute) })
+	r := mustOpen(t, dir, c)
+	c.set(start.Add(-2 * time.Hour))
+	first := mustResolve(t, r, harnessReq("in-use"))
+	for i := range 10 {
+		c.set(c.now().Add(time.Second))
+		s := mustResolve(t, r, harnessReq("in-use"))
+		if s.TraceSessionID != first.TraceSessionID {
+			t.Fatalf("record %d: the session in use changed its ID", i)
+		}
+		mustResolve(t, r, harnessReq(fmt.Sprintf("new-%d", i)))
+		c.set(c.now().Add(time.Millisecond))
+		if err := r.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.RunID(s.TraceSessionID, RootRun); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+	for _, s := range readSessions(t, dir) {
+		if s.LastUsed.After(c.now()) {
+			t.Fatalf("saved a last use of %s, after now (%s)", s.LastUsed, c.now())
+		}
+	}
+}
+
+// TestLimitDropsProcessIDSessionsFirst: they are never saved, so they must not
+// push saved conversations out, even when those are older.
+func TestLimitDropsProcessIDSessionsFirst(t *testing.T) {
+	dir, c := t.TempDir(), newClock()
+	r := mustOpen(t, dir, c)
+	for i := range 100 {
+		mustResolve(t, r, harnessReq(fmt.Sprintf("s-%d", i)))
+	}
+	c.set(c.now().Add(time.Hour))
+	for i := range MaxSessions {
+		mustResolve(t, r, Request{HarnessKind: "codex", HarnessSessionID: fmt.Sprint(i + 1), PIDFallback: true})
+	}
+	mustClose(t, r)
+	if got := len(readSessions(t, dir)); got != 100 {
+		t.Errorf("file holds %d conversations, want 100", got)
+	}
+	if len(r.sessions) != MaxSessions {
+		t.Errorf("memory holds %d sessions, want %d", len(r.sessions), MaxSessions)
+	}
+}
+
+// TestOpenTrimIgnoresFileOrder: sessions are not sorted in the file, so the
+// newest may come first. Open must still drop the oldest.
+func TestOpenTrimIgnoresFileOrder(t *testing.T) {
+	dir, c := t.TempDir(), newClock()
+	start := c.now()
+	writeSessions(t, dir, MaxSessions+1, func(i int) time.Time { return start.Add(-time.Duration(i) * time.Second) })
+	oldest := start.Add(-MaxSessions * time.Second)
+	mustClose(t, mustOpen(t, dir, c))
+	got := readSessions(t, dir)
+	if len(got) != MaxSessions {
+		t.Fatalf("file holds %d sessions, want %d", len(got), MaxSessions)
+	}
+	for id, s := range got {
+		if s.LastUsed.Equal(oldest) {
+			t.Errorf("kept %s, the session unused the longest", id)
+		}
+	}
+}
+
 // TestOpenTrimsOnce: a file from an older release can hold more and older
 // entries. It is trimmed at open, on disk too, and not again at the next one.
 func TestOpenTrimsOnce(t *testing.T) {

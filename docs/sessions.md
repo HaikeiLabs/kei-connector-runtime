@@ -73,7 +73,7 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 - **Writes:** kei-proxy writes a temporary file beside it and renames it into place, so a reader never sees half a file. It writes soon after a session or run is added, every five minutes to save `last_used`, and at shutdown.
 - **One writer:** only the process that owns the state directory uses the file. That is `kei-proxy serve`, or `kei-proxy runtime heartbeat` where no `serve` runs. A second one on the same directory refuses to start.
 - **Expiry:** an entry expires when it has not been used for 7 days (30 days in earlier releases). `KEI_SESSION_MAP_TTL` changes that and takes a Go duration such as `720h`; days (`30d`) are not accepted. A longer time than 7 days is used as given; there is no maximum. A value that is not valid, zero or negative is ignored without a warning, and the 7 days apply. This is not `KEI_SESSION_IDLE_TTL`, which is about daemon sessions.
-- **Size:** the file holds at most 5,000 sessions, whatever `KEI_SESSION_MAP_TTL` says. Above that, kei-proxy drops the ones unused the longest. No setting changes this limit.
+- **Size:** the file holds at most 5,000 sessions, whatever `KEI_SESSION_MAP_TTL` says. Above that, kei-proxy drops the ones unused the longest. Sessions known only by a process ID are never saved, but they count while kei-proxy runs, and they are dropped first. No setting changes this limit.
 
 ### After a restart, or when the file is gone
 

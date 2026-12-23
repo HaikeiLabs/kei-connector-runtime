@@ -312,7 +312,7 @@ func openSessionMap(cfg Config) *sessionid.Resolver {
 	}
 	if t := sessions.Trimmed(); t.Expired+t.OverLimit > 0 {
 		slog.Info("runtime_session_map_trimmed", "expired", t.Expired, "over_limit", t.OverLimit, "kept", t.Kept,
-			"max_unused", ttl, "limit", sessionid.MaxSessions)
+			"max_unused", ttl.String(), "limit", sessionid.MaxSessions)
 	}
 	return sessions
 }
