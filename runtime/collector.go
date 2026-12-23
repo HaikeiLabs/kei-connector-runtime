@@ -983,7 +983,6 @@ type skippedRecords struct {
 	harnessTool int
 	credential  int
 	unknown     int
-	malformed   int
 	// quarantined holds harness_tool records dropped since the collector
 	// state was last written, by reason code.
 	quarantined map[string]int
@@ -1053,7 +1052,7 @@ func (s *skippedRecords) add(b parsedBatch, lifecycleShipped, harnessToolShipped
 		s.credential += len(b.credential)
 	}
 	s.unknown += b.unknown
-	s.malformed += b.malformed
+	s.unsent = append(s.unsent, b.unsent...)
 }
 
 func (s skippedRecords) log(logger *slog.Logger, path string) {
@@ -1068,9 +1067,6 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 	if s.unknown > 0 {
 		logger.Warn("audit collector skipped records with an unknown event_class", "path", path, "records", s.unknown)
-	}
-	if s.malformed > 0 {
-		logger.Warn("audit collector skipped malformed records", "path", path, "records", s.malformed)
 	}
 }
 
@@ -1282,7 +1278,8 @@ type parsedBatch struct {
 	harnessTool []json.RawMessage
 	credential  []json.RawMessage
 	unknown     int
-	malformed   int
+	// unsent holds the lines that are no audit record.
+	unsent []UnsentRecord
 
 	// decisionKS is each decision's raw ks_ session (spool session_id),
 	// parallel to decisions. It is read only to resolve the trace session and
@@ -1304,7 +1301,7 @@ func parseBatch(lines []string) parsedBatch {
 	for _, l := range lines {
 		raw := []byte(l)
 		if len(raw) == 0 || raw[0] != '{' {
-			out.malformed++
+			out.unsent = append(out.unsent, unparsed(raw))
 			continue
 		}
 		var probe struct {
@@ -1312,7 +1309,7 @@ func parseBatch(lines []string) parsedBatch {
 			SessionID  string  `json:"session_id"`
 		}
 		if err := json.Unmarshal(raw, &probe); err != nil {
-			out.malformed++
+			out.unsent = append(out.unsent, unparsed(raw))
 			continue
 		}
 		class := EventClassDecision
@@ -1323,7 +1320,7 @@ func parseBatch(lines []string) parsedBatch {
 		case EventClassDecision:
 			e, ok := ParseAuditLine(l)
 			if !ok {
-				out.malformed++
+				out.unsent = append(out.unsent, unparsed(raw))
 				continue
 			}
 			out.order = append(out.order, batchRef{i: len(out.decisions)})

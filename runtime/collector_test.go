@@ -489,8 +489,8 @@ func TestParseBatchSplitsByEventClass(t *testing.T) {
 	if b.unknown != 2 {
 		t.Errorf("unknown = %d, want 2 (telemetry and empty class)", b.unknown)
 	}
-	if b.malformed != 4 {
-		t.Errorf("malformed = %d, want 4", b.malformed)
+	if len(b.unsent) != 4 {
+		t.Errorf("unsent = %+v, want 4", b.unsent)
 	}
 }
 

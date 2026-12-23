@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"time"
 )
 
@@ -17,6 +18,9 @@ const (
 	unsentCiphertext = "ciphertext_not_sent"
 	// unsentTooLarge: too large even without ciphertext.
 	unsentTooLarge = "too_large"
+	// unsentUnreadable: the line is not JSON, for example because its write was
+	// cut short.
+	unsentUnreadable = "unreadable"
 )
 
 // auditFlushBodyMax is the catalog's limit on the encoded body of an
@@ -31,6 +35,18 @@ type UnsentRecord struct {
 	// contents.
 	CatalogError string
 	Record       json.RawMessage
+}
+
+var sessionTokenField = regexp.MustCompile(`"session_id"\s*:\s*"(?:[^"\\]|\\.)*"?,?`)
+
+// unparsed returns a line that is no audit record, to keep it. A line that is
+// not JSON becomes a JSON string without the session token.
+func unparsed(line []byte) UnsentRecord {
+	if json.Valid(line) {
+		return UnsentRecord{Reason: quarantineMalformed, Record: line}
+	}
+	text, _ := json.Marshal(string(sessionTokenField.ReplaceAll(line, nil))) // a string always encodes
+	return UnsentRecord{Reason: unsentUnreadable, Record: text}
 }
 
 // addUnsent adds a record. One that was listed as sent without its ciphertext,

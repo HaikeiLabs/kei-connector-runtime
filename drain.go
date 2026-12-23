@@ -112,9 +112,12 @@ const (
 func printLeft(w io.Writer, queues []keiruntime.QueueLeft) int {
 	code := drainExitEmpty
 	for _, q := range queues {
-		if q.Unknown {
+		switch {
+		case q.Unknown:
 			_, _ = fmt.Fprintf(w, "%s: number of records left unknown: %v\n", q.Path, q.Err)
-		} else {
+		case q.NoQueue:
+			_, _ = fmt.Fprintf(w, "%s: no queue here yet\n", q.Path)
+		default:
 			_, _ = fmt.Fprintf(w, "%s: %d records left\n", q.Path, q.Left())
 		}
 		if q.Queued > 0 {
