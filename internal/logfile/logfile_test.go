@@ -118,6 +118,10 @@ func TestRefusedPaths(t *testing.T) {
 		"directory":                 {dir, os.Stderr},
 		"pipe":                      {fifo, os.Stderr},
 		"where stderr already goes": {target, redirected},
+		// These belong to the process that logs to kei.log.
+		"another's older file":  {filepath.Join(dir, "kei.log.1"), os.Stderr},
+		"another's oldest file": {filepath.Join(dir, "kei.log.2"), os.Stderr},
+		"another's lock":        {filepath.Join(dir, "kei.log.lock"), os.Stderr},
 	} {
 		if w, err := open(tc.path, tc.fallback, 10); err == nil {
 			_ = w.Close()

@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"bufio"
+	"io"
 	"log/slog"
 	"os"
 	"time"
@@ -14,54 +15,77 @@ import (
 const logFileEnv = "KEI_LOG_FILE"
 
 // useLogFile sends what this process logs to the file KEI_LOG_FILE names,
-// instead of stderr. Call it before the command starts any goroutine, and done
-// when the command ends. A file that cannot be used is reported on stderr, and
-// the command logs there as if the setting were absent.
+// instead of stderr, which the command got as its stderr. It returns where the
+// command writes from now on. Call it before the command starts anything that
+// logs, and done when the command ends. Call it only once the arguments and
+// settings are good: what is wrong with them belongs where the user looks. A file that cannot be used is reported
+// on stderr, and the command logs there as if the setting were absent.
+func useLogFile(stderr io.Writer) (out io.Writer, done func()) {
+	path := os.Getenv(logFileEnv)
+	if path == "" {
+		return stderr, func() {}
+	}
+	file, err := logfile.Open(path, os.Stderr)
+	if err == nil {
+		if done, err = moveLogs(file, logStuckAfter); err == nil {
+			return os.Stderr, done
+		}
+		_ = file.Close()
+	}
+	slog.Warn("kei_log_file_unavailable", "path", path, "error", err, "hint", "this process logs to stderr")
+	return stderr, func() {}
+}
+
+// logStuckAfter is how long the end of a command waits for one line to reach
+// the file. It waits longer as long as lines still move.
+const logStuckAfter = 5 * time.Second
+
+// moveLogs sends this process's log to file until done is called.
 //
 // Structured messages go straight to the file. Plain messages are written to
 // os.Stderr all over the program, so that becomes a pipe to the same file. The
 // Go runtime writes a crash to the real stderr, past the pipe.
-func useLogFile() (done func()) {
-	path := os.Getenv(logFileEnv)
-	if path == "" {
-		return func() {}
-	}
-	stderr, logger := os.Stderr, slog.Default()
-	file, err := logfile.Open(path, stderr)
-	if err != nil {
-		slog.Warn("kei_log_file_unavailable", "path", path, "error", err, "hint", "this process logs to stderr")
-		return func() {}
-	}
+func moveLogs(file io.WriteCloser, stuckAfter time.Duration) (done func(), err error) {
 	r, w, err := os.Pipe()
 	if err != nil {
-		_ = file.Close()
-		slog.Warn("kei_log_file_unavailable", "path", path, "error", err, "hint", "this process logs to stderr")
-		return func() {}
+		return nil, err
 	}
-	copied := make(chan struct{})
+	copied, moved := make(chan struct{}), make(chan struct{}, 1)
 	go func() {
 		defer close(copied)
+		// Here and not in done, which must not wait for a disk that hangs.
+		defer func() { _ = file.Close() }()
 		lines := bufio.NewReader(r)
 		for {
 			line, err := lines.ReadBytes('\n')
 			if len(line) > 0 {
 				_, _ = file.Write(line)
+				select {
+				case moved <- struct{}{}:
+				default:
+				}
 			}
 			if err != nil {
 				return
 			}
 		}
 	}()
+	stderr, logger := os.Stderr, slog.Default()
 	os.Stderr = w
 	slog.SetDefault(slog.New(slog.NewJSONHandler(file, nil)))
 	return func() {
 		slog.SetDefault(logger)
 		os.Stderr = stderr
 		_ = w.Close()
-		select {
-		case <-copied:
-		case <-time.After(time.Second): // a child process still holds the pipe
+		for {
+			select {
+			case <-copied:
+				return
+			case <-moved:
+			case <-time.After(stuckAfter):
+				slog.Warn("kei_log_file_incomplete", "hint", "the log file did not take the last lines before this process ended")
+				return
+			}
 		}
-		_ = file.Close()
-	}
+	}, nil
 }

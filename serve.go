@@ -46,7 +46,6 @@ const (
 // separate from the one-shot stdin/stdout commands so existing harnesses keep
 // their process protocol unchanged.
 func runServe(args []string) int {
-	defer useLogFile()()
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "serve does not accept positional arguments")
 		return 1
@@ -56,6 +55,10 @@ func runServe(args []string) int {
 	defer stop()
 	cfg := configFromEnv()
 	hidePlaceholderFromChildren(cfg)
+	if _, err := newSessionCredentialStore(cfg); err == nil { // else serve ends with this error
+		_, done := useLogFile(os.Stderr)
+		defer done()
+	}
 	return runServeContext(ctx, cfg, runtimeSocketPathFromEnv(), envOr("KEI_PROXY_LISTEN_ADDR", defaultListenAddr))
 }
 

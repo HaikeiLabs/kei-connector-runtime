@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -42,6 +43,7 @@ type Writer struct {
 }
 
 // Open returns a Writer for the file at path, an absolute path. It fails if
+// path has the name of an older file or a lock, which may belong to another log,
 // the file cannot be opened, if another process writes to it, or if fallback
 // or standard output already goes there.
 func Open(path string, fallback io.Writer) (*Writer, error) {
@@ -51,6 +53,11 @@ func Open(path string, fallback io.Writer) (*Writer, error) {
 func open(path string, fallback io.Writer, limit int64) (*Writer, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("%q is not an absolute path", path)
+	}
+	for _, suffix := range []string{".1", ".2", ".lock"} {
+		if strings.HasSuffix(path, suffix) {
+			return nil, fmt.Errorf("%s ends in %s, which is kept for the files beside a log", path, suffix)
+		}
 	}
 	switch info, err := os.Lstat(path); {
 	case errors.Is(err, fs.ErrNotExist):

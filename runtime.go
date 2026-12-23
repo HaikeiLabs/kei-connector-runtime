@@ -36,7 +36,6 @@ func runRuntime(args []string) int {
 	case "bootstrap":
 		return runRuntimeBootstrap(args[1:], os.Stdout, os.Stderr, configFromEnv(), NewRuntimeClient)
 	case "heartbeat":
-		defer useLogFile()()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runRuntimeHeartbeat(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr, configFromEnv(), os.Getenv, NewRuntimeClient)
@@ -133,6 +132,11 @@ func runRuntimeHeartbeat(ctx context.Context, args []string, stdin io.Reader, st
 	if *output == "jsonl" {
 		return runRuntimeHeartbeatJSONL(ctx, cfg, getenv, stdout, stderr, *timeout, *interval, *parentStdin, newClient)
 	}
+	if cfg.IsRuntime() && cfg.Validate() == nil { // else bootstrap ends with this error
+		var done func()
+		stderr, done = useLogFile(stderr)
+		defer done()
+	}
 	stateDir, owned := claimHeartbeatStateDir(cfg, stderr)
 	if owned {
 		return heartbeatExitTransient
@@ -202,6 +206,8 @@ func runRuntimeHeartbeatJSONL(ctx context.Context, cfg Config, getenv func(strin
 		fmt.Fprintf(stderr, "runtime heartbeat failed: %v\n", envErr)
 		return heartbeatExitConfig
 	}
+	stderr, done := useLogFile(stderr)
+	defer done()
 	stateDir, owned := claimHeartbeatStateDir(cfg, stderr)
 	if owned {
 		events.Terminal(keiruntime.ReasonConfigInvalid)
