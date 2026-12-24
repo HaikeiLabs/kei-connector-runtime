@@ -34,9 +34,9 @@ func (f canonicalFunc) IsCanonicalSession(ctx context.Context, id string) (bool,
 	return f(ctx, id)
 }
 
-type auditFunc func(context.Context) bool
+type auditFunc func(context.Context) (bool, error)
 
-func (f auditFunc) UnderOneFlushBatch(ctx context.Context) bool { return f(ctx) }
+func (f auditFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }
 
 func testUploadItem(t *testing.T, size int) UploadItem {
 	t.Helper()
@@ -66,11 +66,12 @@ func testUploadItem(t *testing.T, size int) UploadItem {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := envelope.Marshal()
+	metadata := UploadMetadata{Trace: traceref.TraceRef{TraceSessionID: uuid.MustParse(binding.TraceSessionID), AgentRunID: uuid.MustParse(binding.AgentRunID), Linkage: traceref.LinkageNone}, SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: digest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, PlainBytes: size, FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: PipelineVersion}
+	returnItem, err := NewUploadItemFromSealedChunk(SealedChunk{Envelope: envelope, PipelineVersion: PipelineVersion, PlainBytes: size, RecordCount: 1, FirstRecordSeq: 1, LastRecordSeq: 1}, metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return UploadItem{Metadata: UploadMetadata{Trace: traceref.TraceRef{TraceSessionID: uuid.MustParse(binding.TraceSessionID), AgentRunID: uuid.MustParse(binding.AgentRunID), Linkage: traceref.LinkageNone}, SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: digest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: PipelineVersion}, Ciphertext: encoded}
+	return returnItem
 }
 func testBacklog(t *testing.T, cap int64) *DurableBacklog {
 	t.Helper()
@@ -126,11 +127,11 @@ func TestUploaderDisabledDropsAndCountsBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Add(testUploadItem(t, 128)); err != nil {
+	if err := b.add(testUploadItem(t, 128)); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
-	u := Uploader{Backlog: b, Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) { calls++; return BatchResponse{}, nil }), Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: false} }}
+	u := Uploader{Backlog: b, Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) { calls++; return BatchResponse{}, nil }), Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: false} }, Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }), Audit: auditFunc(func(context.Context) (bool, error) { return true, nil })}
 	if err := u.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -190,12 +191,12 @@ func TestHTTPBatchCreateMultipartWireContract(t *testing.T) {
 
 func TestUploaderHonorsRetryAfterAndItemRetryDisposition(t *testing.T) {
 	b := testBacklog(t, 1<<20)
-	_ = b.Add(testUploadItem(t, 64))
+	_ = b.add(testUploadItem(t, 64))
 	var waits []time.Duration
 	calls := 0
 	u := Uploader{Backlog: b, Settings: func() EffectiveSettings {
 		return EffectiveSettings{Known: true, Enabled: true, BytesPerMinute: DefaultTranscriptBudget, BurstBytes: DefaultTranscriptBurst}
-	}, Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }, Transport: uploadFunc(func(_ context.Context, _ []UploadItem) (BatchResponse, error) {
+	}, Sleep: func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }, Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }), Audit: auditFunc(func(context.Context) (bool, error) { return true, nil }), Transport: uploadFunc(func(_ context.Context, _ []UploadItem) (BatchResponse, error) {
 		calls++
 		if calls == 1 {
 			return BatchResponse{}, &UploadHTTPError{StatusCode: 429, RetryAfter: "7"}
@@ -217,59 +218,114 @@ func TestUploaderHonorsRetryAfterAndItemRetryDisposition(t *testing.T) {
 }
 
 func TestUploaderRetryNoneDropsAndCountsReason(t *testing.T) {
-	var reason string
 	b := testBacklog(t, 1<<20)
-	if err := b.Add(testUploadItem(t, 64)); err != nil {
+	if err := b.add(testUploadItem(t, 64)); err != nil {
 		t.Fatal(err)
 	}
-	u := Uploader{Backlog: b, Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Drop: func(r string, n int64) {
-		reason = r
-		if n != 1 {
-			t.Errorf("drop count=%d", n)
-		}
-	}, Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) {
+	u := Uploader{Backlog: b, Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }), Audit: auditFunc(func(context.Context) (bool, error) { return true, nil }), Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) {
 		return BatchResponse{Results: []BatchResult{{Index: 0, Status: "rejected", Reason: "TRANSCRIPT_SIGNATURE_INVALID", Retry: "NONE"}}}, nil
 	})}
 	if err := u.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if reason != "upload_rejected" {
-		t.Fatalf("drop reason=%q", reason)
+	if counts := b.DropCounts(); counts["upload_rejected"] != 1 {
+		t.Fatalf("default drop counts=%v", counts)
 	}
 	if n, _ := b.Bytes(); n != 0 {
 		t.Fatalf("backlog bytes=%d", n)
 	}
 }
 
-func TestUploaderWaitsForCanonicalIDAndDoesNotShareAuthorizeLock(t *testing.T) {
-	b := testBacklog(t, 1<<20)
-	_ = b.Add(testUploadItem(t, 64))
-	started := make(chan struct{})
-	release := make(chan struct{})
-	u := Uploader{Backlog: b, Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Canonical: canonicalFunc(func(context.Context, string) (bool, error) { close(started); <-release; return true, nil }), Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) {
-		return BatchResponse{Results: []BatchResult{{Status: "created"}}}, nil
-	})}
-	done := make(chan error, 1)
-	go func() { done <- u.Flush(context.Background()) }()
-	<-started
-	// This path intentionally has no dependency on uploader locks or its HTTP client.
-	authorizeDone := make(chan struct{})
-	go func() { close(authorizeDone) }()
-	select {
-	case <-authorizeDone:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("authorize path was blocked by transcript uploader")
+func TestValidateSealedUploadRejectsPlaintextAndBindingMismatches(t *testing.T) {
+	base := testUploadItem(t, 64)
+	plain := base
+	plain.Ciphertext = []byte("unredacted plaintext record")
+	if err := ValidateSealedUpload(plain); err == nil {
+		t.Fatal("plaintext/non-envelope payload was accepted")
 	}
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name   string
+		mutate func(*UploadItem)
+	}{
+		{name: "trace session", mutate: func(i *UploadItem) {
+			i.Metadata.Trace.TraceSessionID = uuid.MustParse("0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70")
+		}},
+		{name: "agent run", mutate: func(i *UploadItem) {
+			i.Metadata.Trace.AgentRunID = uuid.MustParse("0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70")
+		}},
+		{name: "source", mutate: func(i *UploadItem) { i.Metadata.SourceID = "src_other" }},
+		{name: "chunk sequence", mutate: func(i *UploadItem) { i.Metadata.ChunkSeq++ }},
+		{name: "first record", mutate: func(i *UploadItem) { i.Metadata.FirstRecordSeq++ }},
+		{name: "last record", mutate: func(i *UploadItem) { i.Metadata.LastRecordSeq++ }},
+		{name: "tail", mutate: func(i *UploadItem) { i.Metadata.Tail = true }},
+		{name: "content digest", mutate: func(i *UploadItem) { i.Metadata.ContentDigest = "hmac-sha256:dk_02:" + strings.Repeat("b", 64) }},
+		{name: "recipient IDs", mutate: func(i *UploadItem) { i.Metadata.RecipientKeyIDs = []string{"rk_other"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := base
+			item.Metadata = base.Metadata
+			item.Metadata.RecipientKeyIDs = append([]string(nil), base.Metadata.RecipientKeyIDs...)
+			tc.mutate(&item)
+			if err := ValidateSealedUpload(item); err == nil {
+				t.Fatal("binding mismatch was accepted")
+			}
+		})
+	}
+}
+
+func TestUploaderCanonicalAndAuditGatesFailClosed(t *testing.T) {
+	okCanonical := canonicalFunc(func(context.Context, string) (bool, error) { return true, nil })
+	okAudit := auditFunc(func(context.Context) (bool, error) { return true, nil })
+	cases := []struct {
+		name      string
+		canonical CanonicalSession
+		audit     AuditYield
+		wantErr   bool
+	}{
+		{name: "canonical nil", audit: okAudit, wantErr: true},
+		{name: "canonical unavailable", canonical: canonicalFunc(func(context.Context, string) (bool, error) { return false, errors.New("resolver down") }), audit: okAudit, wantErr: true},
+		{name: "canonical false", canonical: canonicalFunc(func(context.Context, string) (bool, error) { return false, nil }), audit: okAudit},
+		{name: "audit nil", canonical: okCanonical, wantErr: true},
+		{name: "audit unavailable", canonical: okCanonical, audit: auditFunc(func(context.Context) (bool, error) { return false, errors.New("spool status unavailable") }), wantErr: true},
+		{name: "audit false", canonical: okCanonical, audit: auditFunc(func(context.Context) (bool, error) { return false, nil })},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBacklog(t, 1<<20)
+			if err := b.add(testUploadItem(t, 64)); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			u := Uploader{Backlog: b, Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) {
+				calls++
+				return BatchResponse{Results: []BatchResult{{Index: 0, Status: "created"}}}, nil
+			}), Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Canonical: tc.canonical, Audit: tc.audit}
+			err := u.Flush(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Flush error=%v wantErr=%t", err, tc.wantErr)
+			}
+			if calls != 0 {
+				t.Fatalf("upload calls=%d with failed/unready gate", calls)
+			}
+			if n, _ := b.Bytes(); n == 0 {
+				t.Fatal("gate failure removed queued chunk")
+			}
+		})
+	}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	if _, err := NewHeartbeatUploader(testBacklog(t, 1<<20), uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) { return BatchResponse{}, nil }), coordinator, nil, okAudit); err == nil {
+		t.Fatal("constructor accepted nil canonical gate")
+	}
+	if _, err := NewHeartbeatUploader(testBacklog(t, 1<<20), uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) { return BatchResponse{}, nil }), coordinator, okCanonical, nil); err == nil {
+		t.Fatal("constructor accepted nil audit gate")
 	}
 }
 
 func TestShutdownFlushDeadlineKeepsBlockedChunk(t *testing.T) {
 	b := testBacklog(t, 1<<20)
-	_ = b.Add(testUploadItem(t, 64))
-	u := Uploader{Backlog: b, Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Transport: uploadFunc(func(ctx context.Context, _ []UploadItem) (BatchResponse, error) {
+	_ = b.add(testUploadItem(t, 64))
+	u := Uploader{Backlog: b, Settings: func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true} }, Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }), Audit: auditFunc(func(context.Context) (bool, error) { return true, nil }), Transport: uploadFunc(func(ctx context.Context, _ []UploadItem) (BatchResponse, error) {
 		<-ctx.Done()
 		return BatchResponse{}, ctx.Err()
 	})}
@@ -304,7 +360,7 @@ func TestMemoryBackedBacklogCapsAtEightMiBAndCountsDrops(t *testing.T) {
 	// JSON/base64 storage exceeds the cap after four insertions; old sealed
 	// files are dropped rather than allowing memory-backed storage to grow.
 	for i := 0; i < 6; i++ {
-		if err := b.Add(testUploadItem(t, 2<<20)); err != nil {
+		if err := b.add(testUploadItem(t, 2<<20)); err != nil {
 			t.Fatal(err)
 		}
 	}

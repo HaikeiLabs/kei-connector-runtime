@@ -56,9 +56,31 @@ type UploadMetadata struct {
 	PipelineVersion string            `json:"pipeline_version"`
 }
 
+// UploadItem is ciphertext plus C6 metadata. Construct items with
+// NewUploadItemFromSealedChunk so the uploader path begins at the C8b sealer.
+// The type boundary cannot prove records were redacted before sealing; that is
+// owned by ChunkRecords/Sealer. Validation below rejects plaintext and broken bindings.
 type UploadItem struct {
 	Metadata   UploadMetadata `json:"metadata"`
 	Ciphertext []byte         `json:"ciphertext"`
+}
+
+// NewUploadItemFromSealedChunk is the only supported queue-ingress path. C8b
+// owns redaction and sealing; this function verifies the sealed header and its
+// metadata identity but deliberately never decodes ciphertext content.
+func NewUploadItemFromSealedChunk(chunk SealedChunk, metadata UploadMetadata) (UploadItem, error) {
+	if metadata.PipelineVersion != chunk.PipelineVersion || metadata.RecordCount != chunk.RecordCount || metadata.PlainBytes != chunk.PlainBytes || metadata.FirstRecordSeq != chunk.FirstRecordSeq || metadata.LastRecordSeq != chunk.LastRecordSeq {
+		return UploadItem{}, errors.New("transcript metadata does not match C8b sealed chunk")
+	}
+	ciphertext, err := chunk.Envelope.Marshal()
+	if err != nil {
+		return UploadItem{}, err
+	}
+	item := UploadItem{Metadata: metadata, Ciphertext: ciphertext}
+	if err := ValidateSealedUpload(item); err != nil {
+		return UploadItem{}, err
+	}
+	return item, nil
 }
 
 // BatchResult mirrors the per-item C6 response. Retry is meaningful only for
@@ -174,10 +196,11 @@ func writeMIMEPart(w *multipart.Writer, id, contentType string, data []byte) err
 // DurableBacklog is a file-backed FIFO. Files contain sealed envelopes and
 // metadata only; each insertion/deletion is atomic with respect to the queue.
 type DurableBacklog struct {
-	mu       sync.Mutex
-	dir      string
-	capBytes int64
-	dropped  func(reason string, count int64)
+	mu         sync.Mutex
+	dir        string
+	capBytes   int64
+	dropped    func(reason string, count int64)
+	dropCounts map[string]int64
 }
 
 func NewDurableBacklog(dir string, capBytes int64, memoryBacked bool, dropped func(string, int64)) (*DurableBacklog, error) {
@@ -196,10 +219,19 @@ func NewDurableBacklog(dir string, capBytes int64, memoryBacked bool, dropped fu
 	if err := os.Chmod(dir, 0700); err != nil {
 		return nil, err
 	}
-	return &DurableBacklog{dir: dir, capBytes: capBytes, dropped: dropped}, nil
+	return &DurableBacklog{dir: dir, capBytes: capBytes, dropped: dropped, dropCounts: make(map[string]int64)}, nil
 }
 
-func (b *DurableBacklog) Add(item UploadItem) error {
+// AddSealedChunk persists only output from the C8b sealed-chunk boundary.
+func (b *DurableBacklog) AddSealedChunk(chunk SealedChunk, metadata UploadMetadata) error {
+	item, err := NewUploadItemFromSealedChunk(chunk, metadata)
+	if err != nil {
+		return fmt.Errorf("refuse invalid C8b sealed transcript chunk: %w", err)
+	}
+	return b.add(item)
+}
+
+func (b *DurableBacklog) add(item UploadItem) error {
 	if err := ValidateSealedUpload(item); err != nil {
 		return fmt.Errorf("refuse invalid sealed transcript chunk: %w", err)
 	}
@@ -210,9 +242,7 @@ func (b *DurableBacklog) Add(item UploadItem) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if int64(len(encoded)) > b.capBytes {
-		if b.dropped != nil {
-			b.dropped("backlog_overflow", 1)
-		}
+		b.recordDropLocked("backlog_overflow", 1)
 		return nil
 	}
 	name := fmt.Sprintf("%020d-%x.json", time.Now().UnixNano(), hashName(encoded))
@@ -300,9 +330,7 @@ func (b *DurableBacklog) enforceCapLocked() error {
 			return err
 		}
 		total -= e.size
-		if b.dropped != nil {
-			b.dropped("backlog_overflow", 1)
-		}
+		b.recordDropLocked("backlog_overflow", 1)
 	}
 	return nil
 }
@@ -359,11 +387,37 @@ func (b *DurableBacklog) DiscardAll(reason string) error {
 		if err := os.Remove(filepath.Join(b.dir, entry.name)); err != nil {
 			return err
 		}
-		if b.dropped != nil {
-			b.dropped(reason, 1)
-		}
+		b.recordDropLocked(reason, 1)
 	}
 	return nil
+}
+
+// RecordDrop records countable loss accounting even when no external lifecycle
+// exporter is configured. The optional callback is an additional sink.
+func (b *DurableBacklog) RecordDrop(reason string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.recordDropLocked(reason, 1)
+}
+
+func (b *DurableBacklog) recordDropLocked(reason string, count int64) {
+	if b.dropCounts == nil {
+		b.dropCounts = make(map[string]int64)
+	}
+	b.dropCounts[reason] += count
+	if b.dropped != nil {
+		b.dropped(reason, count)
+	}
+}
+
+func (b *DurableBacklog) DropCounts() map[string]int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	counts := make(map[string]int64, len(b.dropCounts))
+	for reason, count := range b.dropCounts {
+		counts[reason] = count
+	}
+	return counts
 }
 
 func (b *DurableBacklog) Bytes() (int64, error) {
@@ -396,21 +450,23 @@ func SettingsFromHeartbeat(cfg keiruntime.TranscriptCaptureConfig, now time.Time
 	return EffectiveSettings{Known: true, Enabled: cfg.State == keiruntime.TranscriptCaptureEnabled, Epoch: cfg.Epoch, BytesPerMinute: DefaultTranscriptBudget, BurstBytes: DefaultTranscriptBurst, FlushTimeout: DefaultTranscriptFlush}
 }
 
-// NewHeartbeatUploader binds settings to the runtime's validated heartbeat
-// coordinator snapshot; nil coordinator remains fail-closed.
-func NewHeartbeatUploader(backlog *DurableBacklog, transport UploadTransport, coordinator *keiruntime.TranscriptCaptureCoordinator) *Uploader {
-	return &Uploader{Backlog: backlog, Transport: transport, Settings: func() EffectiveSettings {
-		if coordinator == nil {
-			return EffectiveSettings{}
-		}
+// NewHeartbeatUploader requires both isolation gates and binds settings to the
+// runtime's validated heartbeat snapshot. Missing dependencies fail at construction.
+func NewHeartbeatUploader(backlog *DurableBacklog, transport UploadTransport, coordinator *keiruntime.TranscriptCaptureCoordinator, canonical CanonicalSession, audit AuditYield) (*Uploader, error) {
+	if backlog == nil || transport == nil || coordinator == nil || canonical == nil || audit == nil {
+		return nil, errors.New("transcript uploader requires backlog, transport, heartbeat, canonical-session and audit-yield dependencies")
+	}
+	return &Uploader{Backlog: backlog, Transport: transport, Canonical: canonical, Audit: audit, Settings: func() EffectiveSettings {
 		return SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
-	}}
+	}}, nil
 }
 
 type CanonicalSession interface {
 	IsCanonicalSession(context.Context, string) (bool, error)
 }
-type AuditYield interface{ UnderOneFlushBatch(context.Context) bool }
+type AuditYield interface {
+	UnderOneFlushBatch(context.Context) (bool, error)
+}
 type DropCounter func(reason string, count int64)
 
 type Uploader struct {
@@ -455,6 +511,12 @@ func (u *Uploader) Flush(ctx context.Context) error {
 	if u.Backlog == nil || u.Transport == nil || u.Settings == nil {
 		return errors.New("transcript uploader is not configured")
 	}
+	if u.Canonical == nil {
+		return errors.New("canonical-session gate unavailable; refusing transcript upload")
+	}
+	if u.Audit == nil {
+		return errors.New("audit-spool gate unavailable; refusing transcript upload")
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -476,16 +538,18 @@ func (u *Uploader) Flush(ctx context.Context) error {
 		if err := ValidateSealedUpload(item); err != nil {
 			return fmt.Errorf("invalid durable sealed transcript chunk: %w", err)
 		}
-		if u.Canonical != nil {
-			ok, err := u.Canonical.IsCanonicalSession(ctx, item.Metadata.Trace.TraceSessionID.String())
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return nil
-			}
+		canonical, err := u.Canonical.IsCanonicalSession(ctx, item.Metadata.Trace.TraceSessionID.String())
+		if err != nil {
+			return fmt.Errorf("canonical-session gate unavailable: %w", err)
 		}
-		if u.Audit != nil && !u.Audit.UnderOneFlushBatch(ctx) {
+		if !canonical {
+			return nil
+		}
+		yield, err := u.Audit.UnderOneFlushBatch(ctx)
+		if err != nil {
+			return fmt.Errorf("audit-spool yield gate unavailable: %w", err)
+		}
+		if !yield {
 			return nil
 		}
 		if !u.takeBudget(settings, int64(len(item.Ciphertext))) {
@@ -507,6 +571,9 @@ func (u *Uploader) Flush(ctx context.Context) error {
 			return errors.New("transcript batchCreate response index/count mismatch")
 		}
 		result := resp.Results[0]
+		if result.Status == "rejected" && (result.Reason == "" || (result.Retry != "NONE" && result.Retry != "LATER")) {
+			return errors.New("invalid transcript rejected result: reason and retry disposition are required")
+		}
 		switch result.Status {
 		case "created", "duplicate", "replaced_tail", "stale_tail":
 			if err := u.Backlog.Remove(path); err != nil {
@@ -524,8 +591,10 @@ func (u *Uploader) Flush(ctx context.Context) error {
 			if result.Retry != "NONE" {
 				return fmt.Errorf("invalid transcript retry disposition %q", result.Retry)
 			}
+			reason := dropReason(result.Reason)
+			u.Backlog.RecordDrop(reason)
 			if u.Drop != nil {
-				u.Drop(dropReason(result.Reason), 1)
+				u.Drop(reason, 1)
 			}
 			if err := u.Backlog.Remove(path); err != nil {
 				return err
@@ -645,14 +714,27 @@ func ParseRetryAfterSeconds(value string) (time.Duration, bool) {
 // Ensure a sealed envelope is used to construct queue entries; this helper
 // rejects malformed/unsigned objects before they can enter durable storage.
 func ValidateSealedUpload(item UploadItem) error {
-	if err := item.Metadata.Trace.Validate(); err != nil {
+	m := item.Metadata
+	if err := m.Trace.Validate(); err != nil {
 		return fmt.Errorf("invalid transcript TraceRef: %w", err)
 	}
 	env, err := seal.Parse(item.Ciphertext)
 	if err != nil {
 		return err
 	}
-	if env.Header.Binding.TraceSessionID != item.Metadata.Trace.TraceSessionID.String() || env.Header.Binding.SourceID != item.Metadata.SourceID || env.Header.Binding.ChunkSeq != item.Metadata.ChunkSeq || env.Header.Binding.ContentDigest != item.Metadata.ContentDigest {
+	if m.RecordCount < 1 || m.RecordCount > MaxChunkRecords || m.PlainBytes < 1 || m.PlainBytes > MaxChunkBytes || m.FirstRecordSeq == 0 || m.LastRecordSeq < m.FirstRecordSeq || m.HarnessKind == "" || m.PipelineVersion == "" {
+		return errors.New("transcript metadata is incomplete or out of bounds")
+	}
+	if m.FirstObservedAt != nil && m.LastObservedAt != nil && m.LastObservedAt.Before(*m.FirstObservedAt) {
+		return errors.New("transcript metadata observed-at range is reversed")
+	}
+	for reason, count := range m.Redactions {
+		if reason == "" || count < 0 {
+			return errors.New("transcript redaction metadata is invalid")
+		}
+	}
+	binding := env.Header.Binding
+	if binding.AgentRunID != m.Trace.AgentRunID.String() || binding.TraceSessionID != m.Trace.TraceSessionID.String() || binding.SourceID != m.SourceID || binding.ChunkSeq != m.ChunkSeq || binding.FirstRecordSeq != m.FirstRecordSeq || binding.LastRecordSeq != m.LastRecordSeq || binding.Tail != m.Tail || binding.ContentDigest != m.ContentDigest {
 		return errors.New("transcript metadata does not match sealed binding")
 	}
 	ids := make([]string, len(env.Header.Wraps))
