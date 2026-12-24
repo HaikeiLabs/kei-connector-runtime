@@ -87,7 +87,7 @@ check-and-open guarantee against a concurrent process that can mutate those
 directories; use OS-level isolation when that threat is in scope.
 
 A request may carry the SDK's own agent run in `trace`, so a delegated
-subagent's calls join its parent in the audit trail (ADR-054):
+subagent's calls join its parent in the audit trail:
 
 ```json
 {"trace": {"agent_run_id": "<uuidv7>", "parent_agent_run_id": "<uuidv7>", "linkage": "sdk"}}
@@ -121,7 +121,7 @@ before policy matching. The harness keeps the MCP client and executes the
 upstream call itself after a permit; the runtime receives only tool metadata
 for catalog registration and never receives or proxies MCP call payloads.
 
-(The ADR-035 preflight/consume plan routes remain removed; complete-plan
+(The preflight/consume plan routes remain removed; complete-plan
 authorization is a local decision, not a replacement invoke path.)
 
 V1 socket behavior is
@@ -205,7 +205,7 @@ retained for harnesses that have not yet migrated.
 
 ### `GET /v1/model-config`: model credentials by reference
 
-ADR-051 (HaikeiLabs/kei) moves model API keys off the socket. Coding harnesses
+Model API keys are kept off the socket. Coding harnesses
 run as the runtime's OS user, to reach this socket and to get connector
 credentials injected, so anything the socket returns is within their reach.
 The runtime therefore names where an `api_key` profile's key is stored, and
@@ -233,7 +233,7 @@ helper does that read.
 |---|---|
 | `agent_id`, `profile_id` | The selected agent and profile (see the `agent_id` and `profile_id` query parameters above) |
 | `auth_type` | `api_key` or `none` |
-| `credential_source` | `delivered` (credential sync wrote the key), `reference` (the customer wrote it, HAI-1190), or absent when the control plane does not send it |
+| `credential_source` | `delivered` (credential sync wrote the key), `reference` (the customer wrote it), or absent when the control plane does not send it |
 | `secret_ref` | Where the key is: `aws-secrets-manager://<region>/<name>`, `https://<vault>.vault.azure.net/secrets/<name>[/<version>]` or `projects/<project>/secrets/<name>[/versions/<n>]`. A location, not a secret: reading it needs store permission. Only for `api_key`. |
 | `credential` | **Deprecated.** The key itself, during the compatibility window only (below). Always `""` for `auth_type` `none`. |
 | `credential_error` | `credential_unavailable` when the runtime could not read the deprecated key; `secret_ref` still answers |
@@ -310,7 +310,7 @@ tool by its name against `tool_policies` even when the catalog has no tool
 registration for it. Registered tools continue through their existing routes.
 
 Both the PEP and the PDP run in the same daemon process. The PDP evaluates
-policy locally from an unsigned canonical JSON bundle (ADR-026), and the PEP
+policy locally from an unsigned canonical JSON bundle, and the PEP
 enforces the result on every governed invocation without a round trip to the
 catalog. The socket route proposed in the closed PR #65 was rejected because
 it called the catalog authorize endpoint per request and did not authenticate
@@ -391,7 +391,7 @@ ID as `X-Kei-Session`.
 With `KEI_CREDENTIAL_RELEASE=identity` (default `legacy`, which changes
 nothing), a linked user `PUT /v1/session` or an accepted principal session makes
 one call to the identity service's
-`POST /api/v1/connectorCredentials:resolve` (ADR-032 I11) with the runtime token
+`POST /api/v1/connectorCredentials:resolve` with the runtime token
 and the subject's token in `X-Kei-Subject-Token`. A tokenless owner session may
 also load credentials when the fresh verified bundle contains a linked identity
 for the exact installation-owner user; the daemon uses that identity's subject
@@ -404,7 +404,7 @@ Principal sessions use the principal token from the verified bundle and never
 accept a caller-supplied token; their releases are tool-bound and shared-only.
 The client does not follow redirects, so runtime and subject credentials cannot
 be forwarded to a redirect target. Credentials live only in each session's daemon-
-memory store (ADR-034, owner option A). Ending a session, owner-session reconciliation on
+memory store. Ending a session, owner-session reconciliation on
 bundle refresh, revocation, or daemon exit zeroes and drops that session's
 credentials. A provider 401 triggers one single-provider re-fetch and one retry,
 and after that the call is denied. The daemon sets `RLIMIT_CORE=0` so it never
@@ -418,10 +418,10 @@ routes listed above use that same-UID boundary without a bearer token; session
 creation and command execution remain token-authenticated. Credentialed work runs
 inside the daemon instead, through the route below.
 
-### Removed: `POST /v1/connectors:invoke` (HAI-724)
+### Removed: `POST /v1/connectors:invoke`
 
 The daemon no longer executes connector API calls and `kei-proxy connector
-invoke` is gone (ADR-039: the runtime is decision-only; the ADR-035
+invoke` is gone (the runtime is decision-only; the
 preflight/consume plan path went with it). The socket answers `404` for
 `POST /v1/connectors:invoke`, `POST /v1/preflight` and `POST /v1/consume`.
 Credential resolution for `POST /v1/commands:run` (below) is unchanged.
@@ -443,7 +443,7 @@ unresolved. The daemon:
 2. **Resolves each reference.** With connector descriptors in the bundle,
    an `opaque_ref` reference must equal the descriptor's `credential_ref` and
    resolves from the tenant secret store inside the daemon (from daemon
-   memory for a `shared` connector, see HAI-1071 below), with the same deny
+   memory for a `shared` connector, see below), with the same deny
    codes; a `per_user`
    `oauth` reference resolves from the session-held credential. Without
    descriptors, only the `token`/`access_token` field of a session OAuth
@@ -460,7 +460,7 @@ unresolved. The daemon:
    value is not.
 5. **Writes** a `kei.proxy-run-event/v1` audit event.
 
-**MCP route key (ADR-036 §4.4).** When the `/mcp/{slug}` listener is enabled
+**MCP route key.** When the `/mcp/{slug}` listener is enabled
 (`KEI_PROXY_MCP_LISTEN_ADDR`, default `127.0.0.1:8086`) and the request names
 a live, linked named session, the daemon mints a route key for that session,
 its agent (`agent_id`, else the runtime identity's agent) and `harness_kind`
@@ -526,7 +526,7 @@ no credential, secret reference or secret backend; credentials come only from
 
 ### `POST /v1/credentials:release` (`KEI_CREDENTIAL_RELEASE=identity`)
 
-A sibling of `/v1/authorize` on the owner-only socket (HAI-722). The agentware
+A sibling of `/v1/authorize` on the owner-only socket. The agentware
 SDK calls it over the Unix socket **after an allow decision**: the daemon makes
 a fresh decision and, only on allow, releases the session-held connector
 credential. A v1 connector-only request keeps the legacy behavior. For a v2
@@ -570,7 +570,7 @@ the session ends; it is never logged or printed.
 
 For a v2 harness-executor tool, a credential is released only when the tool
 policy that permitted the call has a selector whose `connector_id` is exactly
-the requested connector (HAI-1070). A tool-only permit (no `connector_id`) and
+the requested connector. A tool-only permit (no `connector_id`) and
 an access grant (its target names only the tool) still permit the tool call on
 `/v1/authorize`, but the release denies with `connector_not_named` and no
 credential; the audit record is the same deny record as any other release
@@ -594,7 +594,7 @@ be one the connector declares in the bundle (`capability_not_registered`).
 from the CLI or console yet, so they allow the tool call but release no
 connector credential (`connector_not_named`). The catalog can already store a
 grant's `connector_id` (catalog#530); setting it from the CLI and console is
-tracked as tech debt in HAI-1072. Until then, use group policy grants that name
+tracked as tech debt. Until then, use group policy grants that name
 the connector.
 
 #### A user's own OAuth connection to a built-in provider
@@ -612,7 +612,7 @@ releases an expired token: when no valid one is available, the release denies
 A connection belongs to the user and the provider, so two connectors for the same
 provider in one workspace use the same account.
 
-#### Tenant-stored (`opaque_ref`) credentials (HAI-1066)
+#### Tenant-stored (`opaque_ref`) credentials
 
 When the connector's bundle descriptor has `credential_source: opaque_ref`
 (for example a postgres DSN), the daemon does not ask the identity service.
@@ -623,7 +623,7 @@ tool), it reads the secret from the runtime's own secret store
 - a `kei://connectors/<id>/<field>` reference is looked up in the connector
   reference index that `kei-proxy credential sync` wrote (in
   `KEI_RUNTIME_STATE_DIR`). The entry is either a secret Kei delivered or an
-  external `credential_ref` (the customer's own secret name, HAI-1000) that
+  external `credential_ref` (the customer's own secret name) that
   sync found in the configured store;
 - the index entry's backend must equal the descriptor's `credential_backend`.
 
@@ -648,7 +648,7 @@ The value and its secret reference are never logged, never written to an audit
 record, and never part of a reason. The audit record of a release has
 `credential_kind: secret_store`.
 
-#### Served from daemon memory (HAI-1071)
+#### Served from daemon memory
 
 An allowed release never waits on the secret store. The serve daemon keeps the
 credentials of `shared` `opaque_ref` connectors in memory and reads that

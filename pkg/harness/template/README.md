@@ -10,7 +10,7 @@ the `harness.Adapter` implementation as the starting point, then:
    Keep built-ins in `pkg/harness/builtins/<kind>.json`; update its
    `harness_version` and `verified_at` whenever the catalog is checked against
    that harness release.
-3. Use the normalized `harness.Tool` names described in ADR-029 §9.3. Discovery
+3. Use the normalized `harness.Tool` names. Discovery
    registers metadata only; it grants no capability or authorization.
 4. Render native policy config in `RenderPolicy`. Preserve unmanaged config,
    manage Kei entries explicitly, and make expired bundle entries removable so

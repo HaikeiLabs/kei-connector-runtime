@@ -1,11 +1,11 @@
 # Connector execution contract
 
-Status: **Superseded by ADR-039 (HAI-724)** for the runtime side. The tenant
+Status: **Superseded for the runtime side** by the tenant secret store design. The tenant
 runtime no longer executes provider calls: `kei-proxy connector invoke`, the
 `POST /v1/connectors:invoke` socket route and the daemon executor were removed
 in 2026-10-26 (runtime), and the catalog-side invoke path
 (`POST /api/v1/data-connectors/invoke`, `internal/connectorinvoke`) is being
-removed separately (HAI-724). On 2026-10-27 the runtime's native connector
+removed separately. On 2026-10-27 the runtime's native connector
 executors and the `http_api` invoker were deleted outright: every
 `internal/connector/<provider>` package, `internal/connector/httpapi`,
 `internal/connector/input`, `internal/connector/skillsrepo`,
@@ -25,14 +25,14 @@ envelope. The provider clients exist in `kei-policy-catalog`'s
 `pkg/connectors/providers`, but nothing calls them, and `invoke` has no way to
 carry a query. So every governed connector call returns no data. This
 document defines how the tenant-side runtime executes the provider call
-itself, as ADR-011 requires. The catalog stays the metadata and decision
+itself, as the data-plane boundary requires. The catalog stays the metadata and decision
 control plane, and it never executes a provider or sees a payload or result.
 It never sees a shared-secret value. It does relay a user-delegated OAuth
 access token in memory for one allowed call (D2, section 3).
 
-Sources: kei ADR-011 (data plane), ADR-012 (governance pivot), ADR-014
-(identity propagation), ADR-017 (contracts module), ADR-020 (one installation
-credential), ADR-026 (policy bundle, proposed), `docs/connector-secret-references.md`,
+Sources: the kei data-plane design, the governance pivot, identity
+propagation, the contracts module, the one-installation-credential rule, the
+policy bundle design, `docs/connector-secret-references.md`,
 `docs/oauth-connector-gaps.md`; `kei-policy-catalog` `connector_invoke.go`,
 `pkg/connectors`; `kei` `cmd/oidc-bridge/connectors`.
 
@@ -50,12 +50,12 @@ is resolved.
 | `github` | OAuth token proxied by the catalog (path 2) | per-user (default), shared | supported |
 | `tito` | shared secret (path 1) | n/a | supported |
 | `http_api` | shared secret (path 1) | n/a | supported: a generic governed connector with one allow-listed base URL (D4). A CRM API is an `http_api` connector the admin names, for example `crm` |
-| `notion` | shared secret (path 1): a Notion internal integration token | n/a | supported (HAI-216); OAuth is not offered |
-| `discord` | shared secret (path 1): a Discord bot token | n/a | supported (HAI-310); OAuth is not offered |
-| `grafana` | shared secret (path 1): a Grafana service-account token, against the connector's `grafana.base_url` (`Metadata.Grafana`) | n/a | supported (HAI-311); OAuth is not offered |
-| `skills_repo` | OAuth token proxied by the catalog (path 2): the invoking user's GitHub token; or shared secret (path 1): a GitHub token with read access to the repository's contents | per-user (oauth); n/a (opaque_ref) | supported (HAI-431): reads a workspace's agent skills from a GitHub repository |
+| `notion` | shared secret (path 1): a Notion internal integration token | n/a | supported; OAuth is not offered |
+| `discord` | shared secret (path 1): a Discord bot token | n/a | supported; OAuth is not offered |
+| `grafana` | shared secret (path 1): a Grafana service-account token, against the connector's `grafana.base_url` (`Metadata.Grafana`) | n/a | supported; OAuth is not offered |
+| `skills_repo` | OAuth token proxied by the catalog (path 2): the invoking user's GitHub token; or shared secret (path 1): a GitHub token with read access to the repository's contents | per-user (oauth); n/a (opaque_ref) | supported: reads a workspace's agent skills from a GitHub repository |
 | `s3` | n/a | n/a | **removed**: S3 is storage, not a connector. The runtime denies it; removing the provider code and the catalog CHECK value is a separate ticket. |
-| `crm` | n/a | n/a | **removed** (HAI-384): there is no dedicated CRM provider. |
+| `crm` | n/a | n/a | **removed**: there is no dedicated CRM provider. |
 | `freshbooks`, `mercury` | n/a | n/a | not supported (present in `kei-connector-contracts`, not built) |
 
 ## 2. Invoke flow
@@ -97,11 +97,10 @@ Rules:
   written).
 - Every step fails closed. Any failure after step 3 returns a deny with a
   `reason_code` (section 7) and **no partial data**.
-- The decision stays online in this contract. When ADR-026 bundles land, the
+- The decision stays online in this contract. When policy bundles land, the
   runtime may decide locally, but connector execution still calls the catalog:
   the OAuth token is online by design.
-  This contract does not touch the bundle loader or the state-dir code
-  (HAI-219).
+  This contract does not touch the bundle loader or the state-dir code.
 - The runtime holds a resolved credential only for the duration of one call.
   It is never written to stdout, logs, audit, the spool, or a cache. The
   runtime never calls the bridge (its legacy secret relay was
@@ -170,10 +169,10 @@ Deny or error, exit 1:
 }
 ```
 
-`enrollment` is passed through unchanged from the catalog, as in `authorize`
-(HAI-209). `connect` appears only on `oauth_not_connected` and
+`enrollment` is passed through unchanged from the catalog, as in `authorize`.
+`connect` appears only on `oauth_not_connected` and
 `oauth_reconnect_required`, when the catalog supplies a connect link. The
-same `connect` field is also passed through on the `authorize` path (HAI-266).
+same `connect` field is also passed through on the `authorize` path.
 The harness must show `url` privately to the user, never in a channel and never
 in a log. For compatibility, the pre-contract fields `reason` and `envelope` are
 kept, and any non-zero exit is a deny.
@@ -197,7 +196,7 @@ service-account key).
 - The runtime resolves it with the same `secrets.Store` registry as the
   model-profile path (`model_invoke.go`, `internal/secrets`), using workload
   identity: `Store.Get(credential_backend, credential_ref)`.
-- When the secret was delivered by Kei (HAI-262, section 9), `credential_ref`
+- When the secret was delivered by Kei (section 9), `credential_ref`
   is its stored name, and the descriptor also carries
   `credential_secret_ref`, the backend-qualified location the runtime wrote
   (`aws-secrets-manager://<region>/<name>`,
@@ -205,7 +204,7 @@ service-account key).
   The runtime reads `secrets.Store.Get(credential_backend,
   credential_secret_ref)` instead, and only when that location ends in
   `"/" + credential_ref`; any other value is `descriptor_invalid`.
-- The `gcp-secret-manager` backend (HAI-268) reads the latest version of the
+- The `gcp-secret-manager` backend reads the latest version of the
   named secret through the pod's workload identity (Application Default
   Credentials); a missing secret or a missing
   `roles/secretmanager.secretAccessor` grant denies
@@ -219,7 +218,7 @@ Used by: `gmail`, `google_drive`, `linear`, `github` (per-user and shared
 account models).
 
 **Decision D2: the catalog proxies the token.** The runtime never calls the
-bridge and never holds the bridge credential (ADR-020).
+bridge and never holds the bridge credential.
 
 1. The catalog finishes the whole decision first: structure, agent binding,
    ABAC policy, then `setup.ValidateMetadata` over the
@@ -294,7 +293,7 @@ Requirements (layer 3 and layer 2 each test them):
   → `oauth_bridge_unavailable`. None of them falls back
   to another credential.
 
-ADR-011 note: the OAuth access token moves bridge → catalog → runtime **in
+Data-plane note: the OAuth access token moves bridge → catalog → runtime **in
 memory**, for one allowed call. The catalog fetches it only after the final
 allow, only for `credential_source=oauth`, and only for a TLS caller, and it
 never stores, logs, or audits it. The runtime uses it for one provider call.
@@ -555,7 +554,7 @@ Redaction per capability:
   see only its digest.
 
 `http_api` (D4) was the existing `ExecuteHTTP` path
-(`internal/connector/httpapi`, deleted in HAI-724): one
+(`internal/connector/httpapi`, deleted): one
 allow-listed base URL per connector, a shared-secret key injected into the
 configured header or query parameter, SSRF checks on the resolved addresses,
 a same-host redirect policy, a timeout, and a response-size limit. It returned
@@ -571,14 +570,14 @@ credential is fetched. Both must be a plain absolute path: a leading `/`, no
 `?`, `#`, or backslash, no `.` or `..` segment, no percent-encoded dot,
 slash, or backslash, and no scheme or host. Nothing is normalized, and any
 difference denies `input_invalid`. Without this, an allow for `/contacts/1`
-could be used to read `/contacts/999` (HAI-256). Query parameters travel
+could be used to read `/contacts/999`. Query parameters travel
 separately in `input.query` and are limited to `query_allowlist`.
 
 ## 6. Where the provider code lives
 
 **Decision D1: `github.com/HaikeiLabs/kei-connector-contracts`, as a Go
-dependency.** The runtime already requires v0.1.0 (for `http_runtime.go`), and
-ADR-017 names this module the extraction seam.
+dependency.** The runtime already requires v0.1.0 (for `http_runtime.go`); this
+module is the extraction seam.
 
 | Option | For | Against |
 | --- | --- | --- |
@@ -600,7 +599,7 @@ package imports `.../providers`.
 
 ### Runtime layout
 
-Until HAI-724 deleted them (2026-10-27), in `kei-connector-runtime` connector
+Until they were deleted (2026-10-27), in `kei-connector-runtime` connector
 code lived under `internal/connector`:
 `invoke` (the command, the catalog call, execution dispatch, and audit),
 `input` (input parsing and per-capability validation), `credentials` (the two
@@ -617,7 +616,7 @@ connector's redaction.
 Every one of those packages is now deleted; the runtime binary contains no
 adapter or executor code. Only `invoke` (the decision types shared with
 `internal/run`) and `credentials` remain. The former "every adapter is
-compiled into every `kei-proxy` binary" debt (HAI-320) is resolved:
+compiled into every `kei-proxy` binary" debt is resolved:
 see [tech-debt.md](tech-debt.md).
 
 ## 7. Errors and fail-closed rules
@@ -668,7 +667,7 @@ email.
 
 ## 8. Audit
 
-Two records per call, both metadata only (ADR-011):
+Two records per call, both metadata only:
 
 1. **Decision:** the catalog writes it at step 3 (`audit_records`, as today).
    It gains `input_digest`.
@@ -731,7 +730,7 @@ How the values flow:
 - **Non-secret fields** are stored in a new `config` JSONB on
   `abac.data_connectors`, validated server-side against the same schema, and
   returned in the invoke descriptor.
-- **Secret fields never reach the catalog in plaintext** (HAI-262). The CLI
+- **Secret fields never reach the catalog in plaintext**. The CLI
   or console seals the value to each eligible runtime's credential-sync key
   (`GET /api/v1/organizations/{id}/credential-store/recipients?workspace_id=`)
   with the same KMP1 envelope model profiles use, and calls
@@ -760,12 +759,12 @@ The runtime executes a write only where the contract's api mode lists it
 (`access.APIWrite` in kei-connector-contracts): Linear `issue.create` and
 `comment.create`. Every other write capability (Linear
 `issue.update`, GitHub mutations) is denied with `capability_not_supported`.
-Drive `share` is not in the capability registry (see the HAI-207 contract gap).
-Rules (updated per ADR-027, kei #671, merged):
+Drive `share` is not in the capability registry (a known contract gap).
+Rules (updated when per-call write approval was dropped, kei #671, merged):
 
 - Both entry points apply the same gate (`prepare`). A per-user connector's
   write comes from a harness as the JSON body of the serve daemon's
-  `POST /v1/connectors:invoke` on the Unix socket (ADR-034), for example
+  `POST /v1/connectors:invoke` on the Unix socket, for example
   `{"schema":"kei.connector-invoke-request/v1","connector_id":"<id>","capability":"issue.create","action":"create","resource":"linear/team/ENG","idempotency_key":"<key>","input":{"team_id":"ENG","title":"..."}}`.
   The `kei-proxy connector invoke` flags are the same call: a thin client of
   that route when `KEI_CREDENTIAL_RELEASE=identity`, otherwise the direct
@@ -776,7 +775,7 @@ Rules (updated per ADR-027, kei #671, merged):
   (`descriptor_invalid` otherwise). The contract client derives the new
   issue's or comment's Linear id from it, so a replay cannot create a
   duplicate. Per-call approval transport (`--approval-id`) has been removed
-  from the runtime by ADR-027.
+  from the runtime.
 - The runtime never retries a write. If a Linear mutation fails, one read of
   the derived id returns an entity that a previous call already created.
 - A write's resource is its parent (Haikei semantics rule), and the input's
@@ -796,7 +795,7 @@ Rules (updated per ADR-027, kei #671, merged):
   connector's `scopes` are Linear OAuth scopes, a missing write scope is
   denied before the provider is called.
 
-## 11. Catalog changes (layer 3, HAI-241)
+## 11. Catalog changes (layer 3)
 
 `POST /api/v1/data-connectors/invoke` in `kei-policy-catalog` implements this
 as follows. It uses the `kei-connector-contracts` v0.2.0 `contract.Metadata`
@@ -826,14 +825,14 @@ and `envelope.Envelope` types.
     "account_model": "per_user",               // omitted when unset
     "subject": "…",                            // omitted when empty
     "credential_backend": "aws-secrets-manager", // opaque_ref only
-    "credential_secret_ref": "aws-secrets-manager://us-west-2/…" // delivered secrets only (HAI-262)
+    "credential_secret_ref": "aws-secrets-manager://us-west-2/…" // delivered secrets only
   },
   "credential_subject": "<kei user id> | connector:<id> | <declared subject>",
   "oauth": {                        // credential_source=oauth only
     "access_token": "…",
     "token_type": "Bearer",
     "expires_at": "2026-09-28T20:00:00Z",   // min(provider expiry, now + 60s)
-    "account_email_digest": "hmac-sha256:…" // passed through from the bridge (HAI-242), when present
+    "account_email_digest": "hmac-sha256:…" // passed through from the bridge, when present
   }
 }
 ```
@@ -865,11 +864,10 @@ and credential. With either unset, every OAuth invoke denies
 
 **Known gap: `config` is not sent yet.** `abac.data_connectors` has no `config`
 column, so the descriptor never carries `Metadata.Config`. Connectors that
-need config deny until that lands. Tracked in HAI-254.
+need config deny until that lands. Tracked as an open follow-up.
 
 The bridge changes (the `account_email` column and digest, and the
-`connector_provider` state fix) are a separate `kei` stack (HAI-242,
-HAI-244).
+`connector_provider` state fix) are a separate `kei` stack.
 
 ## Decisions
 
@@ -883,7 +881,7 @@ Settled by the user on 2026-09-28:
   follow-up.
 - **D2 (OAuth token delivery):** the catalog proxies the token from the
   bridge on an allowed invoke, for that call only (section 3, path 2).
-- **D3 (CRM assertion):** retired with the crm provider (HAI-384).
+- **D3 (CRM assertion):** retired with the crm provider.
 - **D4 (`http_api`):** kept as a generic governed connector with one
   allow-listed base URL and a shared-secret key.
 - **D5 (account email):** stored on the bridge token row; audited as a
@@ -895,7 +893,7 @@ Settled by the user on 2026-09-28:
 | --- | --- |
 | `kei` (oidc-bridge) | `account_email` column (field-encrypted) populated at connect; per-tenant HMAC digest on the relay response; shared-model rows keyed `connector:<id>`; widen the unique key to `(user_id, provider, tenant_id, workspace_id)`; persist `connector_provider` in `oauth_states` (Gmail callback bug) |
 | `kei-policy-catalog` | Import `kei-connector-contracts` v0.2.0 and delete the in-tree `pkg/connectors` fork; stop allowing new `s3` connectors |
-| `kei-policy-catalog` (layer 3) | Done in HAI-241: descriptor, `account_model` column, token proxy on allow, `provider_user_id`, `reason_code`. Open: the `config` column (HAI-254) and storing `input_digest` |
-| `kei-connector-contracts` (HAI-216) | A Notion setup schema (shared secret, `api_token`); optionally move the Notion REST backend from the runtime into the module |
-| `pde-harness` (HAI-216) | `notion_search` must send `--resource search` (not `notion/workspace`) and the query as `--input '{"query": …}'`; today it passes no input |
+| `kei-policy-catalog` (layer 3) | Done: descriptor, `account_model` column, token proxy on allow, `provider_user_id`, `reason_code`. Open: the `config` column and storing `input_digest` |
+| `kei-connector-contracts` | A Notion setup schema (shared secret, `api_token`); optionally move the Notion REST backend from the runtime into the module |
+| `pde-harness` | `notion_search` must send `--resource search` (not `notion/workspace`) and the query as `--input '{"query": …}'`; today it passes no input |
 | CLI and web UI setup | Render `kei.connector-setup/v1`; seal secret fields to the installation's credential-sync key |

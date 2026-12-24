@@ -1,8 +1,9 @@
 # Token exchange vs the IETF delegation drafts: delta list
 
 Status: **review**, 2026-11-11. Docs only. No spec decisions are made here;
-this file reports differences so the owner and Colin can decide HAI-977
-(Q1–Q7) and HAI-986 (node-to-node chained exchange).
+this file reports differences so the owner and Colin can decide the
+subject-token exchange questions (Q1–Q7) and the node-to-node chained
+exchange question.
 
 Inputs:
 
@@ -22,8 +23,8 @@ Inputs:
   2026-11-11.
 - The datatracker search found **no other current OAuth WG or individual
   draft on AI-agent / on-behalf-of delegation** beyond the four below.
-  Re-check the datatracker (new revisions, new drafts) before any HAI-977
-  decision is finalized.
+  Re-check the datatracker (new revisions, new drafts) before any of these
+  decisions is finalized.
 
 Drafts compared:
 
@@ -51,11 +52,11 @@ delegation and `may_act` constrains it through the grant.
 
 | Aspect | Our spec (section ref) | Draft *(orch summary)* | Delta | Suggested change | Informs |
 |---|---|---|---|---|---|
-| Protocol shape | One hop: kei-proxy exchanges the session subject JWT for a final, audience-restricted Kei access token (§3.1, §4) | Two hops: RFC 8693 exchange at the home AS yields a JWT **authorization grant**, presented onward as an RFC 7523 jwt-bearer grant | Our exchange mints a final token; the draft's per-hop output is an intermediate grant | None for phase 1–2 (single issuer, single domain). If HAI-986 proceeds, consider making hop N's output a grant for hop N+1 | **HAI-986**, Q6 |
-| Trust domain | One issuer (kei-oidc-bridge); audience must be a registered Kei resource (§4, §6) | Cross-domain: the exchange's `audience` names the remote domain's AS | The draft's core problem (cross-domain trust) does not arise for us | Keep the registered-audience rule; revisit only if Kei federates with a second issuer | Q1, HAI-986 |
+| Protocol shape | One hop: kei-proxy exchanges the session subject JWT for a final, audience-restricted Kei access token (§3.1, §4) | Two hops: RFC 8693 exchange at the home AS yields a JWT **authorization grant**, presented onward as an RFC 7523 jwt-bearer grant | Our exchange mints a final token; the draft's per-hop output is an intermediate grant | None for phase 1–2 (single issuer, single domain). If the chained exchange proceeds, consider making hop N's output a grant for hop N+1 | **chained exchange**, Q6 |
+| Trust domain | One issuer (kei-oidc-bridge); audience must be a registered Kei resource (§4, §6) | Cross-domain: the exchange's `audience` names the remote domain's AS | The draft's core problem (cross-domain trust) does not arise for us | Keep the registered-audience rule; revisit only if Kei federates with a second issuer | Q1, chained exchange |
 | `act` | `act.sub` = the installation's agent, derived from the runtime token (§5, Q3) | `act` is carried in the artifacts exchanged at each step | Same concept, different origin: we derive the actor, the draft transports it | Keep the derived actor (the Q3 lean) | Q3, Q6 |
-| `may_act` | Planned in phase 3 as subject-token hardening (Q6, §12) | `may_act` constrains who may act **through the grant chain** | In the draft, `may_act` is the chaining control itself, not optional hardening | If HAI-986 is planned, `may_act` per hop becomes load-bearing and phase 3 stops being optional | Q6, **HAI-986** |
-| Claims | Fixed profile (§5); the STS re-checks audience/scope but rewrites nothing | The home AS may add, remove or change claims at transcription | The draft explicitly allows claim rewriting between hops; we never rewrite | Out of scope for phase 1–3; note the catalog (not the STS) is our only sanctioned claim source | HAI-986 |
+| `may_act` | Planned in phase 3 as subject-token hardening (Q6, §12) | `may_act` constrains who may act **through the grant chain** | In the draft, `may_act` is the chaining control itself, not optional hardening | If the chained exchange is planned, `may_act` per hop becomes load-bearing and phase 3 stops being optional | Q6, **chained exchange** |
+| Claims | Fixed profile (§5); the STS re-checks audience/scope but rewrites nothing | The home AS may add, remove or change claims at transcription | The draft explicitly allows claim rewriting between hops; we never rewrite | Out of scope for phase 1–3; note the catalog (not the STS) is our only sanctioned claim source | chained exchange |
 | Client authentication | Runtime installation token as client credential (§2, §4) | A general OAuth client presenting the grant to the next AS | Our client is always a Kei runtime installation | None | — |
 
 ## 2. transaction-tokens-11
@@ -73,10 +74,10 @@ replacement Txn-Token as the call moves along the chain.
 
 | Aspect | Our spec (section ref) | Draft *(orch summary)* | Delta | Suggested change | Informs |
 |---|---|---|---|---|---|
-| Where the token travels | Released to the harness, which calls the downstream API directly — including customer APIs that federate with Kei (§1, §3.1) | Stays **inside** the trust domain; replaces external access tokens for internal calls and is not sent outside | Our token is meant to cross to resource servers; Txn-Tokens are deliberately internal-only | Keep our model for external APIs; consider Txn-Tokens later for internal Kei-to-Kei calls (gateway, analytics) | HAI-986 |
-| Chaining mechanism | Nested `act` not produced in phase 1–3; subagent hops keep audit fields (`invoking_subject`, span IDs) (§3.3, §5) | Each workload requests a **replacement** Txn-Token per hop — no nested `act` | The draft chains by per-hop re-issuance rather than nesting actors | For HAI-986, per-hop re-issuance is a second draft-backed alternative to nested `act` | **HAI-986**, Q6 |
-| Chain context | None in the token; audit carries `jti`, span IDs and `policy_reason` (§9) | `txn`, `tctx`, `rctx` claims put chain context in the token | We keep correlation in audit only; the draft puts it in the token | Option for HAI-986: carry a transaction id so downstream Kei services can correlate the chain | HAI-986 |
-| Workload identity | `act.sub` = agent + `client_id` = installation (§5) | `req_wl` (requesting workload) claim | `req_wl` plays the role of our `act`/`client_id` pair | No change; name any future workload-claim addition consistently | HAI-986 |
+| Where the token travels | Released to the harness, which calls the downstream API directly — including customer APIs that federate with Kei (§1, §3.1) | Stays **inside** the trust domain; replaces external access tokens for internal calls and is not sent outside | Our token is meant to cross to resource servers; Txn-Tokens are deliberately internal-only | Keep our model for external APIs; consider Txn-Tokens later for internal Kei-to-Kei calls (gateway, analytics) | chained exchange |
+| Chaining mechanism | Nested `act` not produced in phase 1–3; subagent hops keep audit fields (`invoking_subject`, span IDs) (§3.3, §5) | Each workload requests a **replacement** Txn-Token per hop — no nested `act` | The draft chains by per-hop re-issuance rather than nesting actors | For the chained exchange, per-hop re-issuance is a second draft-backed alternative to nested `act` | **chained exchange**, Q6 |
+| Chain context | None in the token; audit carries `jti`, span IDs and `policy_reason` (§9) | `txn`, `tctx`, `rctx` claims put chain context in the token | We keep correlation in audit only; the draft puts it in the token | Option for the chained exchange: carry a transaction id so downstream Kei services can correlate the chain | chained exchange |
+| Workload identity | `act.sub` = agent + `client_id` = installation (§5) | `req_wl` (requesting workload) claim | `req_wl` plays the role of our `act`/`client_id` pair | No change; name any future workload-claim addition consistently | chained exchange |
 | Audience | Exactly one registered resource, REQUIRED (§4) | `aud` = the trust domain | Ours is per-resource (least privilege); the draft's is per-domain | Keep per-resource; flag the difference if we ever issue domain-wide tokens | — |
 | Lifetime | 300 s default, 900 s max, never past subject `exp` (§5, §8) | Short-lived signed JWTs | Aligned | — | Q5 |
 
@@ -100,11 +101,11 @@ as Cross App Access (XAA).
 
 | Aspect | Our spec (section ref) | Draft *(orch summary)* | Delta | Suggested change | Informs |
 |---|---|---|---|---|---|
-| `subject_token` | A Kei `subject` JWT (`typ=subject`, `aud ∋ kei-gateway`) (§4) | The user's **ID token** (or a SAML assertion) | We exchange an internal subject token, not an identity token | None now; accepting third-party ID tokens as subjects would be new ADR-036-territory work | Q1 (what the registry binds), ADR-036 |
-| `requested_token_type` | Only `urn:ietf:params:oauth:token-type:access_token` is accepted; anything else is `invalid_request` (§4) | `urn:ietf:params:oauth:token-type:id-jag` — the exchange outputs a **grant**, not a token | The ecosystem now has a second standardized exchange output | Note as a phase-3+ option: Kei-issued ID-JAGs for downstream ASes (e.g. Entra) instead of direct OBO | **HAI-986** |
+| `subject_token` | A Kei `subject` JWT (`typ=subject`, `aud ∋ kei-gateway`) (§4) | The user's **ID token** (or a SAML assertion) | We exchange an internal subject token, not an identity token | None now; accepting third-party ID tokens as subjects would be new subject-registry work | Q1 (what the registry binds) |
+| `requested_token_type` | Only `urn:ietf:params:oauth:token-type:access_token` is accepted; anything else is `invalid_request` (§4) | `urn:ietf:params:oauth:token-type:id-jag` — the exchange outputs a **grant**, not a token | The ecosystem now has a second standardized exchange output | Note as a phase-3+ option: Kei-issued ID-JAGs for downstream ASes (e.g. Entra) instead of direct OBO | **chained exchange** |
 | Central policy point | Catalog registry (`exchange-audiences` / connector kind) + STS re-check (§6, Q1) | The enterprise IdP applies enterprise policy centrally before issuing the ID-JAG | Same architectural role: one central place decides which client reaches which API | Supports the Q1 connector-kind lean: reuse bindings/descriptors as our enterprise-policy point | Q1 |
-| `audience` | A registered Kei resource, exactly one (§4) | The downstream **resource AS's issuer** | Ours names a resource; ID-JAG names the next AS | For HAI-986, when the downstream is another AS, `audience` = that AS's issuer | HAI-986, Q1 |
-| Adoption | Not implemented; ADR-036 design text only; owner deferred ID-JAG on 2026-10-18 (audit §1, §4) | Production reality (Okta Cross App Access) | Our 2026-10-18 deferral now has a shipped, standardized analogue | Revisit the deferral as part of HAI-977/HAI-986 with this new information | — |
+| `audience` | A registered Kei resource, exactly one (§4) | The downstream **resource AS's issuer** | Ours names a resource; ID-JAG names the next AS | For the chained exchange, when the downstream is another AS, `audience` = that AS's issuer | chained exchange, Q1 |
+| Adoption | Not implemented; design text only; owner deferred ID-JAG on 2026-10-18 (audit §1, §4) | Production reality (Okta Cross App Access) | Our 2026-10-18 deferral now has a shipped, standardized analogue | Revisit the deferral with this new information | — |
 
 ## 4. ai-agents-obo-02 (individual, EXPIRED)
 
@@ -123,7 +124,7 @@ draft on AI-agent / on-behalf-of delegation.
 | Consent | No user-facing consent stage; catalog policy decides (§6) | `requested_actor` in the authorization request; a resource-server challenge starts the flow so consent happens at access time | The draft builds delegation consent into the OAuth flows; our runtime-only exchange has no such stage | If Kei ever exposes user-facing delegation consent, revisit; no phase 1–3 impact | Q4 |
 | Status | — | Expired individual draft | No WG adoption | Treat as a signal, do not design to it | — |
 
-## 5. Recommendations for HAI-977 (options, not decisions)
+## 5. Recommendations for the subject-token exchange questions (options, not decisions)
 
 - **Q1 (audience registry).** Options unchanged: (a) new catalog resource
   `exchange-audiences`, or (b) connector kind `kei_resource` with the
@@ -150,7 +151,7 @@ draft on AI-agent / on-behalf-of delegation.
   beyond 900 s. No decision.
 - **Q6 (bundle token fan-out / `may_act`).** identity-chaining-17 treats
   `may_act` as the per-hop chaining control and transaction-tokens-11 chains
-  by per-hop re-issuance. If HAI-986 is on the roadmap, `may_act` per
+  by per-hop re-issuance. If the chained exchange is on the roadmap, `may_act` per
   session/hop becomes load-bearing, which strengthens the per-session minting
   option over bundle fan-out (the spec already flags this as the most
   valuable hardening; cross-repo cost stands). No decision.
@@ -158,7 +159,7 @@ draft on AI-agent / on-behalf-of delegation.
   drafts are consistent with audience-restricted exchanged tokens replacing
   broad internal ones. No decision.
 
-**HAI-986 note (node-to-node chained exchange).** Two draft-backed patterns
+**Node-to-node chained exchange note.** Two draft-backed patterns
 exist: (i) grant-per-hop — RFC 8693 exchange yields a JWT authorization grant
 presented onward via RFC 7523 (identity-chaining-17); (ii) per-hop
 replacement — each workload re-requests a fresh short-lived token as the call
@@ -176,12 +177,12 @@ either pattern would add those two things.
   audience and scope in the verified bundle descriptor, never
   caller-supplied (§6). The contracts release, catalog pin and runtime pin
   still have to move together.
-- **HAI-574 (Power BI audience issue).** A Kei-minted exchanged token carries
+- **Power BI audience issue.** A Kei-minted exchanged token carries
   a Kei-registered audience (§4); a resource that only accepts tokens minted
   by its own issuer (Entra/Power BI) cannot accept it. That
   exchange-into-provider-tokens step stays out of scope per the spec's
-  non-goals (§1) and ADR-036, and the owner declined Power BI runtime
+  non-goals (§1), and the owner declined Power BI runtime
   support on 2026-10-15 (audit §4). Of the fetched drafts, **id-jag-06 is the
   one standardized precedent** for an Entra-trusting provider to accept a
   third-party IdP's grant (Cross App Access), so it is the relevant precedent
-  if HAI-574 is ever revisited via XAA rather than Entra OBO.
+  if the Power BI audience issue is ever revisited via XAA rather than Entra OBO.

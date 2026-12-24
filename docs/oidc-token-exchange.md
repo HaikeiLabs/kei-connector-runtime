@@ -1,12 +1,12 @@
 # RFC 8693 token exchange in the runtime
 
 Status: **proposal**, 2026-11-10. No code yet. The owner's decisions of
-2026-11-13 (HAI-977) are recorded in
+2026-11-13 are recorded in
 [§11](#11-decisions-owner-2026-11-13).
 Audit with citations: [oidc-token-exchange-audit.md](oidc-token-exchange-audit.md)
 (finding IDs `A1`–`A15` below refer to it).
 See also: [oidc-token-exchange-ietf-review.md](oidc-token-exchange-ietf-review.md)
-— delta list against the current IETF delegation drafts (HAI-992), 2026-11-11.
+— delta list against the current IETF delegation drafts, 2026-11-11.
 
 ## 1. Goal
 
@@ -30,7 +30,7 @@ exchange and releases it like any other session credential.
 Non-goals:
 
 - exchanging into third-party providers' tokens (Entra OBO and ID-JAG stay
-  ADR-036 connector work);
+  connector work);
 - refresh tokens;
 - impersonation tokens (never issued, Q4);
 - exposing an exchange endpoint to customers or harnesses directly (Q2).
@@ -45,7 +45,7 @@ exchanged token (Q3).
 
 | RFC 8693 role | Kei component | Why |
 |---|---|---|
-| Security token service (STS) / authorization server | **kei-oidc-bridge** | It is the only Kei issuer. It already holds the ES256 keys and the JWKS (ADR-032: "the identity service mints every Kei user token"). It already runs the closest thing to an exchange (I11). Signing keys must never sit in a tenant runtime, and the catalog has no signer. |
+| Security token service (STS) / authorization server | **kei-oidc-bridge** | It is the only Kei issuer. It already holds the ES256 keys and the JWKS (the identity service mints every Kei user token). It already runs the closest thing to an exchange (the credential-resolve call). Signing keys must never sit in a tenant runtime, and the catalog has no signer. |
 | Client | **kei-proxy** (one runtime installation) | It holds the session, makes the local decision, and authenticates with its installation id token. |
 | Subject | The session's user (`user:<uuid>`) or service principal (`service_principal:<uuid>`) | Resolved by one synchronous platform call at session start (Q6), never taken from the caller. |
 | Actor | The runtime installation, identified by its installation id token; `act.sub` is the installation id | The runtime cannot choose it, and it presents no separate `actor_token` (Q3). |
@@ -75,7 +75,7 @@ bridge: verify, check the audience belongs to a connector in the workspace, mint
 kei-proxy ──credential {value, expires_at, resource=audience}──▶ harness ──▶ downstream API
 ```
 
-The harness calls the downstream API directly, as in ADR-039.
+The harness calls the downstream API directly, as on the decision-only runtime.
 
 ### 3.2 Service-principal session → delegated token
 
@@ -99,7 +99,7 @@ use the user's own OIDC login, which is the owner's analytics SSO decision of
 
 `POST /api/v1/tokens:exchange`
 
-- **Path:** an AIP custom method on the `tokens` collection (ADR-019). RFC
+- **Path:** an AIP custom method on the `tokens` collection. RFC
   8693 does not fix a path; it only says the request goes to "the token
   endpoint". The method has a single client and is not a public OAuth token
   endpoint, so it follows Kei conventions. The exchange is runtime-only: the
@@ -217,7 +217,7 @@ Subagent hops keep using `invoking_subject` and span IDs in audit.
      its descriptor;
    - revoking the installation id token.
 
-The STS never re-decides tool policy. That stays local (ADR-011). It only
+The STS never re-decides tool policy. That stays local. It only
 refuses to mint for an audience outside the connectors registered in the
 caller's workspace.
 
@@ -270,8 +270,7 @@ surfaces (the catalog API and `kei connectors`); there is no
 - **Revocation:** expiry only (A9, Q5). A short lifetime plus audience
   restriction is the control. Kei keeps no `jti` deny-list and offers no
   introspection. Revocation is future platform work, delivered through the
-  approvals page and its endpoints, admin-only
-  (HAI-983).
+  approvals page and its endpoints, admin-only.
 
 ## 9. Audit
 
@@ -309,8 +308,7 @@ more than when subject tokens rode in the bundle:
 
 ## 11. Decisions (owner, 2026-11-13)
 
-The owner decided the seven questions this section used to ask
-(HAI-977).
+The owner decided the seven questions this section used to ask.
 
 **Q1. Audience registry.** An exchange audience is an attribute of the
 existing connector (its descriptor), not a new `exchange-audiences` catalog
@@ -333,8 +331,7 @@ token carries `act`.
 
 **Q5. Revocation.** Expiry only: 300 s by default, 900 s at most. Revocation
 is future platform work, delivered through the approvals page and its
-endpoints, admin-only (tracked in
-HAI-983). There is no `jti`
+endpoints, admin-only. There is no `jti`
 deny-list.
 
 **Q6. Bundle token fan-out (A1/A2).** Today the harness identity (a

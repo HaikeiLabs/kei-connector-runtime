@@ -20,8 +20,7 @@ Repos and commits read:
 ## Summary
 
 - Kei has one issuer, kei-oidc-bridge at `https://app.haikeilabs.com`. It
-  signs every Kei JWT with ES256 and publishes `/jwks` (ADR-032,
-  `kei:docs/adr/032-identity-service-ownership.md:125-134`). The catalog only
+  signs every Kei JWT with ES256 and publishes `/jwks`. The catalog only
   mints the opaque runtime token.
 - The bridge `/token` endpoint supports only `authorization_code`. It has no
   refresh, client-credentials or token-exchange grant
@@ -42,7 +41,7 @@ Repos and commits read:
 - Nothing in any of the four repos implements `act`, `may_act`,
   `actor_token`, `subject_token_type`, `issued_token_type`, `jti` replay
   tracking, token revocation or introspection. RFC 8693 appears only in
-  ADR-036's ID-JAG design text (`kei:docs/adr/036-generic-connectors.md:421-423`).
+  the ID-JAG design text (`kei:docs/adr/036-generic-connectors.md:421-423`).
 
 ## 1. kei-oidc-bridge (the issuer)
 
@@ -131,8 +130,8 @@ How `sub` is formed:
 
 - **Grants:** only `authorization_code`. Anything else gets
   `unsupported_grant_type` (`bridge:internal/oidcprovider/oidc.go:263-265`).
-  No refresh token is issued (:237-242,345-350). The refresh grant is
-  HAI-945, which the owner approved on 2026-11-01 (wiki claim "HAI-945 filed").
+  No refresh token is issued (:237-242,345-350). The refresh grant was
+  approved by the owner on 2026-11-01 as a filed follow-up.
 - **Client authentication:** `client_secret_basic` or `client_secret_post`,
   checked against stored hashes. A per-client `token_auth: observe` mode lets
   a failed check through (`bridge:internal/oauthclient/auth.go:73-137`).
@@ -168,13 +167,13 @@ validates Kei identity tokens").
   this is an interface only, marked not implemented
   (`bridge:internal/oauth/followups.go:11-19`). It is designed in
   `kei:docs/adr/036-generic-connectors.md:421-428`. The owner deferred it on
-  2026-10-18 (wiki decision "Owner questions 2026-10-18 … HAI-494 DCR/ID-JAG").
+  2026-10-18 (wiki decision "Owner questions 2026-10-18 … DCR/ID-JAG").
 
 ## 2. kei-policy-catalog
 
 - **Runtime token.**
   - The opaque `kh_live_` token is 32 random bytes in hex
-    (`catalog:internal/runtime/installations.go:668-674`, ADR-020). Only its
+    (`catalog:internal/runtime/installations.go:668-674`). Only its
     SHA-256 is stored (`catalog:pkg/database/harness_keys.go:212`).
   - It is validated by hash lookup and scoped to org, workspace and
     installation (`catalog:internal/runtime/policy_bundle.go:311-323`,
@@ -228,29 +227,30 @@ validates Kei identity tokens").
 
 ## 4. ADR context (kei)
 
-- **ADR-009** (`kei:docs/adr/009-transport-authentication.md:52-75`): one
+- **Transport authentication:** one
   authentication header per layer. The service secret travels only in
   `X-KEI-API-Key`.
-- **ADR-011** (`kei:docs/adr/011-tenant-side-proxy-data-plane.md:52-67`):
+- **Data-plane boundary:**
   the catalog distributes policy and never receives credentials. kei-proxy is
   the local PDP and PEP.
-- **ADR-019** (`kei:docs/adr/019-resource-oriented-apis-and-a-uniform-cli.md:62-63`):
+- **API conventions:**
   custom methods are spelled `:verb`.
-- **ADR-032** (`kei:docs/adr/032-identity-service-ownership.md:125,169-199,348-364`):
+- **Identity service:**
   the identity service mints every Kei user token. It also defines the
   subject-token claims and the 8 h maximum.
-- **ADR-033/034:** the gateway is the authentication boundary for I11. The
+- **Gateway boundary:** the gateway is the authentication boundary for the
+  credential-resolve call. The
   subject token travels in `X-Kei-Subject-Token`, and credentials are
   released at session start.
-- **ADR-039** (`kei:docs/adr/039-decision-only-runtime-and-independent-payloads.md:52-53`):
+- **Decision-only runtime:**
   the runtime decides and passes through. Kei never calls providers.
-- **ADR-040/041** (`kei:docs/adr/041-acting-as-a-service-principal.md:44-51`):
+- **Service principals:**
   a service principal is bound to an (installation, agent) pair.
   `invoking_subject` is `user:` or `service_principal:`, and `on_behalf_of`
   is nullable and typed. The principal token's wire format and claims are
   still marked **OPEN** (rows 4-5).
-- **ADR-036:** an Entra OBO amendment for the runtime (kei#941, 2026-10-15)
-  is not on kei `main`. Its runtime work (HAI-669) was cancelled on
+- **Entra OBO:** an Entra OBO amendment for the runtime (kei#941, 2026-10-15)
+  is not on kei `main`. Its runtime work was cancelled on
   2026-10-15, when the owner decided against Power BI support.
 
 ## 5. Gaps and risks
@@ -274,7 +274,7 @@ Severity scale:
 | A9 | `jti` is generated but nothing stores or checks it. There is no revocation or introspection endpoint, and removing a signing key is the only kill switch. | RFC 7519 §4.1.7; RFC 7009/7662 | Medium (matters once exchanged tokens exist) |
 | A10 | Runtime tokens never expire (`catalog:pkg/database/harness_keys.go:210-216`). As the client credential of any future exchange, they are long-lived. | RFC 6819 §5.1.5.3 | Medium |
 | A11 | `observe` modes for client authentication and PKCE let failures through (`bridge:internal/oauthclient/auth.go:131-135`, `bridge:internal/oauthclient/pkce.go:134-138`). | RFC 9700 §2.1.1 | Low (migration aid; must be off for any exchange client) |
-| A12 | No refresh grant exists (HAI-945 is approved). Any refresh-token response to an exchange must stay out of scope. | RFC 8693 §2.2.1 | Low |
+| A12 | No refresh grant exists (the approved refresh-grant work item). Any refresh-token response to an exchange must stay out of scope. | RFC 8693 §2.2.1 | Low |
 | A13 | The runtime's `source: cli` session path is dead code: `SetKeychain` is never called (`runtime/socket_authorize.go:337`). That matches the owner's goal of no runtime token on dev machines (wiki handoff "I-1 ack: Pi governance blocker"), but the dead path still documents a keychain-token design. | Hygiene | Low |
 | A14 | The device-flow CLI token lifetime is documented as one hour (`bridge:docs/api/identity-v1.md:229`), but the code default is 8 h (`bridge:cmd/oidc-bridge/main.go:146`). | Contract drift | Low |
 | A15 | When the bundle is already past `not_after`, the subject-token TTL resets to the 8 h maximum instead of failing (`catalog:internal/runtime/policy_bundle.go:442-444`). | Fail closed | Low |
