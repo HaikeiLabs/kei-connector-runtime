@@ -42,6 +42,8 @@ type flushedDecision struct {
 	SpanID     string             `json:"span_id"`
 	Trace      *traceref.TraceRef `json:"trace"`
 	SessionRef string             `json:"session_ref"`
+	// SpawnedBy is the spool-only field: a flushed record never carries it.
+	SpawnedBy json.RawMessage `json:"spawned_by"`
 }
 
 // flushDecisions ships spool lines through a stamping collector to a catalog
