@@ -1360,11 +1360,16 @@ type socketSessionTrace struct {
 // accept the optional trace object (socketTrace).
 const sessionFeatureTraceV1 = "trace_v1"
 
+// sessionFeatureSpawnedByV1: POST /v1/authorize and /v1/credentials:release
+// accept the optional spawned_by object that ties a spawned harness's
+// records to the parent trace session.
+const sessionFeatureSpawnedByV1 = "spawned_by_v1"
+
 // newSessionResponse is the part every response with a session object shares.
 func (l *LocalPDP) newSessionResponse(id, agentID string) socketSessionResponse {
 	return socketSessionResponse{
 		Schema: sessionSchemaV2, SessionID: id, AgentID: agentID, IdleTTLSeconds: l.idleTTLSeconds(),
-		Features: []string{sessionFeatureTraceV1},
+		Features: []string{sessionFeatureTraceV1, sessionFeatureSpawnedByV1},
 	}
 }
 

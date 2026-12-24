@@ -6,5 +6,5 @@
   "status": "linked",
   "idle_ttl_seconds": 1800,
   "credential_status": "ready",
-  "features": ["trace_v1"]
+  "features": ["trace_v1", "spawned_by_v1"]
 }

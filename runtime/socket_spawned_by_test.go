@@ -209,3 +209,35 @@ func flushSpawned(t *testing.T, lines []json.RawMessage, sessions *sessionid.Res
 	defer mu.Unlock()
 	return records, bodies.String()
 }
+
+// TestSessionAdvertisesSpawnedByV1 covers the eng-spec SP4 row: the session
+// response tells spawned-socket harnesses that spawned_by is accepted, next
+// to trace_v1.
+func TestSessionAdvertisesSpawnedByV1(t *testing.T) {
+	l, h := multiSessionPDP(t, &perSubjectI11{}, nil)
+	id := createSession(t, h, "ext-alice")
+
+	get := sessionRequest(h, http.MethodGet, "/v1/session", id, "")
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET /v1/session = %d %s", get.Code, get.Body.String())
+	}
+	var resp struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(get.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("GET /v1/session body: %v", err)
+	}
+	sawTrace, sawSpawnedBy := false, false
+	for _, f := range resp.Features {
+		switch f {
+		case "trace_v1":
+			sawTrace = true
+		case "spawned_by_v1":
+			sawSpawnedBy = true
+		}
+	}
+	if !sawTrace || !sawSpawnedBy {
+		t.Errorf("features = %v, want trace_v1 and spawned_by_v1", resp.Features)
+	}
+	_ = l // the rig stays alive for the handler
+}
