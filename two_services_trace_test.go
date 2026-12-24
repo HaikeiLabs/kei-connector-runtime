@@ -31,23 +31,29 @@ type traceCatalog struct {
 	// heartbeat send 2, the text heartbeat sends none (0).
 	beats map[int]int
 	audit []map[string]json.RawMessage
+	// installationID and contractFeatures are what whoami and a heartbeat
+	// advertise; newTraceCatalog fills them with today's defaults.
+	installationID   string
+	contractFeatures []string
 }
 
 func newTraceCatalog(t *testing.T) (*traceCatalog, string) {
 	t.Helper()
-	c := &traceCatalog{beats: map[int]int{}}
+	c := &traceCatalog{beats: map[int]int{}, installationID: "installation-1",
+		contractFeatures: []string{keiruntime.FeatureTraceRefV1, keiruntime.FeatureSubagentFieldsV1, keiruntime.FeatureOutcomeV1}}
 	srv := httptest.NewServer(c)
 	t.Cleanup(srv.Close)
 	return c, srv.URL
 }
 
 func (c *traceCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	features := []string{keiruntime.FeatureTraceRefV1, keiruntime.FeatureSubagentFieldsV1, keiruntime.FeatureOutcomeV1}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	features := c.contractFeatures
+	installation := c.installationID
 	switch r.URL.Path {
 	case "/api/v1/runtime/whoami":
-		_ = json.NewEncoder(w).Encode(RuntimeIdentity{ID: "installation-1", OrgID: "org-1", WorkspaceID: strPtr("workspace-1"),
+		_ = json.NewEncoder(w).Encode(RuntimeIdentity{ID: installation, OrgID: "org-1", WorkspaceID: strPtr("workspace-1"),
 			Platform: "local", Status: "active", BindingStatus: "verified", ContractFeatures: features})
 	case "/api/v1/runtime:heartbeat":
 		var body struct {
