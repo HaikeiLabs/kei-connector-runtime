@@ -30,8 +30,9 @@ const (
 	spawnedByRun          = sdkChildRun
 	spawnedByCaller       = `{"harness":"pi","origin":"automation","session_ref":"session:9c1f3a0d2b"}`
 
-	spawnedByJSON = `"spawned_by":{"installation_id":"` + spawnedByInstallation +
+	spawnedByObj = `{"installation_id":"` + spawnedByInstallation +
 		`","trace_session_id":"` + spawnedBySession + `","agent_run_id":"` + spawnedByRun + `"}`
+	spawnedByJSON = `"spawned_by":` + spawnedByObj
 )
 
 // authorizeSpawned posts an authorize request in a fresh named session and
@@ -56,7 +57,7 @@ func authorizeSpawned(t *testing.T, caller, spawnedBy, extra string) (int, strin
 // A partial or malformed set never changes today's output (§7, §11).
 func TestSpawnedByJoinsParentSession(t *testing.T) {
 	t.Run("accepted and recorded", func(t *testing.T) {
-		code, out, events := authorizeSpawned(t, spawnedByCaller, spawnedByJSON, "")
+		code, out, events := authorizeSpawned(t, spawnedByCaller, spawnedByObj, "")
 		if code != http.StatusOK || len(events) != 1 {
 			t.Fatalf("status = %d events = %d body = %s", code, len(events), out)
 		}

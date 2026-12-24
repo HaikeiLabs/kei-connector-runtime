@@ -123,9 +123,21 @@ func (s *TraceStamper) stampBatch(b *parsedBatch) {
 		}
 		e := &b.decisions[ref.i]
 		sdkRun := e.Trace // the SDK's run from the socket, without a trace session
-		e.Trace, e.SessionRef = nil, ""
+		spawned := e.SpawnedBy
+		e.Trace, e.SessionRef, e.SpawnedBy = nil, "", nil
 		if !active {
 			continue
+		}
+		// A harness the SDK launched (eng spec spawned-harness-subagent §7):
+		// its decision joins its parent's trace session. A partial or
+		// malformed set, a catalog without spawned_runs_v1, a parent from
+		// another installation, or a record that names no caller stamps as it
+		// did before spawned runs existed.
+		if by, ok := spawnedParentOf(spawned); ok && s.spawnedActive() && s.ownInstallationAccepts(by.InstallationID) {
+			if tr, sessionRef, ok := s.stampSpawnedDecision(e, by, b.decisionKS[ref.i]); ok {
+				e.Trace, e.SessionRef = tr, sessionRef
+				continue
+			}
 		}
 		// A decision record comes from the socket: an SDK or custom session
 		// known by its ks_ token, at the run the SDK reported or else at its
@@ -271,6 +283,39 @@ func (s *TraceStamper) stampHarness(raw json.RawMessage, active bool) json.RawMe
 // all: they need their own contract feature, on top of trace_ref_v1.
 func (s *TraceStamper) spawnedActive() bool {
 	return s.features != nil && s.features.Has(FeatureSpawnedRunsV1)
+}
+
+// stampSpawnedDecision stamps a decision record of a harness the SDK
+// launched (eng spec spawned-harness-subagent §7): it joins its parent's
+// trace session at the run the catalog keys spawned:<parent run>:<harness
+// kind>:<caller session ref> (§5) — the same key the harness's own records
+// use, so hook and decision records reach one run. ok is false when the
+// record names no caller harness or session ref, or the stamp breaks the
+// wire rule; the record then stamps as it did before spawned runs existed.
+func (s *TraceStamper) stampSpawnedDecision(e *DecisionEvent, by spawnedParent, ks string) (*traceref.TraceRef, string, bool) {
+	if e.CallerHarness == nil || e.CallerSessionRef == nil || *e.CallerHarness == "" || *e.CallerSessionRef == "" {
+		return nil, "", false
+	}
+	key := spawnedRunKey(by.AgentRunID, canonicalHarnessKind(*e.CallerHarness), *e.CallerSessionRef)
+	root, err := s.sessions.SpawnedRunID(by.TraceSessionID, key)
+	if err != nil {
+		return nil, "", false
+	}
+	r := traceref.TraceRef{
+		TraceSessionID:      by.TraceSessionID,
+		AgentRunID:          root,
+		ParentAgentRunID:    &by.AgentRunID,
+		Linkage:             traceref.LinkageSpawned,
+		SpawnedByAgentRunID: &by.AgentRunID,
+	}
+	if r.Validate() != nil {
+		return nil, "", false
+	}
+	sessionRef := ""
+	if ks != "" {
+		sessionRef = sessionid.KSRef(ks)
+	}
+	return &r, sessionRef, true
 }
 
 // ownInstallationAccepts reports whether a spawned harness's parent ran on
