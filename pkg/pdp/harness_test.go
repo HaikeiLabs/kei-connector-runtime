@@ -10,7 +10,7 @@ import (
 )
 
 func TestEvaluateHarness(t *testing.T) {
-	// The vendored schemas predate ADR-029 (kei#682): they reject harness:
+	// The vendored schemas predate the harness sources: they reject harness:
 	// sources and multi-token shell: destinations until #72 re-pins them, so
 	// these cases validate only the closed bundle shape, not the patterns.
 	useV2Fixtures(t)

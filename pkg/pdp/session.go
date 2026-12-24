@@ -12,7 +12,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
-// Status is a session subject's identity outcome (ADR-026 G0).
+// Status is a session subject's identity outcome (the session gate).
 type Status string
 
 const (
@@ -54,7 +54,7 @@ type Subject struct {
 const DefaultSession = ""
 
 // SessionMaxAge is how long a named session lives before it must be
-// revalidated. See ADR-026 G0.
+// revalidated. The session gate defines this window.
 const SessionMaxAge = 8 * time.Hour
 
 // Sessions holds worker sessions in memory only. Each session has an opaque

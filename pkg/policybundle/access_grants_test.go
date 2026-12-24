@@ -9,7 +9,7 @@ import (
 // v2GrantBundle is a v2 bundle with one registered harness tool, the given
 // tool policies and the given access grants. The grants sit next to the
 // bundle, not inside the policy set: the catalog projects the workspace's
-// live grants into the v2 envelope (ADR-038, HAI-615).
+// live grants into the v2 envelope.
 func v2GrantBundle(t *testing.T, now time.Time, toolPolicies []any, grants []any) *Verified {
 	t.Helper()
 	doc := v2BundleDoc(now)
@@ -82,7 +82,7 @@ func v2PlanGrantBundle(t *testing.T, now time.Time, checks []any, grants []any) 
 }
 
 // TestV2AccessGrantPermitsACallNoRuleCovers proves a live access grant opens
-// a call that no rule in the bundle covers (ADR-038 §2): the grant is the
+// a call that no rule in the bundle covers: the grant is the
 // only thing that permits it.
 func TestV2AccessGrantPermitsACallNoRuleCovers(t *testing.T) {
 	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
@@ -105,7 +105,7 @@ func TestV2AccessGrantExpiredDeniesWithAccessGrantExpired(t *testing.T) {
 }
 
 // TestV2AccessGrantDenyRuleStillWins proves a matching deny rule is never
-// overridden by a live access grant (ADR-038 D-1: deny always wins).
+// overridden by a live access grant (deny always wins).
 func TestV2AccessGrantDenyRuleStillWins(t *testing.T) {
 	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 	policies := []any{v2DenyToolPolicy("user:user-alice", "web_search")}
@@ -165,7 +165,7 @@ func TestV2AccessGrantUsesBundleGroupsOnly(t *testing.T) {
 }
 
 // TestV2AccessGrantOnlyAppliesToItsOwnTarget proves a grant opens the target
-// it names and nothing else (ADR-038 §2: matching is exact).
+// it names and nothing else (matching is exact).
 func TestV2AccessGrantOnlyAppliesToItsOwnTarget(t *testing.T) {
 	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 	v := v2GrantBundle(t, now, nil, []any{v2LiveGrant(now, "user:user-alice", "tool:web_search_admin")})
@@ -199,7 +199,7 @@ func TestV2AccessGrantExpiredDeniesAConnectorPlan(t *testing.T) {
 }
 
 // TestV2AccessGrantDenyRuleStillWinsOverAConnectorPlan proves a matching deny
-// check is never overridden by a live access grant (ADR-038 D-1).
+// check is never overridden by a live access grant.
 func TestV2AccessGrantDenyRuleStillWinsOverAConnectorPlan(t *testing.T) {
 	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 	deny := map[string]any{
@@ -215,7 +215,7 @@ func TestV2AccessGrantDenyRuleStillWinsOverAConnectorPlan(t *testing.T) {
 }
 
 // TestValidateV2AcceptsAccessGrants proves the closed v2 contract accepts the
-// access_grants projection the catalog emits (ADR-038, HAI-615) and that the
+// access_grants projection the catalog emits and that the
 // grants are decoded: a bundle that carries them is usable, not invalid.
 func TestValidateV2AcceptsAccessGrants(t *testing.T) {
 	previous := schemaValidatorV2

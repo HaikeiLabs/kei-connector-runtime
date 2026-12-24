@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// HAI-581 item 3, contract "mcp.credential_fields exact schema" (pinned
+// Contract "mcp.credential_fields exact schema" (pinned
 // 2026-10-14): the v2 mcp descriptor gains an optional, closed
 // credential_fields array. The catalog and runtime copies must be identical.
 

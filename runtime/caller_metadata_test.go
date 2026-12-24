@@ -31,7 +31,7 @@ func authorizeWithBody(t *testing.T, body string) (int, string, []map[string]any
 	return rec.Code, rec.Body.String(), append([]map[string]any(nil), events...)
 }
 
-// TestAuthorizeAuditsCallerMetadata covers HAI-527: the optional caller object
+// TestAuthorizeAuditsCallerMetadata covers the optional caller object
 // of kei.authorize-request/v1 (kei-connector-contracts authorizerequest) is
 // accepted and recorded on the decision event; a request without it is
 // unchanged and its event carries no caller fields (unknown).

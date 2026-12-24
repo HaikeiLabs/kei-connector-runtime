@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A binding is wiring, not authorization (HAI-623): the plan is decided by
+// A binding is wiring, not authorization: the plan is decided by
 // the bundle's rules and grants whether or not agent_connector_bindings has
 // an entry that covers the tool's required capabilities.
 func TestEvaluateV2PlanIgnoresAgentConnectorBindings(t *testing.T) {

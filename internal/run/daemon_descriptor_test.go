@@ -20,7 +20,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
-// HAI-378 (ADR-034 amendment 2026-10-11): POST /v1/commands:run resolves a
+// The descriptor route (2026-10-11 amendment): POST /v1/commands:run resolves a
 // kei://connectors reference to an opaque_ref connector from the bundle's
 // descriptor, the catalog location and the tenant secret store,
 // inside the daemon. The value reaches only the child's environment.
@@ -181,7 +181,7 @@ func TestDaemonRunDescriptorDenyMatrix(t *testing.T) {
 		want   string
 	}{
 		"bundle without descriptors runs no opaque_ref connector": {func(r *runDescriptorRig) { r.grant.Descriptors, r.grant.Connector = false, nil }, "credential_source_not_supported"},
-		// HAI-1050: without descriptors the bundle does not say where a
+		// Without descriptors the bundle does not say where a
 		// credential lives, so even a provider whose contracts setup schema
 		// is oauth/per_user is denied.
 		"bundle without descriptors runs no session oauth connector": {func(r *runDescriptorRig) {

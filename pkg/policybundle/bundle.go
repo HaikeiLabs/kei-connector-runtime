@@ -4,7 +4,7 @@
 //
 // The package is a thin layer over github.com/HaikeiLabs/kei-connector-contracts/bundle:
 // identical wire types are aliased to the shared contracts types. Payload is
-// kept local because it carries an extra AccessGrants field (HAI-615) that the
+// kept local because it carries an extra AccessGrants field that the
 // shared contracts type does not yet carry. Validate and ValidateV2 are kept
 // local for the same reason: they decode into the local Payload.
 package policybundle
@@ -55,10 +55,10 @@ type Audience = bundle.Audience
 // Identity is one known user in a bundle with subject_resolution.mode=bundle.
 type Identity = bundle.Identity
 
-// Harness is one registered coding-agent harness (ADR-029 §2).
+// Harness is one registered coding-agent harness.
 type Harness = bundle.Harness
 
-// AccessGrant is one live access grant in a v2 bundle (ADR-038 §2, HAI-615):
+// AccessGrant is one live access grant in a v2 bundle:
 // a JIT grant that opens one typed target for one principal until it ends.
 // The principal is "<kind>:<id>" ("user:<id>" or "agent:<id>") and the target
 // is a typed target ("tool:<name>"), the strings the shared policy package
@@ -72,7 +72,7 @@ type AccessGrant struct {
 
 // Payload is the signed-envelope body of a policy bundle.
 // It embeds the shared contracts Payload and adds the runtime-specific
-// AccessGrants projection (HAI-615).
+// AccessGrants projection.
 type Payload struct {
 	bundle.Payload
 	// ServicePrincipalIdentities are the bound principal identities in a v2 bundle.
@@ -80,7 +80,7 @@ type Payload struct {
 	// contracts versions can validate bundles without treating principals as users.
 	ServicePrincipalIdentities []ServicePrincipalIdentity `json:"-"`
 	// AccessGrants is the v2-only projection of the workspace's live access
-	// grants (ADR-038 §2, HAI-615). A grant opens one typed target for one
+	// grants. A grant opens one typed target for one
 	// principal until it ends. It never overrides a deny.
 	AccessGrants []AccessGrant `json:"access_grants,omitempty"`
 }
@@ -97,11 +97,11 @@ type ServicePrincipalIdentity struct {
 }
 
 // AgentModelProfile is one agent's effective model profile in a v2 bundle
-// (ADR-035 §6). Status is the profile's catalog status; only active permits.
+// (its model-profile status). Status is the profile's catalog status; only active permits.
 type AgentModelProfile = bundle.AgentModelProfile
 
 // InstallationSubject is the installation's principal as the catalog resolved
-// it (HAI-433): the installation creator, their email, and their effective
+// it: the installation creator, their email, and their effective
 // group names. Only kei.policy-bundle/v2 carries it; harness renderers apply
 // user:, email: and group: harness_policies sources against it.
 type InstallationSubject = bundle.InstallationSubject
@@ -166,7 +166,7 @@ func SetV2SchemaValidator(v func([]byte) error) {
 	bundle.SetV2SchemaValidator(v)
 }
 
-// ValidateV2 validates the ADR-035 envelope without making it active in the
+// ValidateV2 validates the v2 envelope without making it active in the
 // v1 Store/PEP path. Activation remains disabled until the v2 evaluator and
 // connector preflight are wired together.
 func ValidateV2(bundleBytes []byte, installationID, orgID, workspaceID string, highestVersion int64, now time.Time) (*Verified, error) {

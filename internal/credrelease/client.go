@@ -1,7 +1,6 @@
 // Package credrelease fetches a subject's connector credentials from the
-// identity service (ADR-032 §5 I11) and holds them in the kei-proxy serve
-// daemon's memory for the credential store's lifetime (ADR-034, owner option A).
-// Credential values
+// identity service and holds them in the kei-proxy serve
+// daemon's memory for the credential store's lifetime. Credential values
 // never leave this package except as the argument of a Store.Use callback, and
 // no error, log line or String form carries one.
 package credrelease

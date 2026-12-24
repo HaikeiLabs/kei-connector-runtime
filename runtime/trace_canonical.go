@@ -9,7 +9,7 @@ import (
 )
 
 // CanonicalID pairs a trace ID the runtime submitted with the ID the catalog
-// kept for the same conversation or run (first wins, ADR-054 §2). It is the
+// kept for the same conversation or run (first wins). It is the
 // element of canonical_sessions and canonical_runs in the audit:flush
 // response (kei-policy-catalog AuditFlushResponse).
 type CanonicalID struct {

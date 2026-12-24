@@ -65,7 +65,7 @@ type DecisionEvent struct {
 	BundleState         string    `json:"bundle_state,omitempty"`
 	DenySource          string    `json:"deny_source,omitempty"`
 	ReasonCode          string    `json:"reason_code,omitempty"`
-	// Optional caller metadata from the authorize request (HAI-527). Nil means
+	// Optional caller metadata from the authorize request. Nil means
 	// the caller did not say; the catalog records it as unknown.
 	CallerHarness    *string `json:"caller_harness,omitempty"`
 	CallerOrigin     *string `json:"caller_origin,omitempty"`
@@ -83,14 +83,14 @@ type DecisionEvent struct {
 	ConnectorCapability *string `json:"connector_capability,omitempty"`
 	// ArgsCiphertext is a shell command's arguments, age-encrypted to the
 	// organization's audit keys and base64 encoded. RecipientKeyIDs are those
-	// keys. Kei cannot decrypt it (ADR-030); it is passed through untouched.
+	// keys. Kei cannot decrypt it; it is passed through untouched.
 	ArgsCiphertext  string   `json:"args_ciphertext,omitempty"`
 	RecipientKeyIDs []string `json:"recipient_key_ids,omitempty"`
 	// SubjectSource is how InvokingSubject was bound (pdp.SubjectSourceFor).
 	// Empty means unknown. Catalogs before migration 217 reject the field, so
 	// the catalog must accept it before a runtime that sends it is deployed.
 	SubjectSource string `json:"subject_source,omitempty"`
-	// Trace and SessionRef (ADR-054) are stamped by the daemon's collector at
+	// Trace and SessionRef are stamped by the daemon's collector at
 	// flush time and sent only to a catalog that advertises trace_ref_v1;
 	// the collector clears them otherwise. SessionRef is the hashed ks_
 	// session (sessionid.KSRef), never the raw token.
@@ -101,7 +101,7 @@ type DecisionEvent struct {
 	// collector reads it to stamp the record into the parent's trace session
 	// and never forwards it as itself.
 	SpawnedBy *spoolSpawnedBy `json:"spawned_by,omitempty"`
-	// Outcome, ErrorCategory, ErrorCode and DurationMs (ADR-054 I3) are set
+	// Outcome, ErrorCategory, ErrorCode and DurationMs are set
 	// by the collector at flush time and sent only to a catalog that
 	// advertises outcome_v1; the collector clears them otherwise. A socket
 	// decision observes no completion, so only a deny gets an outcome
@@ -120,7 +120,7 @@ func AppendDecisionEvent(path string, maxBytes int64, e DecisionEvent) error {
 	// would pin the oldest spool batch on that record forever. Stamp the
 	// same default the socket path uses, so every writer that funnels
 	// through here (one-shot EmitDecision, legacy pedro records, external
-	// callers) emits a shippable value (HAI-928).
+	// callers) emits a shippable value.
 	e.InvokingSubject = SubjectOrDefault(e.InvokingSubject)
 	data, err := json.Marshal(e)
 	if err != nil {

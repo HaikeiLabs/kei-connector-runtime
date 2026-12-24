@@ -63,7 +63,7 @@ func TestServeDaemonOverUnixSocket(t *testing.T) {
 		"KEI_PROXY_AUDIT="+auditPath,
 		// serve claims its state directory; never share the host's.
 		"KEI_RUNTIME_STATE_DIR="+t.TempDir(),
-		// Never run the real `kei harness sync` from a test (HAI-432).
+		// Never run the real `kei harness sync` from a test.
 		"KEI_PROXY_HARNESS_RESYNC_INTERVAL=off",
 	)
 	cmd.Stderr = &stderr

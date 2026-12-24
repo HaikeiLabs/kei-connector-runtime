@@ -1,6 +1,6 @@
 # GET /v1/model-config response fixtures
 
-Contract fixtures for the socket route (ADR-051, HaikeiLabs/kei). The handler
+Contract fixtures for the socket route. The handler
 test (`model_config_reference_test.go`) compares each response to its fixture
 exactly: same keys, same values. `sk-sentinel` stands in for a provider key.
 

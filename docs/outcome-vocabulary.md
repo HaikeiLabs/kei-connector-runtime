@@ -1,12 +1,10 @@
 # Outcome vocabulary for audit and diagnostics
 
 Status: decided by the owner with Colin, 2026-12-17. The vocabulary is in
-`internal/outcome`; the audit flush uses it from I3 on. Refs: ADR-054 (I3,
-[HAI-1418](https://linear.app/haikeilabs/issue/HAI-1418)), leaf package
-[HAI-1408](https://linear.app/haikeilabs/issue/HAI-1408).
+`internal/outcome`; the audit flush uses it from its first tracing slice on.
 
 The runtime has one list of tool-call outcomes, in `internal/outcome`. The
-audit flush (ADR-054 I3) and the diagnostics exporter both take their values
+audit flush and the diagnostics exporter both take their values
 from it, so the two never disagree on a spelling.
 
 ## Today
@@ -23,7 +21,7 @@ synthesized from an authorization decision. The diagnostics exporter
 per-harness rules in `first_party.go`) validates every event against this
 list.
 
-## What ADR-054 needs
+## What the audit trail needs
 
 - The outcomes `denied` and `cancelled`.
 - An error category: `policy`, `tool`, `transport`, `timeout` or `internal`.

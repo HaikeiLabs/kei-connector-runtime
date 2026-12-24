@@ -24,7 +24,7 @@ type ModelProfile struct {
 	Status       string `json:"status"`
 	// CredentialSource is how an api_key profile's key reaches the
 	// customer's credential store: "delivered" (credential sync writes it) or
-	// "reference" (the customer wrote it, HAI-1190). Empty for auth_type none,
+	// "reference" (the customer wrote it). Empty for auth_type none,
 	// and empty when the control plane does not send it.
 	CredentialSource            string `json:"credential_source,omitempty"`
 	SecretBackend               string `json:"secret_backend,omitempty"`
@@ -229,7 +229,7 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 		IsDefault:     profile.IsDefault,
 		SecretRef:     profile.SecretRef,
 		SecretBackend: profile.SecretBackend,
-		// ADR-051: passed through as sent; older control planes send none.
+		// Passed through as sent; older control planes send none.
 		CredentialSource: profile.CredentialSource,
 	}
 	if profile.CredentialStoreInstallationID != nil {

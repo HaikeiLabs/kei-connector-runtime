@@ -16,7 +16,7 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
-// HAI-722 contract (kei-connector-contracts docs/credential-passthrough.md):
+// pass-through contract (kei-connector-contracts docs/credential-passthrough.md):
 // POST /v1/credentials:release is a sibling of /v1/authorize on the owner-only
 // socket. It re-runs the authorize decision and, only on allow, releases the
 // session-held connector credential (value + expiry). On deny, or on an allow
@@ -131,7 +131,7 @@ func releasePDPWithI11(t *testing.T) (http.Handler, *releaseI11, *keiruntime.Loc
 	return sessionHandler(t, l), i11, l
 }
 
-// TestCredentialsReleaseRoute is the failing (red) test for the HAI-722
+// TestCredentialsReleaseRoute is the failing (red) test for the credential
 // credential pass-through route. It fails until POST /v1/credentials:release
 // is implemented to match the contract.
 func TestCredentialsReleaseRoute(t *testing.T) {

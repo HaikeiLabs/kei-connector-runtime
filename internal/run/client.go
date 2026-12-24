@@ -1,7 +1,7 @@
 package run
 
 // `kei-proxy run` as a thin client of the serve daemon's POST /v1/commands:run
-// (KEI_CREDENTIAL_RELEASE=identity, HAI-346 L3c). It sends argv, its
+// (KEI_CREDENTIAL_RELEASE=identity). It sends argv, its
 // environment (kei://connectors references unresolved) and working directory,
 // relays the child's streamed output, and exits with the child's exit code.
 // This process never holds a connector credential. With no daemon, no session

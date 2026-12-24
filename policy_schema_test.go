@@ -56,7 +56,7 @@ func contains(s, substr string) bool {
 }
 
 // The embedded v2 schema accepts the optional agent_group_memberships field
-// (HAI-1273) in the catalog's shape, accepts a bundle without it, and keeps the
+// (the agent-group deny rule) in the catalog's shape, accepts a bundle without it, and keeps the
 // entries closed.
 func TestV2SchemaAgentGroupMemberships(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("pkg", "policybundle", "testdata", "catalog-v2-bundle.json"))

@@ -23,6 +23,6 @@ func TestStaticGuardNoViolations(t *testing.T) {
 		t.Fatalf("git grep failed: %v", err)
 	}
 	if matches := strings.TrimSpace(string(out)); matches != "" {
-		t.Errorf("ADR-026 B1 violations found (policy/group write routes or default permit):\n%s", matches)
+		t.Errorf("static-guard violations found (policy/group write routes or default permit):\n%s", matches)
 	}
 }

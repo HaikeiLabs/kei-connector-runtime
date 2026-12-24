@@ -23,7 +23,7 @@ const (
 )
 
 // PolicyRefresher keeps the persisted bundle current inside `kei-proxy serve`
-// (ADR-026 §5): it polls on the bundle's advised interval, clamped to
+// (the bundle contract): it polls on the bundle's advised interval, clamped to
 // [30 s, 300 s] with ±10 % jitter, and holds the state directory's refresher
 // lock so only one process refreshes. A failed refresh never replaces the
 // active bundle; it ages into stale_but_valid and then expires on time.
@@ -49,7 +49,7 @@ type PolicyRefresher struct {
 	// RevokeState clears the local policy state on revocation.
 	RevokeState func()
 	// HarnessResync, when set, runs beside the loop while it holds the
-	// refresher lock and is told about each successful refresh (HAI-432).
+	// refresher lock and is told about each successful refresh.
 	HarnessResync *harnessresync.Resyncer
 	// FirstPartyLifecycle, when set, receives one bounded bundle_stale
 	// first-party record per non-stale-to-stale transition of the policy
@@ -116,7 +116,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 
 	// Seed identity from the persisted bundle state so the evaluator is
 	// available even when the control plane is unreachable at startup.
-	// whoami becomes a REFRESH rather than a gate (HAI-700).
+	// whoami becomes a REFRESH rather than a gate.
 	identity := seedIdentityFromStore(store, time.Now().UTC())
 	if identity != nil && r.OnIdentity != nil {
 		r.OnIdentity(identity)

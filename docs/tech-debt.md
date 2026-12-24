@@ -6,9 +6,7 @@ the rule to follow until then.
 
 ## Every connector adapter is compiled into kei-proxy
 
-Tracked as HAI-320.
-Raised in review of the Grafana adapter (HAI-311). **Resolved 2026-10-27
-(HAI-724 slice 3):** every `internal/connector/<provider>` package, the
+Raised in review of the Grafana adapter. **Resolved 2026-10-27:** every `internal/connector/<provider>` package, the
 `httpapi` invoker, and their helpers (`input`, `skillsrepo`, `connectortest`,
 and the root `internal/connector` package) are deleted from this repo; the
 binary no longer carries any adapter. The record below is kept for the
@@ -18,7 +16,7 @@ lands next.
 ### Issue
 
 Each connector adapter (`internal/connector/<provider>`) was a Go package.
-After HAI-724 removed the runtime's connector execution (`connector invoke`,
+After the connector-execution removal (`connector invoke`,
 `POST /v1/connectors:invoke`, `internal/connector/invoke`'s executor wiring),
 nothing imported them, and until the cleanup slice deleted them every
 `kei-proxy` binary carried every adapter, whether or not a tenant used that
@@ -61,7 +59,7 @@ pattern, not the current size.
 
 ### Options for later
 
-These are not decided; HAI-320 owns the choice.
+These are not decided; the choice belongs to whoever picks provider
 
 1. **Per-connector build tags.** Each adapter registers itself behind a
    build tag (for example `//go:build connector_grafana`), so a deployment can
@@ -75,12 +73,12 @@ These are not decided; HAI-320 owns the choice.
    redacts and caps the result. This needs a process or plugin protocol,
    artifact signing, and verification.
 3. **A generic, contract-driven HTTP adapter** driven by access-mode metadata
-   in `kei-connector-contracts` (HAI-319). Most read connectors are "an
+   in `kei-connector-contracts`. Most read connectors are "an
    authenticated GET plus a field allowlist", so they could be described as
    data and need no Go code. A bespoke adapter would remain only where the
    provider needs logic (pagination quirks, bounded queries, multi-request
    reads).
-4. **CLI and MCP access through `kei-proxy run -- <cmd>`** (HAI-305). Where
+4. **CLI and MCP access through `kei-proxy run -- <cmd>`.** Where
    a provider already has a good native CLI or MCP server, `kei-proxy` injects
    the credential into that tool's process instead of reimplementing the API.
    The tool lives outside the binary.
@@ -91,6 +89,6 @@ connectors, with build tags (1) or out-of-process adapters (2) for the rest.
 ### Interim rule
 
 Moot since the resolution above: there are no adapters left in this repo to
-review. Wherever provider execution lands next (HAI-320's options), carry the
+review. Wherever provider execution lands next, carry the
 rule there: no heavy SDKs in adapters, and check each new adapter's imports
 before merging.

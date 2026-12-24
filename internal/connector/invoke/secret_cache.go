@@ -1,7 +1,7 @@
 package invoke
 
 // SecretCache holds the credentials of shared opaque_ref connectors in the
-// serve daemon's memory (HAI-1071), so an allowed call never waits on the
+// serve daemon's memory, so an allowed call never waits on the
 // tenant secret store. The owner rule: an agent never blocks on a
 // synchronous external call.
 //
@@ -217,7 +217,7 @@ func (c *SecretCache) held() int {
 // Resolve returns connector conn's credential from memory, or a
 // *SecretError. It never reads the secret store: a connector that is not
 // loaded denies at once. A connector the cache does not hold (not shared,
-// not opaque_ref) is resolved by the resolver directly, as before HAI-1071;
+// not opaque_ref) is resolved by the resolver directly, as before;
 // the daemon releases tenant-stored credentials only for shared connectors.
 func (c *SecretCache) Resolve(ctx context.Context, conn policybundle.Connector) (string, error) {
 	if !cachedShared(conn) {

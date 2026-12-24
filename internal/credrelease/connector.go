@@ -1,8 +1,8 @@
 package credrelease
 
-// Connector-scoped credential release (HAI-577, kei-oidc-bridge #69): the
+// Connector-scoped credential release: the
 // token of one connector's connection for one resource, which the /mcp route
-// attaches upstream (ADR-036 §4.8). It uses the I11 caller authentication:
+// attaches upstream. It uses the session-token caller authentication:
 // the runtime token and the session's subject token.
 
 import (
@@ -192,7 +192,7 @@ func (s *Store) UseConnector(ctx context.Context, subject, connectorID, resource
 }
 
 // DropConnector zeroes and forgets the held credential for connectorID and
-// resource, after the upstream rejected it (ADR-036 §4.8 credential_rejected).
+// resource, after the upstream rejected it (credential_rejected).
 func (s *Store) DropConnector(connectorID, resource string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

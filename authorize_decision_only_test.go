@@ -11,11 +11,11 @@ import (
 )
 
 // TestAuthorizeDecisionOnlyWhenNonDecisionComponentsAreBroken pins the
-// HAI-724 slice-3 invariant: the daemon decides from the local policy bundle
+// decision-only invariant: the daemon decides from the local policy bundle
 // alone, and breaking or removing every non-decision component never changes
 // an authorize result.
 //
-// Since HAI-724 the module contains no provider-call code at all (the native
+// The module contains no provider-call code at all (the native
 // connector executors and the http_api invoker are deleted), so this test
 // runs in a binary whose only connector behavior is the decision path. It
 // compares two runs of the same bundle, session, and request:

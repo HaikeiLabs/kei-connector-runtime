@@ -10,7 +10,7 @@ import (
 // ConnectorGrant adapts the local PDP's connector decision to the serve
 // daemon's POST /v1/commands:run route: it decides one credential reference
 // with the PDP and the session subject, and the grant carries the connector's
-// bundle descriptor (HAI-378) from the same bundle the decision used.
+// bundle descriptor from the same bundle the decision used.
 func (l *LocalPDP) ConnectorGrant(ctx context.Context, c invoke.DaemonCall) (invoke.Grant, error) {
 	g, id, err := l.AuthorizeConnector(ctx, pdp.Request{
 		Session:  c.Session,

@@ -11,7 +11,7 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// HAI-1022: backend errors are classified into the closed set the external
+// Backend errors are classified into the closed set the external
 // ref resolution reports (not found, permission denied, anything else), and
 // a classified error never carries the provider's message, which can echo
 // the reference.

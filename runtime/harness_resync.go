@@ -15,7 +15,7 @@ import (
 const HarnessResyncIntervalEnv = "KEI_PROXY_HARNESS_RESYNC_INTERVAL"
 
 // NewHarnessResync returns the desktop harness resync loop for the policy
-// refresher (HAI-432), or nil when it is disabled, the interval is invalid,
+// refresher, or nil when it is disabled, the interval is invalid,
 // or no `kei` binary sits next to kei-proxy or on PATH. Whether a desktop
 // harness config exists is checked on every cycle, so a server installation
 // never runs `kei`.

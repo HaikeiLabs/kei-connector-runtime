@@ -92,7 +92,7 @@ type v3PayloadEnvelope struct {
 // SchemaVersion returns the four-payload bundle schema identifier.
 func (v *v3FourPayloadBundle) SchemaVersion() string { return v.Schema }
 
-// ValidateV3 validates a v3 four-payload bundle per ADR-039. Envelope-level
+// ValidateV3 validates a v3 four-payload bundle. Envelope-level
 // failures (bad JSON, expired, audience mismatch, rollback) return an error.
 // Per-payload failures are reported in the returned V3BundleResult: the
 // payload pointer is nil and the corresponding Error field carries a safe

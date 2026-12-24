@@ -180,7 +180,7 @@ func TestNewStoreFromEnvValid(t *testing.T) {
 	}
 }
 
-// HAI-1000: KEI_SECRETS_AZURE_VAULT_URL qualifies a bare external secret name
+// KEI_SECRETS_AZURE_VAULT_URL qualifies a bare external secret name
 // for the azure-key-vault backend. Only an https vault origin is accepted.
 func TestConfiguredAzureVaultURL(t *testing.T) {
 	for value, want := range map[string]string{

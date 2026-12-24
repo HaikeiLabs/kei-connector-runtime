@@ -1,7 +1,7 @@
 package run
 
-// The serve daemon's side of POST /v1/commands:run (ADR-034, owner option A,
-// HAI-346 L3c). `kei-proxy run -- <cmd>` sends argv and its environment, in
+// The serve daemon's side of POST /v1/commands:run (the owner's option A for
+// the native-CLI route). `kei-proxy run -- <cmd>` sends argv and its environment, in
 // which kei://connectors/<id>/<field> values are credential references. The
 // daemon authorizes each reference with its local PDP and the session
 // subject, resolves it from the session-held credential, spawns the child
@@ -68,11 +68,11 @@ type Daemon struct {
 	AppendAudit   func([]byte) error
 	AuditCrypto   *auditcrypto.Provider
 	// Secrets resolves references to opaque_ref connectors from the bundle's
-	// connector descriptors (HAI-378). The serve daemon passes its shared
-	// credential cache (HAI-1071), so a run never waits on the secret store.
+	// connector descriptors. The serve daemon passes its shared
+	// credential cache, so a run never waits on the secret store.
 	Secrets invoke.Secrets
 	// RouteKeys, when set, gives each run in a named session an MCP route
-	// key in KEI_MCP_ROUTE_KEY (ADR-036 §4.4), and makes credential
+	// key in KEI_MCP_ROUTE_KEY, and makes credential
 	// references optional: `kei-proxy run -- <harness>` launches a harness.
 	RouteKeys RouteKeys
 }
@@ -354,7 +354,7 @@ func (d *Daemon) withCredentials(ctx context.Context, sessionID, subject string,
 }
 
 // descriptorReference checks a kei://connectors reference against the
-// connector's bundle descriptor (ADR-034, HAI-378). It returns the descriptor
+// connector's bundle descriptor. It returns the descriptor
 // whose tenant-stored secret fills the reference, nil for the session's own
 // OAuth credential, or a denial code and reason.
 func descriptorReference(c *policybundle.Connector, ref connectorCredentialRef, secrets invoke.Secrets) (*policybundle.Connector, string, string) {
@@ -377,7 +377,7 @@ func descriptorReference(c *policybundle.Connector, ref connectorCredentialRef, 
 		if c.CredentialRef == "kei://connectors/"+ref.connectorID+"/"+ref.field {
 			return c, "", ""
 		}
-		// An external credential_ref (HAI-1000, HAI-1066): the customer's own
+		// An external credential_ref: the customer's own
 		// secret, usable only once credential sync resolved it into the
 		// index for exactly this connector and field.
 		if invoke.IsExternalRef(c.CredentialRef) {

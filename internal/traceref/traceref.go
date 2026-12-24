@@ -1,5 +1,4 @@
-// Package traceref is the TraceRef audit-record field (ADR-054, eng spec
-// id-through-line §4): where one record sits in the session and agent-run
+// Package traceref is the TraceRef audit-record field: where one record sits in the session and agent-run
 // tree. The wire schema is defined once, in docs/contracts/trace_ref.json;
 // docs/contracts/golden/trace_ref.json is its golden example.
 package traceref

@@ -159,7 +159,7 @@ func redactRecord(record Record) (Record, error) {
 	return redacted, nil
 }
 
-// ContentDigest returns the workspace-keyed digest specified by ADR-055.
+// ContentDigest returns the workspace-keyed digest the transcript spec defines.
 func ContentDigest(key []byte, keyID string, plaintext []byte) (string, error) {
 	if len(key) == 0 || keyID == "" {
 		return "", errors.New("transcript digest key and key ID are required")

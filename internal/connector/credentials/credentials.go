@@ -72,7 +72,7 @@ type Request struct {
 	Backend string
 	Ref     string
 	// SecretRef is the backend-qualified location of a secret the control
-	// plane delivered for this connector (HAI-262): Ref is then its stored
+	// plane delivered for this connector: Ref is then its stored
 	// name, which as an opaque reference cannot carry the backend's scheme,
 	// region, or vault. It must end in "/"+Ref, so it can only locate the
 	// connector's own secret.

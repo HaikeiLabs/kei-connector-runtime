@@ -1,10 +1,10 @@
 package invoke
 
 // Decision types shared by the serve daemon's credentialed connector routes
-// (ADR-034, HAI-346). The commands:run runner (internal/run) asks the local
+// (the credrelease decision set). The commands:run runner (internal/run) asks the local
 // PDP for a Grant per credential reference and resolves descriptor secrets
 // through SecretResolver. The POST /v1/connectors:invoke handler that also
-// used these types was removed by HAI-724.
+// used these types was removed; the types below remain in use.
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 // IsSessionConnector reports whether connector c's credential is the session
 // subject's own OAuth connection, released by I11 under the provider's name:
 // its bundle descriptor says credential_source oauth and account_model
-// per_user. The bundle alone decides (HAI-1050); a nil connector or one
+// per_user. The bundle alone decides; a nil connector or one
 // without those fields (a bundle without descriptors, from an older catalog)
 // is not a session connector, so the daemon denies it.
 func IsSessionConnector(c *policybundle.Connector) bool {
@@ -44,7 +44,7 @@ type Grant struct {
 	Capabilities []string
 	TenantID     string
 	WorkspaceID  string
-	// Connector is the bundle's descriptor for the connector (HAI-378), from
+	// Connector is the bundle's descriptor for the connector, from
 	// the same bundle as the decision, or nil. Descriptors reports whether the
 	// bundle carries descriptors at all: without them the bundle does not say
 	// where a credential lives, so the daemon denies credentialed calls.

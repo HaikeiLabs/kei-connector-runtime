@@ -42,7 +42,7 @@ func whenBundle(t *testing.T, now time.Time, precedence []string, policies ...wh
 
 // A harness policy with a when {harness} condition applies only to calls made
 // through that kind, on every path the runtime decides harness calls
-// (ADR-038 D-6): the kei.harness-match/v1 evaluator, MCP and shell.
+// (the when-narrowing rule): the kei.harness-match/v1 evaluator, MCP and shell.
 func TestWhenHarnessScopesRulesOnEveryPath(t *testing.T) {
 	now := time.Now().UTC()
 	denyOverrides := []string{"deny_overrides"}

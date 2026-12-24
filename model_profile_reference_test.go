@@ -13,7 +13,7 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
-// ADR-051: `kei-proxy model profile` prints the profile's secret_ref and
+// `kei-proxy model profile` prints the profile's secret_ref and
 // credential_source. During the compatibility window it still prints api_key,
 // marked deprecated, with a warning on stderr and a decision audit record in
 // the runtime's audit spool; KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false and

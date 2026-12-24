@@ -14,7 +14,7 @@ import (
 )
 
 // runModelProfile resolves the runtime's assigned model profile and prints it
-// with its secret_ref (ADR-051): the harness reads the key from that
+// with its secret_ref: the harness reads the key from that
 // reference with its own identity. Until the compatibility window ends it
 // also prints the key as api_key, read from the configured secret store,
 // unless --metadata-only or KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false. The
@@ -84,7 +84,7 @@ func runModelProfile(args []string) int {
 		return 2
 	}
 	if *metadataOnly || profile.AuthType != "api_key" || cfg.OmitModelCredentialInListings {
-		// ADR-051: the profile and its secret_ref, never the key. A harness
+		// The profile and its secret_ref, never the key. A harness
 		// reads the key from secret_ref with its own identity.
 		metadata := *profile
 		metadata.CredentialStoreInstallation = ""
@@ -94,7 +94,7 @@ func runModelProfile(args []string) int {
 		}
 		return 0
 	}
-	// Compatibility window (ADR-051): still print the key, marked
+	// Compatibility window: still print the key, marked
 	// deprecated, with a warning and an audit record.
 	value, getErr := modelProfileSecretGet(ctx, profile.SecretBackend, profile.SecretRef)
 	if getErr != nil || value == nil {
@@ -106,7 +106,7 @@ func runModelProfile(args []string) int {
 		APIKey       string   `json:"api_key"`
 		Deprecations []string `json:"deprecations"`
 	}{ModelProfile: profile, APIKey: *value, Deprecations: []string{keiruntime.ModelCredentialListingDeprecation}}
-	fmt.Fprintln(os.Stderr, "warning: api_key in `kei-proxy model profile` is deprecated (ADR-051) and is removed in the next minor release; read the key from secret_ref with the harness's own identity, then set KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false")
+	fmt.Fprintln(os.Stderr, "warning: api_key in `kei-proxy model profile` is deprecated and is removed in the next minor release; read the key from secret_ref with the harness's own identity, then set KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false")
 	auditModelProfileCredentialRead(cfg, profile)
 	if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {
 		fmt.Fprintf(os.Stderr, "write model profile response: %v\n", err)

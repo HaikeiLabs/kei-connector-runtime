@@ -7,7 +7,7 @@ import (
 )
 
 // AuthorizeModel decides a model call for agentID and profileID against the
-// refresher's identity and the cached v2 bundle (ADR-035 §6). It makes no
+// refresher's identity and the cached v2 bundle. It makes no
 // control-plane request. Before the refresher has resolved the identity, or
 // when the active bundle is not v2, the call is denied. The decision is
 // audited like a socket authorize decision.

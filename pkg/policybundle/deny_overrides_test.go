@@ -35,8 +35,7 @@ func denyOverridesBundle(t *testing.T, now time.Time, precedence []string, rules
 
 // Under deny_overrides any matching deny wins over every matching permit,
 // priority is not read, and policy id ascending breaks ties. A bundle without
-// it keeps the legacy order, where the highest priority decides (ADR-038 D-1,
-// HAI-620).
+// it keeps the legacy order, where the highest priority decides.
 func TestEvaluateV2DenyOverrides(t *testing.T) {
 	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 	subject := &SessionSubject{UserID: "user-alice", Source: "discord", ExternalID: "ext-alice", Status: SubjectLinked}

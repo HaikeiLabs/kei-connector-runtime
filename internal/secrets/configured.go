@@ -17,7 +17,7 @@ const secretsBackendEnvVar = "KEI_SECRETS_BACKEND"
 
 // AzureVaultURLEnvVar optionally names the Key Vault
 // (https://<vault>.vault.azure.net) that a bare external secret name resolves
-// in when KEI_SECRETS_BACKEND is azure-key-vault (HAI-1000).
+// in when KEI_SECRETS_BACKEND is azure-key-vault.
 const AzureVaultURLEnvVar = "KEI_SECRETS_AZURE_VAULT_URL"
 
 // ValidateBackendName reports whether backend is a legal value for

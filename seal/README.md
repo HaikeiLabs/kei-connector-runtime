@@ -1,6 +1,6 @@
 # kei-seal/v1
 
-This standalone Go module implements the transcript envelope and operations from ADR-055 and transcript-export spec §3.3 / appendix A.4. It validates canonical framing and binding, compresses JSON Lines with zstd level 3 (content size, checksum, no dictionary), seals with AES-256-GCM, wraps fresh 32-byte DEKs with the Go standard-library HPKE MLKEM768P256/HKDF-SHA256/AES-256-GCM suite, signs the binding/nonce/body digest with ML-DSA-65, verifies and opens strictly, and adds recipient wraps without changing body bytes or the signature.
+This standalone Go module implements the transcript envelope and operations from the transcript-export spec §3.3 / appendix A.4. It validates canonical framing and binding, compresses JSON Lines with zstd level 3 (content size, checksum, no dictionary), seals with AES-256-GCM, wraps fresh 32-byte DEKs with the Go standard-library HPKE MLKEM768P256/HKDF-SHA256/AES-256-GCM suite, signs the binding/nonce/body digest with ML-DSA-65, verifies and opens strictly, and adds recipient wraps without changing body bytes or the signature.
 
 ## API
 

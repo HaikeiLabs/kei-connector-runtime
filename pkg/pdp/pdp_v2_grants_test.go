@@ -12,7 +12,7 @@ import (
 // v2GrantBundle is a v2 bundle with one registered harness tool, the given
 // tool policies and the given access grants. The grants sit next to the
 // bundle, not inside the policy set: the catalog projects the workspace's
-// live grants into the v2 envelope (ADR-038, HAI-615).
+// live grants into the v2 envelope.
 func v2GrantBundle(t *testing.T, now time.Time, version int64, toolPolicies []any, grants []any) []byte {
 	t.Helper()
 	bundle := map[string]any{
@@ -115,7 +115,7 @@ func TestAuthorizeV2HarnessToolDeniesExpiredAccessGrant(t *testing.T) {
 }
 
 // TestAuthorizeV2HarnessToolDenyRuleBeatsLiveGrant proves a matching deny
-// rule is never overridden by a live access grant (ADR-038 D-1).
+// rule is never overridden by a live access grant.
 func TestAuthorizeV2HarnessToolDenyRuleBeatsLiveGrant(t *testing.T) {
 	now := time.Now().UTC()
 	policies := []any{v2GrantDenyPolicy("user:u-alice", "web_search")}

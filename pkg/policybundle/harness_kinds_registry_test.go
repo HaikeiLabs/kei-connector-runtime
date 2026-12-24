@@ -18,7 +18,7 @@ func registryDoc(now time.Time, harnessKind string, kinds []any) []byte {
 	return raw
 }
 
-// A harness may be of a kind only the bundle's registry names (HAI-622, CA-5);
+// A harness may be of a kind only the bundle's registry names;
 // a bundle with no registry keeps the built-in kinds, and a malformed registry
 // rejects the bundle.
 func TestValidateV2HarnessKindsRegistry(t *testing.T) {

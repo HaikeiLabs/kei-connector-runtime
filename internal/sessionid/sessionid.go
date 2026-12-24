@@ -1,5 +1,5 @@
 // Package sessionid is the single writer of trace_session_id in the kei-proxy
-// daemon (ADR-054, eng spec id-through-line §2).
+// daemon (the trace session's id-through-line).
 //
 // Hooks never mint IDs: they spool the harness's native session ID, and the
 // daemon resolves it here, on the socket path and in the collector. A
@@ -38,7 +38,7 @@ const (
 	SourceParent = "parent"
 )
 
-// kindCustom is the harness kind reported for ks-only sessions (ADR-054 D8):
+// kindCustom is the harness kind reported for ks-only sessions:
 // no new harness kind is added for SDK sessions.
 const kindCustom = "custom"
 
@@ -384,7 +384,7 @@ func KSRef(token string) string {
 func ksRef(k ksKey) string { return "ks:" + hex.EncodeToString(k[:16]) }
 
 // AdoptSession replaces the trace session submitted with canonical, the ID
-// the catalog kept for the same conversation (first wins, ADR-054 §2), for
+// the catalog kept for the same conversation (first wins), for
 // example after the state file was lost. Every key that resolved to submitted
 // resolves to canonical afterwards, and the session's runs move with it. If
 // canonical is already in the map, the two entries merge: canonical's runs

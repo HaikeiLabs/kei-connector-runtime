@@ -219,7 +219,7 @@ func (s *Store) Activate(bundle []byte, installationID, orgID, workspaceID strin
 	return verified, err
 }
 
-// ActivateV3 validates and persists a v3 four-payload bundle per ADR-039.
+// ActivateV3 validates and persists a v3 four-payload bundle.
 // If the policy payload is corrupt and there is no previously good policy the
 // method returns an error (fail-closed). If a previous good policy exists it
 // is kept and the method succeeds. Non-fatal payloads (connectors, harness-meta,

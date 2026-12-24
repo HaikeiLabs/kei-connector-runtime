@@ -2,7 +2,7 @@
 // Codex, OpenCode) in line with the policy bundle from inside the kei-proxy
 // policy refresher. It runs `kei harness sync --check --json` after a bundle
 // change and on a timer, and runs `kei harness sync` when the check reports
-// drift (HAI-432). Long-running harness sessions rewrite their settings from
+// drift. Long-running harness sessions rewrite their settings from
 // a stale in-memory copy and drop Kei entries; this puts them back.
 //
 // The package only ever keeps counts from a drift report. Rendered entries,

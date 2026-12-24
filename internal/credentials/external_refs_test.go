@@ -256,7 +256,7 @@ func TestResolveExternalRefsAcceptsAGCPSchemelessRef(t *testing.T) {
 	}
 }
 
-// HAI-1023: the catalog qualifies external refs from the org/workspace
+// The catalog qualifies external refs from the org/workspace
 // credential store and sends secret_ref; the runtime prefers it and keeps the
 // bare-name logic only for an older catalog that omits it.
 

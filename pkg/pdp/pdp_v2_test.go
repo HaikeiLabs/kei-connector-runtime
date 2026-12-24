@@ -44,7 +44,7 @@ func TestV2SnapshotFreshAfterMaxCacheWindow(t *testing.T) {
 	}
 	e, store, _ := newTestEvaluator(t, now, bundle, sessions)
 	e.now = func() time.Time { return now.Add(time.Second) }
-	// HAI-452: the subject snapshot is no longer stale after the old
+	// The subject snapshot is no longer stale after the old
 	// max_cache_seconds window. Every PDP entry point proceeds past the
 	// staleness gate and makes its normal decision.
 
@@ -105,7 +105,7 @@ func TestV2RefreshDoesNotPreserveRemovedRemoteIdentityByUserMembership(t *testin
 	}
 }
 
-// HAI-622-F: a v1 bundle can no longer become active, so the PDP never decides
+// A v1 bundle can no longer become active, so the PDP never decides
 // from one. Offering one to the store is rejected as unsupported, and every
 // decision path then denies with the cold-start state instead of evaluating v1
 // policies.

@@ -13,8 +13,7 @@ import (
 
 // v2GrantAuthorizationBundle is the v2 harness-authorization bundle with no
 // rule covering the harness tool and the given access grants. The catalog
-// projects the workspace's live grants into the v2 envelope (ADR-038,
-// HAI-615), so a grant is what decides a call no rule covers.
+// projects the workspace's live grants into the v2 envelope, so a grant is what decides a call no rule covers.
 func v2GrantAuthorizationBundle(t *testing.T, now time.Time, version int64, grants []any) []byte {
 	t.Helper()
 	var doc map[string]any

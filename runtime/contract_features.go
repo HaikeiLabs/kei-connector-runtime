@@ -2,7 +2,7 @@ package runtime
 
 import "sync/atomic"
 
-// Catalog contract features (ADR-054 §4). A catalog advertises the features
+// Catalog contract features. A catalog advertises the features
 // it accepts on GET /api/v1/runtime/whoami and in heartbeat responses; the
 // runtime sends a new field only when its feature is advertised, because the
 // catalog's flush handlers reject unknown fields with a 400.

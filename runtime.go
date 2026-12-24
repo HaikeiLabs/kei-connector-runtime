@@ -337,7 +337,7 @@ func (d heartbeatStateDir) startCleaner(ctx context.Context, dir string) (stop f
 }
 
 // startHeartbeatCollector starts the audit collector of `runtime heartbeat`,
-// which stamps trace on the records it ships (ADR-054). Claude Code hooks
+// which stamps trace on the records it ships. Claude Code hooks
 // spool into this process's state directory, so no serve daemon ever sees
 // them. The session map lives in the same directory and is opened only when
 // this process claimed it, so each state directory has one writer of trace
@@ -387,7 +387,7 @@ func startHeartbeatCollector(ctx context.Context, cfg Config, stateDir heartbeat
 // heartbeat` starts anything. When `kei-proxy serve` (or another runtime
 // process) already owns it, owned is true and the heartbeat must exit: serve
 // sends its own heartbeats and runs the directory's only policy refresher and
-// audit collector (HAI-438). Any other claim failure keeps the old behavior,
+// audit collector. Any other claim failure keeps the old behavior,
 // where the refresher reports it and the runtime stays deny-only.
 func claimHeartbeatStateDir(cfg Config, stderr io.Writer) (dir heartbeatStateDir, owned bool) {
 	release, err := keiruntime.ClaimStateDir(cfg.RuntimeStateDir)

@@ -93,7 +93,7 @@ type credentialFlushClient struct {
 }
 
 // NewCredentialFlushClientFromConfig ships credential run records to the
-// catalog (P1, HAI-1413). It returns nil without a runtime token: the route
+// catalog. It returns nil without a runtime token: the route
 // authenticates the installation.
 func NewCredentialFlushClientFromConfig(cfg CollectorConfig, timeout time.Duration) CredentialFlushClient {
 	if cfg.Token() == "" {

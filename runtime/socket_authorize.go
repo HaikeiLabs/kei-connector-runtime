@@ -34,8 +34,8 @@ import (
 const (
 	authorizeRequestSchema  = "kei.authorize-request/v1"
 	authorizeResponseSchema = "kei.authorize-response/v1"
-	// credentialReleaseRequestSchema/ResponseSchema are the HAI-722
-	// pass-through route (kei-connector-contracts docs/credential-passthrough.md).
+	// credentialReleaseRequestSchema/ResponseSchema are the pass-through
+	// credential-release route (kei-connector-contracts docs/credential-passthrough.md).
 	credentialReleaseRequestSchema  = "kei.credential-release-request/v1"
 	credentialReleaseResponseSchema = "kei.credential-release-response/v1"
 	sessionSchema                   = "kei.session/v1"
@@ -68,15 +68,15 @@ type socketAuthorizeRequest struct {
 	// organization's own audit keys open (encryptShellCommand). Its plaintext
 	// is never copied to audit events, logs, or responses.
 	ShellCommand string `json:"shell_command,omitempty"`
-	// Caller is optional caller metadata for the audit trail (HAI-527,
-	// kei-connector-contracts authorizerequest). It is never a policy input.
+	// Caller is optional caller metadata for the audit trail (see the
+	// kei-connector-contracts authorizerequest schema). It is never a policy input.
 	Caller *authorizerequest.Caller `json:"caller,omitempty"`
 	// BindingVersion optionally pins a connector plan to one binding version
 	// (contracts #124's kei.authorize-request/v1 field, mirrored locally):
 	// the plan denies with binding_stale when the pinned version is not the
 	// bundle's. Agentware runners send it from the tool manifest.
 	BindingVersion string `json:"binding_version,omitempty"`
-	// Trace is the SDK's agent run for the audit trail (ADR-054 I8). It is
+	// Trace is the SDK's agent run for the audit trail. It is
 	// never a policy input.
 	Trace *socketTrace `json:"trace,omitempty"`
 	// SpawnedBy names the SDK run that launched this harness (eng spec
@@ -137,7 +137,7 @@ type socketAuthorizeResponse struct {
 	Enrollment          json.RawMessage `json:"enrollment,omitempty"`
 }
 
-// socketCredentialReleaseResponse is the HAI-722 pass-through answer. On
+// socketCredentialReleaseResponse is the pass-through answer. On
 // allow it carries the connector credential value + expiry and the policy
 // metadata; on a policy deny or a missing/expired credential it carries a
 // typed reason_code and no credential (never a fallback).
@@ -281,7 +281,7 @@ type LocalPDP struct {
 	sessionCredentialEntries  sync.Map
 	sessionCredentialStatuses sync.Map
 	// secrets holds shared opaque_ref connector credentials in memory
-	// (HAI-1071); see connector_secrets.go.
+	// (see connector_secrets.go).
 	secretsMu                      sync.Mutex
 	secrets                        *invoke.SecretCache
 	stopSecrets                    context.CancelFunc
@@ -521,7 +521,7 @@ var errCredentialAudienceMismatch = errors.New("tool-bound credential does not m
 
 // UseCredential runs fn with the credential for provider held by session id
 // (DefaultSession for the legacy default session) for subject (a user id),
-// inside the daemon (ADR-034 option A). It is the only way to reach a held
+// inside the daemon. It is the only way to reach a held
 // credential; no socket route returns one, and a session can reach only its
 // own. See credrelease.Store.Use.
 func (l *LocalPDP) UseCredential(ctx context.Context, id, subject, provider string, fn func(token string) error) error {
@@ -549,7 +549,7 @@ func (l *LocalPDP) useProviderCredential(ctx context.Context, id, subject, provi
 }
 
 // UseConnectorCredential runs fn with the credential session id holds for
-// subject, one connector and one resource (HAI-577, ADR-036 §4.8). fn's error
+// subject, one connector and one resource. fn's error
 // is returned unchanged.
 func (l *LocalPDP) UseConnectorCredential(ctx context.Context, id, subject, connectorID, resource string, fn func(credrelease.ConnectorCredential) error) error {
 	if l.creds == nil {
@@ -669,7 +669,7 @@ func (l *LocalPDP) sessionEnded(id string) {
 	}
 }
 
-// SetCommandRunner serves POST /v1/commands:run with h (HAI-346 L3c): native
+// SetCommandRunner serves POST /v1/commands:run with h: native
 // CLI tools for Unix/local-process harnesses (Claude Code, Codex, opencode via
 // `kei-proxy run -- <cmd>`), spawned by this daemon with the session-held
 // credentials injected only into the child's environment, behind the
@@ -681,7 +681,7 @@ func (l *LocalPDP) SetCommandRunner(h http.Handler) { l.runner = h }
 // the route remains fail closed and reports that tool registration is unavailable.
 func (l *LocalPDP) SetToolRegistrar(registrar ToolRegistrar) { l.toolRegistrar = registrar }
 
-// SetModelConfigHandler serves GET /v1/model-config with h (HAI-671):
+// SetModelConfigHandler serves GET /v1/model-config with h:
 // returns the runtime's assigned model profile as a config source (model,
 // endpoint, credential) for the harness. Without one the route is not served.
 func (l *LocalPDP) SetModelConfigHandler(h http.Handler) { l.modelConfigHandler = h }
@@ -990,7 +990,7 @@ func (l *LocalPDP) AfterSync(err error) {
 		l.flushSession(pdp.DefaultSession)
 	}
 	// A changed bundle refreshes shared connector credentials at once and
-	// drops those of removed or re-pointed connectors (HAI-1071).
+	// drops those of removed or re-pointed connectors.
 	l.syncSecretConnectors()
 }
 
@@ -1511,7 +1511,7 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// handleCredentialRelease serves POST /v1/credentials:release (HAI-722,
+// handleCredentialRelease serves POST /v1/credentials:release (see
 // kei-connector-contracts docs/credential-passthrough.md). It re-runs the
 // /v1/authorize decision for the request and, only on allow, releases the
 // session-held connector credential (value + expiry). On a policy deny, or on
@@ -1595,7 +1595,7 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 		var cred *socketCredentialReleaseCred
 		var releaseErr error
 		if hasDescriptor && contract.CredentialSource(descriptor.CredentialSource) == contract.CredentialSourceOpaqueRef {
-			// A tenant-stored credential (HAI-1066): read from the runtime's
+			// A tenant-stored credential: read from the runtime's
 			// secret store, never from the identity service.
 			cred, releaseErr = l.releaseTenantSecret(r.Context(), req.Tool != "", descriptor, credentialResource)
 		} else if req.Tool != "" && hasDescriptor && descriptor.MCP == nil && invoke.IsSessionConnector(&descriptor) {
@@ -1701,7 +1701,7 @@ func (l *LocalPDP) bundleConnector(connectorID string) (policybundle.Connector, 
 }
 
 // releaseTenantSecret reads an opaque_ref connector's credential from the
-// tenant secret store (HAI-1066, ADR-039), after the release decision allowed
+// tenant secret store, after the release decision allowed
 // the call. Only a tool-bound request for a shared connector is released: a
 // tenant-stored secret is one account for every caller, so a per_user (or any
 // other) account model denies account_model_not_supported (owner decision
@@ -1715,7 +1715,7 @@ func (l *LocalPDP) releaseTenantSecret(ctx context.Context, toolBound bool, c po
 	if contract.AccountModel(c.AccountModel) != contract.AccountModelShared {
 		return nil, &invoke.SecretError{Code: "account_model_not_supported", Reason: "a tenant-stored credential is released only for a shared connector"}
 	}
-	// Served from daemon memory (HAI-1071): this never reads the store.
+	// Served from daemon memory: this never reads the store.
 	secrets := l.ConnectorSecrets()
 	if secrets == nil {
 		return nil, &invoke.SecretError{Code: "credential_unavailable", Reason: "the connector credential is not available"}

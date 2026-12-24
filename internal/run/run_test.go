@@ -394,7 +394,7 @@ func TestAppendRunAuditLogsMarshalError(t *testing.T) {
 	}
 }
 
-// HAI-1000: kei-proxy run releases an external credential_ref that credential
+// kei-proxy run releases an external credential_ref that credential
 // sync resolved, reading the secret at that external ref.
 func TestDeliveredRunResolverReadsAnExternalRef(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000001000"
