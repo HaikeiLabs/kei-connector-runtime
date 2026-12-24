@@ -6,6 +6,8 @@ WORKDIR /build
 RUN apk add --no-cache git
 
 COPY go.mod go.sum ./
+COPY seal/go.mod ./seal/go.mod
+COPY transcripts/go.mod ./transcripts/go.mod
 
 # The connector contract is a released public module
 # (github.com/HaikeiLabs/kei-connector-contracts, Apache 2.0), so this build
