@@ -11,7 +11,7 @@ import (
 // testdata/catalog-v2-bundle.json is produced by kei-policy-catalog's v2
 // builder (CompileStoredPolicyBundlePolicies, BuildPolicySetV2 and
 // BuildPolicyBundleV2 with an installation subject; HaikeiLabs/kei-policy-catalog#224).
-// The runtime must accept the catalog's emitted v2 shape (kei#852): harness
+// The runtime must accept the catalog's emitted v2 shape: harness
 // policies under policy_set and the optional top-level subject.
 const (
 	catalogV2Installation = "20000000-0000-0000-0000-000000000001"

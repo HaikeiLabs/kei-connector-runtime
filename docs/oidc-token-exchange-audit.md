@@ -249,8 +249,8 @@ validates Kei identity tokens").
   `invoking_subject` is `user:` or `service_principal:`, and `on_behalf_of`
   is nullable and typed. The principal token's wire format and claims are
   still marked **OPEN** (rows 4-5).
-- **Entra OBO:** an Entra OBO amendment for the runtime (kei#941, 2026-10-15)
-  is not on kei `main`. Its runtime work was cancelled on
+- **Entra OBO:** an Entra OBO amendment for the runtime (owner decision
+  2026-10-15) is not on kei `main`. Its runtime work was cancelled on
   2026-10-15, when the owner decided against Power BI support.
 
 ## 5. Gaps and risks
