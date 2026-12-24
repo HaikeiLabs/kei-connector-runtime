@@ -48,9 +48,9 @@ func newTraceCatalog(t *testing.T) (*traceCatalog, string) {
 
 func (c *traceCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	features := c.contractFeatures
 	installation := c.installationID
-	c.mu.Unlock()
 	switch r.URL.Path {
 	case "/api/v1/runtime/whoami":
 		_ = json.NewEncoder(w).Encode(RuntimeIdentity{ID: installation, OrgID: "org-1", WorkspaceID: strPtr("workspace-1"),
