@@ -9,7 +9,7 @@ import (
 )
 
 // TestAppendDecisionEventDefaultsEmptySubject pins the write-time subject
-// default (HAI-928): the catalog's audit:flush rejects an empty
+// default: the catalog's audit:flush rejects an empty
 // invoking_subject, which would pin the oldest spool batch on that record
 // forever. Every writer that funnels through AppendDecisionEvent must stamp
 // the same default the socket path uses; a resolved subject passes through

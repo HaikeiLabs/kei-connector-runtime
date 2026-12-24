@@ -723,7 +723,7 @@ func TestHarnessToolFlushCarriesSkill(t *testing.T) {
 	}
 }
 
-// TestHarnessToolFlushKeepsPiSessionRecord pins the HAI-922 collector half:
+// TestHarnessToolFlushKeepsPiSessionRecord pins the collector half:
 // the harness_tool record `kei-proxy hook pi` writes (pseudo tool pi.session,
 // harness_kind pi) is a valid tool observation, so the record validation does
 // not quarantine it, and canonicalHarnessKind passes "pi" through unchanged.
@@ -1171,7 +1171,7 @@ func decisionSpoolLine(spanID, subject string) string {
 }
 
 // TestCollectorQuarantinesDecisionRecordTheCatalogRejects pins the unwedge
-// (HAI-928): one decision the catalog 400s must not hold back the rest of the
+// behaviour: one decision the catalog 400s must not hold back the rest of the
 // segment. The good records ship, the rejected one is quarantined and counted
 // as loss by reason code, the spool advances, and the log names the catalog's
 // error but never the record's contents.

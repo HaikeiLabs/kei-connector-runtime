@@ -16,7 +16,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/crypto"
 )
 
-// HAI-1000: `kei-proxy credential sync` resolves the catalog's external
+// `kei-proxy credential sync` resolves the catalog's external
 // credential refs after the delivery sync, and reports connectors only.
 
 const (

@@ -1589,7 +1589,7 @@ func TestSocketAuthorizeDeniesBeforeIdentityResolves(t *testing.T) {
 
 // TestAuthorizeSubjectIsSessionUser verifies that every authorize decision
 // uses the session (signed-in) user as the subject, never the agent_id from
-// the request. HAI-603 invariant.
+// the request. Session-subject invariant.
 func TestAuthorizeSubjectIsSessionUser(t *testing.T) {
 	now := time.Now().UTC()
 	raw, err := os.ReadFile(filepath.Join("..", "pkg", "policybundle", "testdata", "catalog-v2-bundle.json"))
@@ -1817,7 +1817,7 @@ func TestAuthorizeDefaultEvaluatePathResolvesAgentFromTrustedIdentity(t *testing
 	})
 }
 
-// subjectTestAgent is the one installation agent every HAI-603 path decides
+// subjectTestAgent is the one installation agent every session-subject path decides
 // for. The two sessions below differ only in their signed-in user.
 const subjectTestAgent = "agent-fixture-0001"
 
@@ -1876,7 +1876,7 @@ type subjectPathDecision struct {
 	subject string
 }
 
-// TestAuthorizePathsDecideForSessionUserNotAgent is the HAI-603 regression
+// TestAuthorizePathsDecideForSessionUserNotAgent is the session-subject regression
 // table: one agent, two named sessions. user-alice is permitted by a group
 // policy, user-bob is not. Every path must permit alice and deny bob for the
 // same agent and tool, which only holds while the subject is the session user.

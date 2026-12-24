@@ -5,7 +5,7 @@ package runtime
 // and no connector ID. It is answered from memory only: the verified policy
 // bundle and a model-profile metadata snapshot that the policy refresher
 // keeps current. The route makes no provider and no control-plane call
-// (ADR-039) and is metadata only: credentials come solely from
+// and is metadata only: credentials come solely from
 // POST /v1/credentials:release after an allow.
 
 import (

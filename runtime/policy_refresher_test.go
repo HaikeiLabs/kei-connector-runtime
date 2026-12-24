@@ -218,14 +218,14 @@ func TestStartPolicyRefresherStopCancels(t *testing.T) {
 }
 
 // ---------------------------------------------------------------
-// HAI-700: offline-start seed from persisted bundle
+// Offline-start seed from persisted bundle
 // ---------------------------------------------------------------
 
 // TestPolicyRefresherOfflineStartSeedsIdentityFromValidBundle verifies that
 // when a valid bundle exists on disk and the control plane is unreachable at
 // startup, the refresher seeds identity from the persisted state. whoami
 // failing does not block the loop; the seeded identity is used for policy
-// decisions (HAI-700).
+// decisions.
 func TestPolicyRefresherOfflineStartSeedsIdentityFromValidBundle(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()
@@ -303,7 +303,7 @@ func TestPolicyRefresherOfflineStartSeedsIdentityFromValidBundle(t *testing.T) {
 // TestPolicyRefresherOfflineStartExpiredBundleSeedsIdentity verifies that even
 // when the persisted bundle has expired, the refresher seeds identity from the
 // store. The evaluator constructed from an expired store will deny with
-// policy_bundle_expired, which is the correct fail-closed behaviour (HAI-700).
+// policy_bundle_expired, which is the correct fail-closed behaviour.
 func TestPolicyRefresherOfflineStartExpiredBundleSeedsIdentity(t *testing.T) {
 	// Activate a bundle 13 hours ago so it is already expired.
 	past := time.Now().UTC().Add(-13 * time.Hour)
@@ -369,7 +369,7 @@ func TestPolicyRefresherOfflineStartExpiredBundleSeedsIdentity(t *testing.T) {
 // TestPolicyRefresherOfflineStartInvalidBundleSeedsIdentity verifies that even
 // when the persisted bundle is missing (tampered / corrupted), the refresher
 // seeds identity from the state file's audience. The evaluator will deny with
-// policy_bundle_invalid, which is the correct fail-closed behaviour (HAI-700).
+// policy_bundle_invalid, which is the correct fail-closed behaviour.
 func TestPolicyRefresherOfflineStartInvalidBundleSeedsIdentity(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()
@@ -443,7 +443,7 @@ func TestPolicyRefresherOfflineStartInvalidBundleSeedsIdentity(t *testing.T) {
 
 // TestPolicyRefresherOfflineStartWhoamiRefreshAfterSeed verifies that a
 // successful whoami call after seeding from the store refreshes the identity.
-// This ensures no regression in the normal refresh path (HAI-700).
+// This ensures no regression in the normal refresh path.
 func TestPolicyRefresherOfflineStartWhoamiRefreshAfterSeed(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()

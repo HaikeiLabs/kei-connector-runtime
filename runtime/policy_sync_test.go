@@ -338,7 +338,7 @@ func TestPolicyBundleForbiddenDoesNotClaimInstallationRevoked(t *testing.T) {
 	}
 }
 
-// TestPolicyBundleStateMachine drives ADR-026 §6 end to end through the
+// TestPolicyBundleStateMachine drives the bundle state machine end to end through the
 // sync path and the local evaluator: cold start, activation, a rejected
 // candidate that never replaces the active bundle, rollback, a newer
 // bundle, expiry and revocation.

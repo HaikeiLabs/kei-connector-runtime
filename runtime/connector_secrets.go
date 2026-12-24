@@ -1,6 +1,6 @@
 package runtime
 
-// Shared connector credentials in daemon memory (HAI-1071). The daemon owns
+// Shared connector credentials in daemon memory. The daemon owns
 // one invoke.SecretCache: it is told the bundle's connectors on every bundle
 // change, prefetches when a session starts, refreshes in the background, and
 // drops its values when the last session ends. POST /v1/credentials:release

@@ -10,7 +10,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
-// ADR-051 (HaikeiLabs/kei): the runtime names a model profile's secret
+// Model credentials by reference: the runtime names a model profile's secret
 // (secret_ref) and the harness reads the key with its own identity. For one
 // minor release, GET /v1/model-config and `kei-proxy model profile` still
 // return the key; each such read is marked deprecated, logged and audited.

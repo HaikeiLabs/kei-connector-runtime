@@ -114,7 +114,7 @@ func authorizeSDKTree(t *testing.T) (string, []json.RawMessage) {
 
 // TestSocketAuthorizeSDKTraceReachesTheAuditRecord: the SDK's run IDs sent on
 // the socket are the run IDs on the flushed decision records, in the daemon's
-// trace session for the ks_ session (ADR-054 §2-§4, I8).
+// trace session for the ks_ session.
 func TestSocketAuthorizeSDKTraceReachesTheAuditRecord(t *testing.T) {
 	ks, lines := authorizeSDKTree(t)
 	sessions := sessionid.New()

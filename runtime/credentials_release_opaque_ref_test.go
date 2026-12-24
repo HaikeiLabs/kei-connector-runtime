@@ -21,8 +21,8 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
-// HAI-1066: POST /v1/credentials:release for a tool-bound call on a shared
-// opaque_ref connector (a postgres DSN, ADR-039) reads the credential from the
+// POST /v1/credentials:release for a tool-bound call on a shared
+// opaque_ref connector (a postgres DSN) reads the credential from the
 // runtime's tenant secret store through the catalog location, after
 // the full authorize decision, and releases it in the same response shape as
 // an OAuth release. It never calls the identity service, and neither the
@@ -34,7 +34,7 @@ const (
 	pgBackend     = "aws-secrets-manager"
 	// pgDeliveredRef is where credential sync wrote a Kei-delivered secret.
 	pgDeliveredRef = "aws-secrets-manager://us-east-1/kei/connectors/" + pgConnectorID + "/" + pgField
-	// pgExternalBareRef is a customer's own secret name (HAI-1000); sync
+	// pgExternalBareRef is a customer's own secret name; sync
 	// qualifies it for the configured backend.
 	pgExternalBareRef = "e2epg/connectors/pg/dsn"
 	pgExternalRef     = "aws-secrets-manager:///" + pgExternalBareRef
@@ -46,7 +46,7 @@ type pgSecretStore struct {
 	mu     sync.Mutex
 	values map[string]string
 	reads  int
-	// fail and sleep simulate a store outage (HAI-1071).
+	// fail and sleep simulate a store outage.
 	fail  bool
 	sleep time.Duration
 }

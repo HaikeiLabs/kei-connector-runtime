@@ -1152,7 +1152,7 @@ func TestSocketAuthorizeUsesAssignedAgentPinnedToSession(t *testing.T) {
 // The shell tool the socket decides is the bundle's, not a constant: a kind the
 // registry says decides via the local PDP has its shell command line evaluated
 // like pi.bash, attributed to that kind; a kind that decides natively, or a
-// tool the registry does not list, is not a shell tool (HAI-622, D-13).
+// tool the registry does not list, is not a shell tool.
 func TestSocketAuthorizeDecidesTheShellToolTheBundleRegistryNames(t *testing.T) {
 	policybundle.SetV2SchemaValidator(runtimeV2SchemaValidator(t))
 	now := time.Now().UTC()

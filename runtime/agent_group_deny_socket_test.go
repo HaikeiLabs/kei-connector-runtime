@@ -77,7 +77,7 @@ const (
 	agentGroupShellRequest = `{"schema":"kei.authorize-request/v1","tool":"shell","framework":"pi","shell_command":"git status","tool_args_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 )
 
-// TestAuthorizeDeniesWhenCallingAgentIsInDeniedGroup is HAI-1273 end to end:
+// TestAuthorizeDeniesWhenCallingAgentIsInDeniedGroup checks, end to end:
 // the bundle passes the closed v2 schema, the session user holds a permit, and
 // a deny on a group the calling agent belongs to still denies the tool call
 // and the shell command.

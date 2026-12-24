@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// HAI-1071: once a session started, POST /v1/credentials:release for a shared
+// Once a session started, POST /v1/credentials:release for a shared
 // opaque_ref connector is served from daemon memory. A secret store that
 // sleeps 5s and then fails cannot slow or break a release, and the release
 // audit row is unchanged (credential_kind secret_store).

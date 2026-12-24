@@ -13,7 +13,7 @@ import (
 var ErrStateDirOwned = errors.New("another kei-proxy process owns the runtime state directory")
 
 // ClaimStateDir makes the caller the one process that refreshes policy and
-// ships audit for dir (ADR-026 §5). It takes the directory's refresher lock
+// ships audit for dir. It takes the directory's refresher lock
 // without waiting and holds it until release is called, so a refresher
 // started with WithClaimedStateDir never races another process for it. An
 // empty dir has nothing to own and is a no-op.

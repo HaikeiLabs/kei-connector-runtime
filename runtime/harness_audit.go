@@ -49,7 +49,7 @@ type HarnessAuditFlushClient interface {
 type HarnessAuditFlushResult struct {
 	Upserted int
 	// Canonical lists the trace sessions and agent runs the catalog kept in
-	// place of the ones submitted (first wins, ADR-054 §2).
+	// place of the ones submitted (first wins).
 	Canonical CanonicalIDs
 	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
@@ -59,7 +59,7 @@ type HarnessAuditFlushResult struct {
 // only shape sent to /api/v1/runtime/audit:flush for a harness tool call. It is
 // built field by field from the spool record, so tool_input, argv0, and any
 // field added to the spool later can never be forwarded. Kei cannot decrypt
-// args_ciphertext (ADR-030); it is passed through untouched.
+// args_ciphertext; it is passed through untouched.
 type harnessAuditRecord struct {
 	EventClass       string   `json:"event_class"`
 	HarnessAgentID   string   `json:"harness_agent_id"`
@@ -78,16 +78,16 @@ type harnessAuditRecord struct {
 	HarnessSessionID string `json:"harness_session_id,omitempty"`
 	ToolUseID        string `json:"tool_use_id,omitempty"`
 	ObservedAt       string `json:"observed_at"`
-	// Caller metadata (HAI-527), the same columns the authorize path fills.
+	// Caller metadata, the same columns the authorize path fills.
 	// caller_origin is never set: no hook input says interactive or
 	// automation, so it stays unknown.
 	CallerHarness    string `json:"caller_harness,omitempty"`
 	CallerSessionRef string `json:"caller_session_ref,omitempty"`
-	// Trace and SessionRef (ADR-054) come from the daemon collector's
+	// Trace and SessionRef come from the daemon collector's
 	// stamp, which sets them only for a trace_ref_v1 catalog.
 	Trace      *traceref.TraceRef `json:"trace,omitempty"`
 	SessionRef string             `json:"session_ref,omitempty"`
-	// Outcome, ErrorCategory, ErrorCode and DurationMs (ADR-054 I3) come
+	// Outcome, ErrorCategory, ErrorCode and DurationMs come
 	// from the collector's outcome stamp, which sets them only for an
 	// outcome_v1 catalog.
 	Outcome       outcome.Outcome       `json:"outcome,omitempty"`

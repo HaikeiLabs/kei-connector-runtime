@@ -8,7 +8,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/outcome"
 )
 
-// Outcome stamping (ADR-054 I3, docs/outcome-vocabulary.md). At flush time
+// Outcome stamping (docs/outcome-vocabulary.md). At flush time
 // the collector maps what a record observed to outcome, error_category,
 // error_code and duration_ms with outcome.Classify. It sends them only to a
 // catalog that advertises outcome_v1 and removes them from every record

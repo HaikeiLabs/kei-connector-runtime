@@ -15,7 +15,7 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
-// HAI-1070 (owner decision 2026-11-16, option d): a connector credential is
+// Owner decision 2026-11-16 (option d): a connector credential is
 // released only when the permit that allowed the call has a selector naming
 // that connector. A tool-only grant still permits the tool call; it never
 // releases a credential.

@@ -12,7 +12,7 @@ import (
 )
 
 // TraceStamper stamps "trace" (a TraceRef) and "session_ref" on decision and
-// harness_tool records as the collector ships them (ADR-054 §2, §4). The
+// harness_tool records as the collector ships them. The
 // sessionid.Resolver of the process that owns the state directory (serve or
 // runtime heartbeat) is the directory's single writer of trace_session_id;
 // hooks and the socket only spool native IDs and the ks_ session.

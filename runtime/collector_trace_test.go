@@ -31,7 +31,7 @@ const (
 	traceDecisionNoSession = `{"span_id":"span-cli","invoked_at":"2026-12-17T12:00:04Z","invoking_subject":"user:u-1","delegation_depth":0,"agent_id":"agent-7","framework":"cli","tool_name":"web_search","resources_touched":[],"decision":"allow","bundle_state":"fresh"}`
 )
 
-// Post-call hook records (ADR-054 I3): one per outcome row. The failed
+// Post-call hook records: one per outcome row. The failed
 // record also carries a stray raw error field, which the hook never writes,
 // to prove the flush mappers cannot forward error text.
 const (

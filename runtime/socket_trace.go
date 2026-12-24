@@ -6,8 +6,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
 
-// socketTrace is the SDK's own agent run on a socket request (ADR-054 I8,
-// Agentware CallerContext): a root run with linkage none, or a Delegate()d
+// socketTrace is the SDK's own agent run on a socket request (Agentware CallerContext): a root run with linkage none, or a Delegate()d
 // run with its parent and linkage sdk. It has no trace_session_id: the
 // daemon is the only writer of trace sessions, so the collector adds it
 // (TraceStamper). It is audit metadata, never a policy input.

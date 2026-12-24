@@ -221,7 +221,7 @@ func sessionRefOf(raw json.RawMessage) string {
 	return got.Ref
 }
 
-// TestHarnessAuditRecordCarriesCallerMetadata covers HAI-527 for hook rows:
+// TestHarnessAuditRecordCarriesCallerMetadata covers caller metadata for hook rows:
 // the record names the harness as the catalog spells it and an opaque session
 // reference derived from the harness session id. No hook input states
 // interactive vs automation, so caller_origin is never set (stays unknown).

@@ -149,7 +149,7 @@ func appendCredential(t *testing.T, spool *AuditSpool, lines ...string) {
 	}
 }
 
-// Acceptance (HAI-1413): a spooled credential record produces one POST and
+// Acceptance: a spooled credential record produces one POST and
 // advances the cursor. The record carries the hashed session_ref, never the
 // raw ks_ token, and only the fields the catalog accepts.
 func TestCollectorShipsCredentialRecord(t *testing.T) {
