@@ -60,6 +60,25 @@ func TestSessionsCreateGetEnd(t *testing.T) {
 	}
 }
 
+func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
+	s := NewSessions()
+	groups := []string{"original"}
+	id, err := s.Create(Subject{UserID: "u-groups", Status: StatusLinked, Groups: groups})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups[0] = "caller-mutated"
+	first, ok := s.Get(id)
+	if !ok || first.Groups[0] != "original" {
+		t.Fatalf("caller mutation changed stored groups: %+v, live=%t", first, ok)
+	}
+	first.Groups[0] = "returned-mutated"
+	second, ok := s.Get(id)
+	if !ok || second.Groups[0] != "original" {
+		t.Fatalf("returned mutation changed stored groups: %+v, live=%t", second, ok)
+	}
+}
+
 func TestSessionsDoNotStoreEmptyDefaultSession(t *testing.T) {
 	s := NewSessions()
 	if err := s.Start(Subject{UserID: "u-default", Status: StatusLinked}); err == nil {
@@ -298,9 +317,446 @@ func TestSessionsMaxAge(t *testing.T) {
 
 }
 
-// TestSessionsMaxAgeRecycleReason: calling Evaluate/EvaluateConnector/
-// AuthorizeV2Model/AuthorizeV2HarnessTool on a recycled session returns
-// session_revalidation_required exactly once, then session_not_found.
+// BenchmarkSessionWithReasonParallel compares hot-key and distributed-key
+// normal misses. The hot key intentionally retains per-ID serialization.
+func BenchmarkSessionWithReasonParallel(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		ids  int
+	}{
+		{name: "same_id", ids: 1},
+		{name: "many_ids", ids: 1024},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := NewSessions()
+			ids := make([]string, tc.ids)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("missing-%d", i)
+			}
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					s.sessionWithReason(ids[i%len(ids)])
+					i++
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkSessionWithReasonLive compares hit performance for one hot session
+// and a distributed set of live sessions.
+func BenchmarkSessionWithReasonLive(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		ids  int
+	}{
+		{name: "same_id", ids: 1},
+		{name: "many_ids", ids: 1024},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := NewSessions()
+			ids := make([]string, tc.ids)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("live-%d", i)
+				e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, pinned: true}
+				s.insert(ids[i], e)
+			}
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					s.sessionWithReason(ids[i%len(ids)])
+					i++
+				}
+			})
+		})
+	}
+}
+
+func TestRecycleShardMutexesShareOnlyOnCollisions(t *testing.T) {
+	const heldID = "shard-lock-held"
+	otherShard := "other-shard"
+	for recycleShard(otherShard) == recycleShard(heldID) {
+		otherShard += "x"
+	}
+	collision := "collision"
+	for recycleShard(collision) != recycleShard(heldID) {
+		collision += "x"
+	}
+
+	s := NewSessions()
+	heldMu := &s.recycleMu[recycleShard(heldID)]
+	otherMu := &s.recycleMu[recycleShard(otherShard)]
+	collisionMu := &s.recycleMu[recycleShard(collision)]
+	if heldMu == otherMu {
+		t.Fatal("different shards unexpectedly share a mutex")
+	}
+	if heldMu != collisionMu {
+		t.Fatal("colliding IDs do not share a mutex")
+	}
+
+	heldMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			heldMu.Unlock()
+		}
+	}()
+	if !otherMu.TryLock() {
+		t.Fatal("different-shard mutex was unavailable while held shard was locked")
+	}
+	otherMu.Unlock()
+	if collisionMu.TryLock() {
+		collisionMu.Unlock()
+		t.Fatal("same-shard mutex was available while locked")
+	}
+	heldMu.Unlock()
+	locked = false
+	if !collisionMu.TryLock() {
+		t.Fatal("same-shard mutex remained unavailable after unlock")
+	}
+	collisionMu.Unlock()
+}
+
+func TestRecycleHooksCanReenterSessionLifecycle(t *testing.T) {
+	s := NewSessions()
+	now := time.Now()
+	s.SetNow(func() time.Time { return now })
+	id := "hook-reentry"
+	e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	s.byID.Store(id, e)
+	called := make(chan struct{}, 2)
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("hook id %q, want %q", got, id)
+		}
+		s.ConsumeRecycled(id)
+		called <- struct{}{}
+	})
+	s.OnRecycle(func(got string) {
+		if got != id {
+			t.Errorf("recycle hook id %q, want %q", got, id)
+		}
+		s.insert(id, &idSession{sub: Subject{UserID: "new", Status: StatusLinked}, pinned: true})
+		called <- struct{}{}
+	})
+	done := make(chan bool, 1)
+	go func() { done <- s.recycle(id, e) }()
+	select {
+	case recycled := <-done:
+		if !recycled {
+			t.Fatal("expected session recycle")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("recycle hook deadlocked while reentering lifecycle")
+	}
+	for range 2 {
+		<-called
+	}
+	if got, ok := s.Get(id); !ok || got.UserID != "new" {
+		t.Fatalf("hook replacement = %+v, live=%t", got, ok)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("hook consumed marker left stale")
+	}
+}
+
+func TestRecycleMarkerAndExactRemovalAreAtomic(t *testing.T) {
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	id := "ks_reused"
+	old := &idSession{sub: Subject{UserID: "u-old", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	s.byID.Store(id, old)
+
+	var ended, recycled atomic.Int32
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("onEnd id %q, want %q", got, id)
+		}
+		ended.Add(1)
+	})
+	s.OnRecycle(func(string) {
+		recycled.Add(1)
+	})
+
+	// The old entry is replaced before its delayed recycle attempt. A stale
+	// recycler must neither remove the replacement nor publish a marker for it.
+	replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}, startedAt: now.UnixNano()}
+	replacement.lastUsed.Store(now.UnixNano())
+	s.insert(id, replacement)
+	if s.recycle(id, old) {
+		t.Fatal("stale recycler removed a replacement entry")
+	}
+	if got, ok := s.Get(id); !ok || got.UserID != "u-new" {
+		t.Fatalf("replacement session = %+v, %t", got, ok)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("stale recycler published a marker for the replacement")
+	}
+	if ended.Load() != 0 || recycled.Load() != 0 {
+		t.Fatalf("stale recycler hooks: onEnd=%d onRecycle=%d", ended.Load(), recycled.Load())
+	}
+
+	// Age the replacement and race multiple callers. The exact entry can be
+	// removed once, and its per-ID marker can be consumed by only one caller.
+	old = replacement
+	old.startedAt = now.Add(-SessionMaxAge).UnixNano()
+	const callers = 32
+	var wg sync.WaitGroup
+	var gotMarker atomic.Int32
+	start := make(chan struct{})
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if s.recycle(id, old) {
+				return
+			}
+			if s.ConsumeRecycled(id) {
+				gotMarker.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if ended.Load() != 1 || recycled.Load() != 1 {
+		t.Fatalf("recycle hooks: onEnd=%d onRecycle=%d, want once", ended.Load(), recycled.Load())
+	}
+	if gotMarker.Load() != 1 || s.ConsumeRecycled(id) {
+		t.Fatal("recycled marker should be consumed once by a caller, not by a callback")
+	}
+}
+
+func TestRecycledMarkerClearedBeforeSameIDInsertion(t *testing.T) {
+	s := NewSessions()
+	id := "ks_reused"
+	s.recycled.Store(id, struct{}{})
+	replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}}
+	s.insert(id, replacement)
+	if s.ConsumeRecycled(id) {
+		t.Fatal("prior generation marker leaked into replacement")
+	}
+}
+
+func TestConsumeRecycledUsesCurrentIDMarkerAfterClearAndRepublish(t *testing.T) {
+	s := NewSessions()
+	id := "marker-aba-id-level"
+
+	// Model marker A being observed, then cleared by insertion and marker B
+	// being published before the consumer's write-locked deletion. Consume is
+	// intentionally ID-level: it consumes whichever marker is current, not a
+	// generation-specific marker snapshot.
+	mu := &s.recycleMu[recycleShard(id)]
+	mu.Lock()
+	s.recycled.Store(id, struct{}{}) // A
+	_, _ = s.recycled.LoadAndDelete(id)
+	s.recycled.Store(id, struct{}{}) // B
+	mu.Unlock()
+
+	if !s.ConsumeRecycled(id) {
+		t.Fatal("current marker B should be consumed for the ID")
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("marker should be consumed exactly once")
+	}
+}
+
+func TestConcurrentConsumersTakeOneRecycleMarker(t *testing.T) {
+	s := NewSessions()
+	id := "one-shot-marker"
+	s.recycled.Store(id, struct{}{})
+
+	const consumers = 32
+	start := make(chan struct{})
+	var got atomic.Int32
+	var wg sync.WaitGroup
+	for range consumers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if s.ConsumeRecycled(id) {
+				got.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got.Load() != 1 {
+		t.Fatalf("successful consumers = %d, want exactly one", got.Load())
+	}
+}
+
+func TestSessionWithReasonConsumesRecyclePublishedAfterFirstMiss(t *testing.T) {
+	s := NewSessions()
+	id := "recycle-after-marker-miss"
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	e := &idSession{sub: Subject{UserID: "u", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+	e.lastUsed.Store(now.UnixNano())
+	s.byID.Store(id, e)
+
+	// The first ConsumeRecycled misses. live() then calls now; recycle there
+	// deterministically removes the entry and publishes a marker before live
+	// returns its miss, so sessionWithReason's second consume must find it.
+	s.SetNow(func() time.Time {
+		s.recycle(id, e)
+		return now
+	})
+	got, reason := s.sessionWithReason(id)
+	if got != nil || reason != ReasonSessionRevalidationRequired {
+		t.Fatalf("sessionWithReason = (%v, %q), want nil/revalidation_required", got, reason)
+	}
+	if s.ConsumeRecycled(id) {
+		t.Fatal("second consume should have taken the newly published marker")
+	}
+}
+
+func TestStressConcurrentReplacementRecycleAndMarkerConsume(t *testing.T) {
+	const id = "ks_reused_concurrently"
+	for range 100 {
+		s := NewSessions()
+		now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+		s.SetNow(func() time.Time { return now })
+		old := &idSession{sub: Subject{UserID: "u-old", Status: StatusLinked}, startedAt: now.Add(-SessionMaxAge).UnixNano()}
+		s.byID.Store(id, old)
+
+		var ended, recycled atomic.Int32
+		s.OnEnd(func(got string) {
+			if got != id {
+				t.Errorf("onEnd id %q, want %q", got, id)
+			}
+			ended.Add(1)
+		})
+		s.OnRecycle(func(got string) {
+			if got != id {
+				t.Errorf("onRecycle id %q, want %q", got, id)
+			}
+			recycled.Add(1)
+		})
+
+		replacement := &idSession{sub: Subject{UserID: "u-new", Status: StatusLinked}, startedAt: now.UnixNano()}
+		replacement.lastUsed.Store(now.UnixNano())
+		// Hold the lifecycle lock until every goroutine is ready. The barrier
+		// creates contention, but intentionally does not claim to force a
+		// particular lock-acquisition order or the read-lock upgrade window.
+		lifecycle := &s.recycleMu[recycleShard(id)]
+		lifecycle.Lock()
+		ready := make(chan struct{}, 3)
+		start := make(chan struct{})
+		consumed := make(chan bool, 1)
+		recycleWon := make(chan bool, 1)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			s.insert(id, replacement)
+		}()
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			recycleWon <- s.recycle(id, old)
+		}()
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			<-start
+			consumed <- s.ConsumeRecycled(id)
+		}()
+		for range 3 {
+			<-ready
+		}
+		close(start)
+		lifecycle.Unlock()
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("same-ID replacement/recycle/consume deadlocked")
+		}
+		<-consumed
+		won := <-recycleWon
+
+		if got, ok := s.Get(id); !ok || got.UserID != "u-new" {
+			t.Fatalf("replacement session = %+v, live=%t", got, ok)
+		}
+		if s.ConsumeRecycled(id) {
+			t.Fatal("prior-generation recycle marker was attributed to replacement")
+		}
+		wantCallbacks := int32(0)
+		if won {
+			wantCallbacks = 1
+		}
+		if endCount, recycleCount := ended.Load(), recycled.Load(); endCount != wantCallbacks || recycleCount != wantCallbacks {
+			t.Fatalf("recycle won=%t: callbacks onEnd=%d onRecycle=%d, want %d each", won, endCount, recycleCount, wantCallbacks)
+		}
+	}
+}
+
+func TestConcurrentEvaluateConsumesOneRecycleReason(t *testing.T) {
+	useV2Fixtures(t)
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	var ended, recycled atomic.Int32
+	s.OnEnd(func(string) { ended.Add(1) })
+	s.OnRecycle(func(string) { recycled.Add(1) })
+	e, _, _ := newTestEvaluator(t, testNow, v2SnapshotBundle(t, testNow, 42, v2Identities()), s)
+
+	sid, err := s.Create(Subject{UserID: "u-alice", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(SessionMaxAge + time.Second)
+
+	const callers = 32
+	start := make(chan struct{})
+	results := make(chan ReasonCode, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			d, err := e.Evaluate(context.Background(), Request{Session: sid, Tool: "github.create_issue"})
+			if err != nil {
+				results <- "unexpected_error"
+				return
+			}
+			results <- d.ReasonCode
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var revalidation, notFound int
+	for reason := range results {
+		switch reason {
+		case ReasonSessionRevalidationRequired:
+			revalidation++
+		case ReasonSessionNotFound:
+			notFound++
+		default:
+			t.Errorf("unexpected Evaluate reason %q", reason)
+		}
+	}
+	if revalidation != 1 || notFound != callers-1 {
+		t.Errorf("concurrent Evaluate reasons: revalidation=%d not_found=%d, want 1 and %d", revalidation, notFound, callers-1)
+	}
+	if ended.Load() != 1 || recycled.Load() != 1 {
+		t.Errorf("recycle callbacks: onEnd=%d onRecycle=%d, want once each", ended.Load(), recycled.Load())
+	}
+}
+
 func TestSessionsMaxAgeRecycleReason(t *testing.T) {
 	useV2Fixtures(t)
 	s := NewSessions()
