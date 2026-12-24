@@ -1,0 +1,1 @@
+{"session_id":"019a1f2e-7c1e-7b3a-9d2e-4f8a1c2b3d4e","transcript_path":"/home/user/.claude/projects/-home-user-proj/019a1f2e-7c1e-7b3a-9d2e-4f8a1c2b3d4e.jsonl","cwd":"/home/user/proj","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status --short"},"tool_use_id":"toolu_01C473CogQYfB9RDHSAT11uE","permission_mode":"default"}
