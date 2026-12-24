@@ -159,6 +159,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// sole write access to it.
 	if local != nil {
 		local.SetFirstPartyTraceResolver(sessions)
+		local.SetCatalogFeatures(&features)
 	}
 	if sessions != nil {
 		// Deferred before the supervisor waits, so it runs after the

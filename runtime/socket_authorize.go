@@ -271,6 +271,15 @@ type LocalPDP struct {
 	// exportable is the KEI_EXPORTABLE_SERVICE_PRINCIPALS allow-list for
 	// POST /v1/session:subjectToken; empty refuses every request.
 	exportable exportablePrincipals
+	// catalogFeatures is the catalog's advertised contract features (see
+	// CatalogFeatures). The socket sends nothing a catalog would reject.
+	catalogFeatures FeatureSource
+}
+
+// SetCatalogFeatures points the socket at the catalog's advertised contract
+// features. A nil source advertises nothing.
+func (l *LocalPDP) SetCatalogFeatures(fs FeatureSource) {
+	l.catalogFeatures = fs
 }
 
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
@@ -1205,10 +1214,24 @@ type socketSessionResponse struct {
 	Status             string `json:"status,omitempty"`
 	IdleTTLSeconds     int64  `json:"idle_ttl_seconds,omitempty"`
 	CredentialStatus   string `json:"credential_status,omitempty"`
+	// Trace is the session's trace position (eng spec spawned-harness-subagent
+	// §4): this installation and the trace session the daemon's session map
+	// holds for the caller's ks_ token, minted the first time the session
+	// asks. An SDK reads it just before it spawns a harness and passes both
+	// values to the child's environment. It is audit metadata, never a policy
+	// input, and stays out when the catalog does not accept spawned runs.
+	Trace *socketSessionTrace `json:"trace,omitempty"`
 	// Features names what this runtime's socket accepts beyond the base
 	// request schemas. Socket requests are decoded strictly, so an SDK sends
 	// an optional field only when its feature is listed here.
 	Features []string `json:"features"`
+}
+
+// socketSessionTrace is the trace position GET /v1/session returns for a
+// session an SDK may spawn a harness from.
+type socketSessionTrace struct {
+	InstallationID string `json:"installation_id"`
+	TraceSessionID string `json:"trace_session_id"`
 }
 
 // sessionFeatureTraceV1: POST /v1/authorize and /v1/credentials:release
@@ -1241,9 +1264,43 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		resp.UserID = subject.UserID
 		resp.Status = string(subject.Status)
 	}
+	if tr, ok := l.sessionTrace(id); ok {
+		resp.Trace = tr
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// sessionTrace resolves the session's trace position for GET /v1/session
+// (eng spec spawned-harness-subagent §4). ok is false — the object stays out
+// — when the catalog does not advertise spawned_runs_v1, there is no session
+// map to resolve with, this installation is not known yet, or the session is
+// the pinned owner session every tokenless caller shares. Resolve mints the
+// trace session the first time the session asks, the way the collector would
+// at its first stamped record; the ks key never moves.
+func (l *LocalPDP) sessionTrace(id string) (*socketSessionTrace, bool) {
+	if l.firstPartyTrace == nil || l.catalogFeatures == nil || !l.catalogFeatures.Has(FeatureSpawnedRunsV1) {
+		return nil, false
+	}
+	l.ownerMu.RLock()
+	owner := l.tokenlessOwnerSession && id == l.ownerID
+	l.ownerMu.RUnlock()
+	if owner {
+		return nil, false
+	}
+	installation := ""
+	if idn := l.identity.Load(); idn != nil {
+		installation = idn.ID
+	}
+	if installation == "" {
+		return nil, false
+	}
+	sess, err := l.firstPartyTrace.Resolve(sessionid.Request{KSToken: id})
+	if err != nil {
+		return nil, false
+	}
+	return &socketSessionTrace{InstallationID: installation, TraceSessionID: sess.TraceSessionID.String()}, true
 }
 
 type socketPolicyBundleStatus struct {
