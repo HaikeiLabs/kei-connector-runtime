@@ -1,0 +1,449 @@
+{
+  "version": 1,
+  "about": [
+    "Test vectors for the canonical form of JSON tool arguments, for every implementation of it.",
+    "input is the raw JSON text. input_base64 replaces it when the bytes are not valid UTF-8.",
+    "canonical is the canonical form. as_sent means the form is the input itself, byte for byte.",
+    "sha256 is the plain SHA-256 of the form's UTF-8 bytes, or of the input's bytes when as_sent is set."
+  ],
+  "cases": [
+    {
+      "name": "integer",
+      "input": "1",
+      "canonical": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    {
+      "name": "integer written as decimal",
+      "input": "1.0",
+      "canonical": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    {
+      "name": "integer written with exponent",
+      "input": "10e-1",
+      "canonical": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    {
+      "name": "negative integer",
+      "input": "-42",
+      "canonical": "-42",
+      "sha256": "fec80006df0542549b4cbaafb8987eee00bb49bca396eefe9ac8be5b5928e8f6"
+    },
+    {
+      "name": "trailing zeros",
+      "input": "2.500",
+      "canonical": "2.5",
+      "sha256": "b8736b999909049671d0ea075a42b308a5fbe2df1854899123fe09eb0ee9de61"
+    },
+    {
+      "name": "fraction",
+      "input": "0.1",
+      "canonical": "0.1",
+      "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+    },
+    {
+      "name": "exponent to plain digits",
+      "input": "1e3",
+      "canonical": "1000",
+      "sha256": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58"
+    },
+    {
+      "name": "upper-case exponent",
+      "input": "1.5E+3",
+      "canonical": "1500",
+      "sha256": "9f69998560dcfd8016442e0a32e959191df095817a164ce844c64ec5a8b0cc1b"
+    },
+    {
+      "name": "leading zeros in exponent",
+      "input": "1e0000000003",
+      "canonical": "1000",
+      "sha256": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58"
+    },
+    {
+      "name": "zero",
+      "input": "0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "negative zero",
+      "input": "-0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "negative zero decimal",
+      "input": "-0.0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "zero with exponent",
+      "input": "0e5",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "zero with huge exponent",
+      "input": "0e999999999999",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "2^53",
+      "input": "9007199254740992",
+      "canonical": "9007199254740992",
+      "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+    },
+    {
+      "name": "2^53+1",
+      "input": "9007199254740993",
+      "canonical": "9007199254740993",
+      "sha256": "a1c367c29158357e62a3ff5d3e800fb7698a22396439dbc0a9d4929322afd35d"
+    },
+    {
+      "name": "18-digit id",
+      "input": "123456789012345678",
+      "canonical": "123456789012345678",
+      "sha256": "37f96542b663971bfdf6b7785174b7255d9aa320fa3455a5b4fa7b079427cf97"
+    },
+    {
+      "name": "int64 max",
+      "input": "9223372036854775807",
+      "canonical": "9223372036854775807",
+      "sha256": "b34a1c30a715f6bf8b7243afa7fab883ce3612b7231716bdcbbdc1982e1aed29"
+    },
+    {
+      "name": "fraction longer than float64",
+      "input": "0.1000000000000000055",
+      "canonical": "0.1000000000000000055",
+      "sha256": "3278111544b10831717589ed8d6b604d75795c3eb60b12b678c4283c8d4fb33a"
+    },
+    {
+      "name": "long decimal in plain layout",
+      "input": "123.4567890123456789012345",
+      "canonical": "123.4567890123456789012345",
+      "sha256": "760a611fb4fedb97d06bf8f17e2ffcde9c60b1b4938f2d6801c23e416342706b"
+    },
+    {
+      "name": "largest plain power",
+      "input": "1e20",
+      "canonical": "100000000000000000000",
+      "sha256": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    {
+      "name": "first exponent power",
+      "input": "1e21",
+      "canonical": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "name": "just under 1e21",
+      "input": "999999999999999999999",
+      "canonical": "999999999999999999999",
+      "sha256": "ef16b8582c637bac75c84c78be80a8109af93451176ad74c36342bc04e985cf2"
+    },
+    {
+      "name": "at 1e21 with digits",
+      "input": "1234567890123456789012",
+      "canonical": "1.234567890123456789012e+21",
+      "sha256": "6306dd6f7126170fa8590f3323da88acac6d600cdfe9ce6be203ecf121576659"
+    },
+    {
+      "name": "just under 1e21 with fraction",
+      "input": "999999999999999999999.5",
+      "canonical": "999999999999999999999.5",
+      "sha256": "bd3d8eff986220be0971eb061c8d50c8618ea3498e932d78f2070214e8391eba"
+    },
+    {
+      "name": "smallest plain power",
+      "input": "1e-6",
+      "canonical": "0.000001",
+      "sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    {
+      "name": "first negative exponent power",
+      "input": "1e-7",
+      "canonical": "1e-7",
+      "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "name": "just under 1e-6",
+      "input": "0.00000099",
+      "canonical": "9.9e-7",
+      "sha256": "fc9bb744d7e1b521f058a6a214c5f93b99a827fb9b94eda4a9431ed70ec58e54"
+    },
+    {
+      "name": "smallest float64",
+      "input": "5e-324",
+      "canonical": "5e-324",
+      "sha256": "c46e7ca1be4c8734f373a56530787288fa2058d73d07855e9247e949f811a42a"
+    },
+    {
+      "name": "beyond float64",
+      "input": "1e309",
+      "canonical": "1e+309",
+      "sha256": "ec3700bf59548395d2c1f2c43aaedad40cf437b053cd537bc7debfa09bb440e5"
+    },
+    {
+      "name": "negative beyond float64",
+      "input": "-1.5e309",
+      "canonical": "-1.5e+309",
+      "sha256": "91394fc52cf89d40a0e5a474a80121c39f64b84b429fd42e5c4f1b4b8286e66e"
+    },
+    {
+      "name": "below float64",
+      "input": "1e-400",
+      "canonical": "1e-400",
+      "sha256": "d42d88695a3f56ff2ce7799a2f261ccb39a2b1a5db8ed284b74b9c452804ed16"
+    },
+    {
+      "name": "huge exponent stays short",
+      "input": "1e999999999",
+      "canonical": "1e+999999999",
+      "sha256": "783e7b9d2f8933efb0c379c3b9312b1e864c2a4030f6725b19a2faab0e9b67a3"
+    },
+    {
+      "name": "huge negative exponent",
+      "input": "-25e-999999999",
+      "canonical": "-2.5e-999999998",
+      "sha256": "5113962033647e95eabb0317e5ae264b0f04668656b54ee91329e414bfbd765b"
+    },
+    {
+      "name": "exponent of 100 digits",
+      "input": "1e9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "canonical": "1e+9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "sha256": "dc5ad62c774ad6bb3409b94417e25877d827797462d597e316ad692ebba0bf6b"
+    },
+    {
+      "name": "exponent of 100 digits plus one place",
+      "input": "10e9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "canonical": "1e+10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "5d5336a584f8a186de2a19c24096950fe7be3233db34414e4a3b94ab8b7596c9"
+    },
+    {
+      "name": "exponent of 100 digits after leading zeros",
+      "input": "1e0009999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "canonical": "1e+9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "sha256": "dc5ad62c774ad6bb3409b94417e25877d827797462d597e316ad692ebba0bf6b"
+    },
+    {
+      "name": "exponent over 100 digits",
+      "input": "{\"b\":1.0, \"a\":1e10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}",
+      "as_sent": true,
+      "sha256": "d5e96aae62ea6621f421f418447c6525085f67a4e838f3200b8a5f0228a896d1"
+    },
+    {
+      "name": "negative exponent over 100 digits",
+      "input": "[1e-10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]",
+      "as_sent": true,
+      "sha256": "7f6f7041e950d232825a0e3fcc19638afc2f828bba02dcf37889af99ecfcac9c"
+    },
+    {
+      "name": "zero with exponent over 100 digits",
+      "input": "0e10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "as_sent": true,
+      "sha256": "e6fa2f771e56c83c1d06f810110be1f2bb23234847e2e56dfb1f7846a27cd2b1"
+    },
+    {
+      "name": "many digits",
+      "input": "777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777.0",
+      "canonical": "7.77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777e+299",
+      "sha256": "1a9d99cf6d8e173ac07422bd8d070398a37801b686b1c38016efd2dcaaa83aa9"
+    },
+    {
+      "name": "literals",
+      "input": " [ true , false , null ] ",
+      "canonical": "[true,false,null]",
+      "sha256": "4d0f18de2133118249c26acc481838d4f6bb6bc1de882d99abbd19ae9397e8df"
+    },
+    {
+      "name": "empty object",
+      "input": "{ }",
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "empty array",
+      "input": "[\n]",
+      "canonical": "[]",
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "shell command",
+      "input": "{\"command\":\"make a && cat <in >out\"}",
+      "canonical": "{\"command\":\"make a \\u0026\\u0026 cat \\u003cin \\u003eout\"}",
+      "sha256": "493f835670caadd77f1c48b8a55eb93220955acc5cb6421c611567d746c74451"
+    },
+    {
+      "name": "html characters escaped in input",
+      "input": "\"\\u003C\\u0026\\u003E\"",
+      "canonical": "\"\\u003c\\u0026\\u003e\"",
+      "sha256": "4f625111c9a47ece97bd2ddbea3ecac60f880b03ac8ab17538d569b8728b53bc"
+    },
+    {
+      "name": "quote, backslash and slash",
+      "input": "\"\\\"\\\\\\/\"",
+      "canonical": "\"\\\"\\\\/\"",
+      "sha256": "106814b96b4576ad5efb709458f6a5e1d0b0653cf234738e0ccc6c435bdef084"
+    },
+    {
+      "name": "short escapes",
+      "input": "\"\\b\\f\\n\\r\\t\"",
+      "canonical": "\"\\b\\f\\n\\r\\t\"",
+      "sha256": "88821412381596c0dc2c66e310ae7e66100d7e4196456e2e9f3d261d0b562746"
+    },
+    {
+      "name": "short escapes in long form",
+      "input": "\"\\u0008\\u000C\\u000a\\u000D\\u0009\"",
+      "canonical": "\"\\b\\f\\n\\r\\t\"",
+      "sha256": "88821412381596c0dc2c66e310ae7e66100d7e4196456e2e9f3d261d0b562746"
+    },
+    {
+      "name": "other control characters",
+      "input": "\"\\u0000\\u001F\\u000b\"",
+      "canonical": "\"\\u0000\\u001f\\u000b\"",
+      "sha256": "fec099e4c758be515d3a0e6c20e61e396119f5a77a268933b449f94a7edcc292"
+    },
+    {
+      "name": "delete is plain",
+      "input": "\"\\u007f\"",
+      "canonical": "\"\u007f\"",
+      "sha256": "6fe76740e12a93d5598fe685cb6ad3d3c94e44609065a56866b69647772026ec"
+    },
+    {
+      "name": "line separators",
+      "input": "\"\u2028\u2029\"",
+      "canonical": "\"\\u2028\\u2029\"",
+      "sha256": "b36c0076c7e28a52a8a9cb89306b164f887df89d715680d7b1ca8a858a8f3d33"
+    },
+    {
+      "name": "escaped text",
+      "input": "\"caf\\u00e9 \\ud83d\\ude00\"",
+      "canonical": "\"caf\u00e9 \ud83d\ude00\"",
+      "sha256": "89fa4ccbaa53bc2ebec0726f73beccbe1618075d3ef9e740cf34ec284b07a66e"
+    },
+    {
+      "name": "not normalized",
+      "input": "\"e\\u0301\"",
+      "canonical": "\"e\u0301\"",
+      "sha256": "3d68ce21f2899a475713cdbe7562ba9bdb6b1dfde8af1f221bdff4a0935b53b2"
+    },
+    {
+      "name": "replacement character",
+      "input": "\"\ufffd\"",
+      "canonical": "\"\ufffd\"",
+      "sha256": "568601070314e0f4489c9944b3c151d5251d379330008293bb7e1a826a22a845"
+    },
+    {
+      "name": "unpaired high surrogate",
+      "input": "\"\\ud800\"",
+      "canonical": "\"\\ud800\"",
+      "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+    },
+    {
+      "name": "unpaired surrogate in upper case",
+      "input": "\"\\uD800\\uDBFF\"",
+      "canonical": "\"\\ud800\\udbff\"",
+      "sha256": "e474bb6adb98d245b032829c92c1dbac1d4ce5e3157673c3e323e2f70f3ed8af"
+    },
+    {
+      "name": "unpaired low surrogate",
+      "input": "\"a\\uDFFFb\"",
+      "canonical": "\"a\\udfffb\"",
+      "sha256": "632efb6c441bc8b2ecf78ac14d5d899a3a9b328693003171ca6948e9b2dea4f3"
+    },
+    {
+      "name": "reversed surrogates",
+      "input": "\"\\ude00\\ud83d\"",
+      "canonical": "\"\\ude00\\ud83d\"",
+      "sha256": "cb91344a6d81e322394ff40c42c8ce0564018477448256a47bf611ed63dfe1e9"
+    },
+    {
+      "name": "high surrogate before a pair",
+      "input": "\"\\ud83d\\ud83d\\ude00\"",
+      "canonical": "\"\\ud83d\ud83d\ude00\"",
+      "sha256": "cc90e928dadce5e6f20bccaadf7d2e7bf40207286f0cfb928cbb15d364ccda33"
+    },
+    {
+      "name": "high surrogate before text",
+      "input": "\"\\ud800\\\\udc00\"",
+      "canonical": "\"\\ud800\\\\udc00\"",
+      "sha256": "b4a6201da3c2e3266372f7c9ad1eb76c632ee24e5bf8cb049e06a82a38b8fc6b"
+    },
+    {
+      "name": "key order",
+      "input": "{\"b\":1,\"a\":2,\"B\":3,\"\":4}",
+      "canonical": "{\"\":4,\"B\":3,\"a\":2,\"b\":1}",
+      "sha256": "76f93dc76135c701a72f87fabf373e499fe76a0a10462948148921b6acad63b7"
+    },
+    {
+      "name": "prefix keys",
+      "input": "{\"ab\":1,\"a\":2}",
+      "canonical": "{\"a\":2,\"ab\":1}",
+      "sha256": "ee8723a8d7d6ef8e9dd499dd6308103c80dd8b74f4e349747090dc787da6d0f8"
+    },
+    {
+      "name": "keys by code point, not UTF-16",
+      "input": "{\"\ud83d\ude00\":1,\"\uffff\":2,\"\ue000\":3}",
+      "canonical": "{\"\ue000\":3,\"\uffff\":2,\"\ud83d\ude00\":1}",
+      "sha256": "93b2a58df018a6988806462a306794c62e9c06b864ae85f32f0553ff05e518e5"
+    },
+    {
+      "name": "unpaired surrogate key order",
+      "input": "{\"\\ue000\":1,\"\\uD800\":2,\"\\ud7ff\":3}",
+      "canonical": "{\"\ud7ff\":3,\"\\ud800\":2,\"\ue000\":1}",
+      "sha256": "9cebacc2739f50a43819093cfec99898d35a9583d90dce9ef71a837d193957e9"
+    },
+    {
+      "name": "escaped key is the same key",
+      "input": "{\"\\u0061\":1,\"a\":2.0}",
+      "canonical": "{\"a\":2}",
+      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c"
+    },
+    {
+      "name": "duplicate key",
+      "input": "{\"a\":1,\"a\":2}",
+      "canonical": "{\"a\":2}",
+      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c"
+    },
+    {
+      "name": "duplicate key is not merged",
+      "input": "{\"a\":{\"x\":1},\"b\":0,\"a\":{\"y\":2}}",
+      "canonical": "{\"a\":{\"y\":2},\"b\":0}",
+      "sha256": "9041922dedabc827598eb9618fb32c4271416c922bbac862194118dcf503f766"
+    },
+    {
+      "name": "nested",
+      "input": "{\"z\":[{\"b\":1.50,\"a\":-0}],\"a\":[[],{}]}",
+      "canonical": "{\"a\":[[],{}],\"z\":[{\"a\":0,\"b\":1.5}]}",
+      "sha256": "2dd04cc68f83f5fd9f31430c3bbca1854e783558a9b625082801b278e4d408d2"
+    },
+    {
+      "name": "byte that is not UTF-8",
+      "input_base64": "Iv8i",
+      "as_sent": true,
+      "sha256": "2c1ba6ac713bfc21e74f3429be952fca3e7a796734394fd18a48eb6713880d89"
+    },
+    {
+      "name": "another byte that is not UTF-8",
+      "input_base64": "Iv4i",
+      "as_sent": true,
+      "sha256": "cfa48acf8a0453448c850358e73875d0455c3240f6c001a2b724a955174ceb20"
+    },
+    {
+      "name": "surrogate as bytes",
+      "input_base64": "Iu2ggCI=",
+      "as_sent": true,
+      "sha256": "ee4a76500d4d714ca691afe56c1fd9e0a5fbcb42d6c8f8d7178aae4ddb683cf7"
+    },
+    {
+      "name": "not UTF-8 keeps spelling",
+      "input_base64": "eyAiYiI6IDEuMCwgImEiOiAigCIgfQ==",
+      "as_sent": true,
+      "sha256": "1bc53ac6bfa9debff9af6e1069f0210ea2cf9b3bf09de3bc91d6f0afce44d295"
+    }
+  ]
+}

@@ -116,6 +116,19 @@ func TestScopeRetireWaitsForUseAndAllConcurrentCallersWaitForDisposal(t *testing
 	}
 }
 
+// waitRetiring returns once a Retire call in another goroutine has begun.
+func waitRetiring[T any](s *Scope[T]) {
+	for {
+		s.mu.Lock()
+		retiring := s.retired
+		s.mu.Unlock()
+		if retiring {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestScopeLateLoadDisposedAndSecondAttemptRejected(t *testing.T) {
 	s := New[string]()
 	started, finish := make(chan struct{}), make(chan struct{})
@@ -126,12 +139,19 @@ func TestScopeLateLoadDisposedAndSecondAttemptRejected(t *testing.T) {
 		loadDone <- s.Load(context.Background(), func(context.Context) (string, error) { close(started); <-finish; return "late", nil }, func(v string) error { mu.Lock(); disposed = append(disposed, v); mu.Unlock(); return nil })
 	}()
 	<-started
+	secondLoad := func() error {
+		return s.Load(context.Background(), func(context.Context) (string, error) { t.Error("second loader invoked"); return "", nil }, nil)
+	}
+	if err := secondLoad(); !errors.Is(err, ErrAlreadyLoaded) {
+		t.Fatalf("second Load = %v", err)
+	}
 	retireDone := make(chan error, 1)
 	go func() {
 		retireDone <- s.Retire(func(string) error { t.Error("no published value to retire"); return nil })
 	}()
-	if err := s.Load(context.Background(), func(context.Context) (string, error) { t.Fatal("second loader invoked"); return "", nil }, nil); !errors.Is(err, ErrAlreadyLoaded) {
-		t.Fatalf("second Load = %v", err)
+	waitRetiring(s)
+	if err := secondLoad(); !errors.Is(err, ErrRetired) {
+		t.Fatalf("second Load during retirement = %v", err)
 	}
 	select {
 	case err := <-retireDone:
@@ -211,16 +231,7 @@ func testRetireWaitsForLoadDisposalFailure(t *testing.T, loadFails bool) {
 			retireResults <- s.Retire(func(string) error { t.Error("no value was published"); return nil })
 		}()
 	}
-	// Synchronize with Retire's state transition before allowing Load to finish.
-	for {
-		s.mu.Lock()
-		retiring := s.retired
-		s.mu.Unlock()
-		if retiring {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitRetiring(s)
 	close(finishLoad)
 	<-disposeStarted
 	select {

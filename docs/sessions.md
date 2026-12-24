@@ -36,7 +36,7 @@ Runtime audit events always include `session_id`; calls without a session record
 
 ## What callers should do
 
-Create a named session with `PUT /v1/session` and `kei.session/v2`, then send the returned `session_id` as `X-Kei-Session` on governed calls. If the runtime returns `session_not_found` or `session_revalidation_required`, create a fresh named session. A request without a session header has no session unless the tokenless owner-session rewrite applies.
+Create a named session with `PUT /v1/session` and `kei.session/v2`, then send the returned `session_id` as `X-Kei-Session` on governed calls. If the runtime returns `session_not_found` or `session_revalidation_required`, create a fresh named session and send the call again, with the same `span_id` if you set one. The refusal is recorded as a decision under a new span ID, and the decision on the second try keeps yours. So a refused call that is tried again shows as two records. A request without a session header has no session unless the tokenless owner-session rewrite applies.
 
 ## The trace session map (`sessions.json`)
 
@@ -135,6 +135,7 @@ docker run -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
 - The image from this repository's `Dockerfile` runs as root, so its state directory is `/var/lib/kei-proxy`. If you run it as another user, set `KEI_RUNTIME_STATE_DIR` to a mounted directory that user can write to.
 - Give each running kei-proxy its own volume.
 - The same directory holds the policy bundle and the audit spool, which can include credentials and records not yet sent. Keep the volume as private as you would a secret.
+- Without a volume, records not yet sent are lost with the container. See [Before a machine or container goes away](architecture.md#before-a-machine-or-container-goes-away).
 
 ### Which session keeps a shared token
 

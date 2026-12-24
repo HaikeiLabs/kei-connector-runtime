@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -396,9 +397,9 @@ type fakeCredentialClient struct {
 	records []json.RawMessage
 }
 
-func (f *fakeCredentialClient) FlushCredential(ctx context.Context, records []json.RawMessage) (int, error) {
+func (f *fakeCredentialClient) FlushCredential(ctx context.Context, records []json.RawMessage) (CredentialFlushResult, error) {
 	f.records = append(f.records, records...)
-	return len(records), nil
+	return CredentialFlushResult{Stored: len(records)}, nil
 }
 
 type mixedLifecycleClient struct {
@@ -486,11 +487,12 @@ func TestParseBatchSplitsByEventClass(t *testing.T) {
 	if len(b.credential) != 1 || !bytes.Contains(b.credential[0], []byte("c1")) {
 		t.Fatalf("credential = %q, want the one credential line", b.credential)
 	}
-	if b.unknown != 2 {
-		t.Errorf("unknown = %d, want 2 (telemetry and empty class)", b.unknown)
+	reasons := map[string]int{}
+	for _, r := range b.unsent {
+		reasons[r.Reason]++
 	}
-	if b.malformed != 4 {
-		t.Errorf("malformed = %d, want 4", b.malformed)
+	if want := map[string]int{"unknown_class": 2, "malformed": 3, "unreadable": 1}; !maps.Equal(reasons, want) {
+		t.Errorf("unsent = %v, want %v", reasons, want)
 	}
 }
 
@@ -505,7 +507,7 @@ func TestCollectorNeverFlushesNonDecisionAsDecision(t *testing.T) {
 		`{"event_class":"lifecycle","event_type":"runtime.degraded"}` + "\n" +
 		`{"event_class":"harness_tool","tool":"web_search"}` + "\n" +
 		`{"event_class":"credential","credential_id":"c1"}` + "\n" +
-		`{"event_class":"mystery"}` + "\n" +
+		`{"event_class":"mystery","detail":"kept","session_id":"ks_secret"}` + "\n" +
 		jsonMarshal(t, ev("s2")) + "\n"
 	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
@@ -537,8 +539,15 @@ func TestCollectorNeverFlushesNonDecisionAsDecision(t *testing.T) {
 	if !bytes.Contains(logs.Bytes(), []byte("skipped credential records")) {
 		t.Errorf("missing credential skip log: %s", logs.String())
 	}
-	if !bytes.Contains(logs.Bytes(), []byte("unknown event_class")) {
-		t.Errorf("missing unknown class skip log: %s", logs.String())
+	if !bytes.Contains(logs.Bytes(), []byte(`"reason":"unknown_class","records":1`)) {
+		t.Errorf("missing unknown class log: %s", logs.String())
+	}
+	kept, err := os.ReadFile(path + unsentSuffix)
+	if err != nil || !bytes.Contains(kept, []byte(`"detail":"kept"`)) || bytes.Contains(kept, []byte("ks_")) {
+		t.Errorf("kept %s, %v, want the unknown record without its session token", kept, err)
+	}
+	if st, err := readCollectorState(c.statePath); err != nil || st.Unsent["unknown_class"] != 1 {
+		t.Errorf("counted %v, %v, want 1 unknown_class", st.Unsent, err)
 	}
 	if bytes.Contains(logs.Bytes(), []byte("runtime.degraded")) {
 		t.Errorf("skip log must carry counts, not record contents: %s", logs.String())

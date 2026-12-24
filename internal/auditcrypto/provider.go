@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"strings"
@@ -72,7 +73,8 @@ func NewProvider(baseURL, token string) *Provider {
 }
 
 // SetEscrowEnabled controls whether escrow-kind recipients are included in
-// encryption (default off). This is plumbing only; escrow is opt-in.
+// encryption (default off). This is plumbing only; escrow is opt-in, and only
+// ever beside a customer recipient.
 func (p *Provider) SetEscrowEnabled(enabled bool) { p.escrowEnabled = enabled }
 
 // Digest computes a keyed HMAC-SHA256 digest of canonicalJSON using the
@@ -80,6 +82,28 @@ func (p *Provider) SetEscrowEnabled(enabled bool) { p.escrowEnabled = enabled }
 // yet retrieved), it falls back to plain SHA-256 (old behavior).
 // The returned digest is prefixed with "hmac-sha256:" or "sha256:".
 func (p *Provider) Digest(canonicalJSON []byte) (digest, keyID string) {
+	d := p.NewDigest()
+	_, _ = d.Write(canonicalJSON)
+	return d.Sum()
+}
+
+// Digester computes a digest of bytes that arrive in parts.
+type Digester struct {
+	hash.Hash
+	prefix, keyID string
+}
+
+// Sum returns the digest of the bytes written so far and the ID of its key.
+func (d *Digester) Sum() (digest, keyID string) {
+	return d.prefix + hex.EncodeToString(d.Hash.Sum(nil)), d.keyID
+}
+
+// PlainDigest starts a digest without a key.
+func PlainDigest() *Digester { return &Digester{Hash: sha256.New(), prefix: "sha256:"} }
+
+// NewDigest starts a digest under the cached key, or a plain one without it,
+// as Digest does.
+func (p *Provider) NewDigest() *Digester {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = p.ensureFresh(ctx)
@@ -89,19 +113,16 @@ func (p *Provider) Digest(canonicalJSON []byte) (digest, keyID string) {
 	p.mu.Unlock()
 
 	if cached != nil && cached.digestKey != nil {
-		mac := hmac.New(sha256.New, cached.digestKey)
-		mac.Write(canonicalJSON)
-		return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), cached.digestKeyID
+		return &Digester{Hash: hmac.New(sha256.New, cached.digestKey), prefix: "hmac-sha256:", keyID: cached.digestKeyID}
 	}
-
-	sum := sha256.Sum256(canonicalJSON)
-	return "sha256:" + hex.EncodeToString(sum[:]), ""
+	return PlainDigest()
 }
 
 // Encrypt encrypts canonicalJSON to all active (customer + optionally escrow)
 // recipients using age multi-recipient X25519 encryption. Returns the
 // base64-encoded age-armored ciphertext and the list of recipient key IDs.
-// If no recipients are available, both values are empty (digest-only mode).
+// Without a customer recipient both values are empty (digest-only mode), whatever
+// escrow recipients there are.
 func (p *Provider) Encrypt(canonicalJSON []byte) (ciphertext string, keyIDs []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -123,12 +144,14 @@ func (p *Provider) EncryptCached(canonicalJSON []byte) (ciphertext string, keyID
 	}
 
 	active := make([]Recipient, 0, len(cached.recipients))
+	hasCustomer := false
 	for _, r := range cached.recipients {
 		if r.Kind == "customer" || (p.escrowEnabled && r.Kind == "escrow") {
 			active = append(active, r)
+			hasCustomer = hasCustomer || r.Kind == "customer"
 		}
 	}
-	if len(active) == 0 {
+	if !hasCustomer {
 		return "", nil
 	}
 

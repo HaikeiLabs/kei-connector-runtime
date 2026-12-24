@@ -251,6 +251,7 @@ type LocalPDP struct {
 	mcpManifestRegistrar           mcpManifestSubmitter
 	modelConfigHandler             http.Handler
 	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
+	firstPartyDecisions            diagnostics.FirstPartyDecisionRecorder
 	firstPartyTrace                *sessionid.Resolver
 	firstPartyStatusMu             sync.Mutex
 	firstPartyStartedAt            time.Time
@@ -751,6 +752,86 @@ func (l *LocalPDP) SetFirstPartyDiagnosticsRecorder(recorder diagnostics.FirstPa
 // resolves to no trace attributes, never to a mint.
 func (l *LocalPDP) SetFirstPartyTraceResolver(resolver *sessionid.Resolver) {
 	l.firstPartyTrace = resolver
+}
+
+// SetFirstPartyDecisionRecorder installs the daemon-owned decision sink. Only
+// the daemon produces decision records; hooks never send them.
+func (l *LocalPDP) SetFirstPartyDecisionRecorder(recorder diagnostics.FirstPartyDecisionRecorder) {
+	l.firstPartyDecisions = recorder
+}
+
+// firstPartyHarnessFor resolves the harness name a first-party decision or
+// check-error record carries: the caller's harness metadata when it names a
+// first-party harness, else the MCP framework field. Anything else — including
+// unknown harness tokens — resolves to no record at all.
+func firstPartyHarnessFor(req socketAuthorizeRequest) (diagnostics.Harness, bool) {
+	if req.Caller != nil && req.Caller.Harness != nil {
+		if h := diagnostics.Harness(*req.Caller.Harness); diagnostics.ValidFirstPartyHarness(h) {
+			return h, true
+		}
+	}
+	if h := diagnostics.Harness(req.Framework); diagnostics.ValidFirstPartyHarness(h) {
+		return h, true
+	}
+	return "", false
+}
+
+// firstPartyDecisionToolName picks the tool name a decision record carries.
+// Connector-class decisions audit as connector:<id>/<capability>; the slash is
+// outside the bounded tool-name shape, so those records ship without
+// kei.tool.name rather than with an unsendable value.
+func firstPartyDecisionToolName(req socketAuthorizeRequest) string {
+	toolName := req.Tool
+	if toolName == "" && req.Connector != nil {
+		toolName = "connector:" + req.Connector.ConnectorID + "/" + req.Connector.Capability
+	}
+	if !diagnostics.ValidFirstPartyToolName(toolName) {
+		return ""
+	}
+	return toolName
+}
+
+// recordFirstPartyPolicyDecision ships the bounded projection of one completed
+// authorize decision. The decision mapping mirrors the audit event exactly:
+// unmatched wins over allow, otherwise allow, otherwise deny.
+func (l *LocalPDP) recordFirstPartyPolicyDecision(req socketAuthorizeRequest, d pdp.Decision, unmatched bool) {
+	if l.firstPartyDecisions == nil || !l.FirstPartyDiagnosticsEnabled() {
+		return
+	}
+	harness, ok := firstPartyHarnessFor(req)
+	if !ok {
+		return
+	}
+	decision := "deny"
+	switch {
+	case unmatched && (d.ReasonCode == pdp.ReasonNoMatchingPolicy || d.Unparsed):
+		decision = "unmatched"
+	case d.Allow:
+		// The shared decision word, not a literal: the static architecture guard
+		// bans a bare permit string in non-test Go.
+		decision = policybundle.DecisionPermit
+	}
+	l.firstPartyDecisions.RecordDecisionLog(diagnostics.FirstPartyDecision{
+		Harness:    harness,
+		ToolName:   firstPartyDecisionToolName(req),
+		Decision:   decision,
+		ReasonCode: string(d.ReasonCode),
+		DenySource: d.DenySource,
+		SyntaxCode: authorizeSyntaxCode(d),
+	})
+}
+
+// recordFirstPartyPolicyCheckError ships the bounded check-error record for an
+// authorize call whose policy decision could not be made.
+func (l *LocalPDP) recordFirstPartyPolicyCheckError(req socketAuthorizeRequest) {
+	if l.firstPartyDecisions == nil || !l.FirstPartyDiagnosticsEnabled() {
+		return
+	}
+	harness, ok := firstPartyHarnessFor(req)
+	if !ok {
+		return
+	}
+	l.firstPartyDecisions.RecordPolicyCheckErrorLog(harness, firstPartyDecisionToolName(req))
 }
 
 // firstPartyTraceRef resolves the trace IDs for a record's session. The
@@ -1355,9 +1436,13 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 	sessionID := session.FromRequest(r)
 	d, auditTrustedAgent, unmatched, err := l.decideAuthorize(r.Context(), sessionID, req)
 	if err != nil {
+		// The decision could not be made: ship the bounded check-error record
+		// (error.category authorization_runtime) when diagnostics are on.
+		l.recordFirstPartyPolicyCheckError(req)
 		writeRuntimeError(w, http.StatusServiceUnavailable, "request_canceled", "request canceled")
 		return
 	}
+	l.recordFirstPartyPolicyDecision(req, d, unmatched)
 	resp := socketAuthorizeResponseForDecision(d, includeEnrollment)
 	if unmatched {
 		resp.Decision = "unmatched"
@@ -1713,9 +1798,17 @@ func (l *LocalPDP) decisionEventJSON(req socketAuthorizeRequest, sessionID strin
 	return l.decisionEventJSONWithUnmatched(req, sessionID, d, credentialKind, false)
 }
 
+// sessionGone reports whether a request was refused only because its session is
+// gone. The caller opens a new session and sends the same call, span ID
+// included, again. That gets a decision of its own, so the refusal is recorded
+// under a new span ID and the caller's stays with the call.
+func sessionGone(code pdp.ReasonCode) bool {
+	return code == pdp.ReasonSessionNotFound || code == pdp.ReasonSessionRevalidationRequired
+}
+
 func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, sessionID string, d pdp.Decision, credentialKind string, unmatched bool) json.RawMessage {
 	spanID := req.SpanID
-	if spanID == "" {
+	if spanID == "" || sessionGone(d.ReasonCode) {
 		spanID = uuid.NewString()
 	}
 	toolName := req.Tool

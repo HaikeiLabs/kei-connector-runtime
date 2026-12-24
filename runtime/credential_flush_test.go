@@ -308,15 +308,15 @@ func BenchmarkCredentialMapAndChunk(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		out := make([]credentialRunRecord, 0, len(raw))
+		out := make([]credentialItem, 0, len(raw))
 		for _, r := range raw {
 			rec, ok := credentialRunRecordFrom(r)
 			if !ok {
 				b.Fatal("record dropped")
 			}
-			out = append(out, rec)
+			out = append(out, credentialItem{raw: r, rec: rec})
 		}
-		if _, _, err := credentialChunk(out); err != nil {
+		if _, err := credentialFits(out); err != nil {
 			b.Fatal(err)
 		}
 	}

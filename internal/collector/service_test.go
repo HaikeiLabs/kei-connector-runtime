@@ -48,6 +48,7 @@ func TestServiceStopMakesOneBoundedFinalFlushAfterPolling(t *testing.T) {
 	flusher := &blockingFlusher{pollStarted: make(chan struct{})}
 	stop := Service{
 		Flusher:           flusher,
+		Final:             flusher.Run,
 		Path:              "/var/lib/kei/audit.jsonl",
 		PollInterval:      time.Hour,
 		FinalFlushTimeout: 50 * time.Millisecond,
@@ -118,6 +119,7 @@ func TestServiceStopsWithParentContextAndStopIsIdempotent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	stop := Service{
 		Flusher:           flusher,
+		Final:             flusher.Run,
 		PollInterval:      time.Hour,
 		FinalFlushTimeout: time.Second,
 		Logger:            slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -141,6 +143,7 @@ func TestServiceLogsFailedFinalFlush(t *testing.T) {
 	flusher := &countingFlusher{err: errors.New("control plane unavailable")}
 	Service{
 		Flusher:           flusher,
+		Final:             flusher.Run,
 		Path:              "audit.jsonl",
 		PollInterval:      time.Hour,
 		FinalFlushTimeout: time.Second,

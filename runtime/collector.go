@@ -252,7 +252,7 @@ func (r *HarnessToolFlushResult) quarantine(reason string, n int) {
 }
 
 type CredentialFlushClient interface {
-	FlushCredential(ctx context.Context, records []json.RawMessage) (int, error)
+	FlushCredential(ctx context.Context, records []json.RawMessage) (CredentialFlushResult, error)
 }
 
 type lifecycleFlushClient struct {
@@ -286,10 +286,6 @@ func lifecycleRetryDelay(err error) (time.Duration, bool) {
 	var harnessErr *harnessToolFlushHTTPError
 	if errors.As(err, &harnessErr) {
 		return throttleDelay(harnessErr.statusCode, harnessErr.retryAfter)
-	}
-	var auditErr *harnessAuditFlushHTTPError
-	if errors.As(err, &auditErr) {
-		return throttleDelay(auditErr.statusCode, auditErr.retryAfter)
 	}
 	var decisionErr *decisionFlushHTTPError
 	if errors.As(err, &decisionErr) {
@@ -586,8 +582,8 @@ func (c *harnessToolFlushClient) FlushHarnessTool(ctx context.Context, records [
 			continue
 		}
 		events = append(events, harnessToolIngestEvent{
-			Tool:        rec.Tool,
-			Skill:       rec.Skill,
+			Tool:        storableText(rec.Tool, maxToolNameChars),
+			Skill:       storableText(rec.Skill, anyLength),
 			HarnessKind: canonicalHarnessKind(rec.HarnessKind),
 			ObservedAt:  rec.ObservedAt,
 		})
@@ -758,7 +754,7 @@ func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collec
 }
 
 func (c *Collector) Run(ctx context.Context) (int, error) {
-	if ready, err := c.Owner.ready(); err != nil || !ready {
+	if ready, err := c.Owner.ready(ctx); err != nil || !ready {
 		return 0, err
 	}
 	st, err := readCollectorState(c.statePath)
@@ -774,7 +770,7 @@ func (c *Collector) Run(ctx context.Context) (int, error) {
 		segs []spoolSegment
 		loss spoolLoss
 	)
-	err = c.spool.withLock(func() error {
+	err = c.spool.withLockContext(ctx, func() error {
 		if err := c.migrateLegacyOffset(st); err != nil {
 			return err
 		}
@@ -911,10 +907,16 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		if err != nil {
 			return err
 		}
-		st.Segment, st.LinesSent = seg.seq, lineNo
-		skipped.moveQuarantined(st)
+		err = c.advance(ctx, seg, lineNo, st, func() error {
+			if err := c.keepUnsent(skipped.unsent, st); err != nil {
+				return err
+			}
+			skipped.moveQuarantined(st)
+			return c.writeState(*st)
+		})
+		skipped.unsent = nil
 		batch = batch[:0]
-		return c.writeState(*st)
+		return err
 	}
 	for {
 		line, err := nextSpoolLine(r)
@@ -941,28 +943,53 @@ func (c *Collector) shipSegment(ctx context.Context, seg spoolSegment, st *colle
 		}
 	}
 
-	st.Segment, st.LinesSent = 0, 0
-	if err := c.writeState(*st); err != nil {
-		return sent, err
-	}
-	if err := removeFile(seg.path); err != nil {
-		return sent, fmt.Errorf("delete shipped audit segment: %w", err)
-	}
-	return sent, nil
+	return sent, c.advance(ctx, seg, 0, st, func() error {
+		// The position first, so that no crash leaves it on a deleted segment.
+		if err := c.writeState(*st); err != nil {
+			return err
+		}
+		if err := removeFile(seg.path); err != nil {
+			return fmt.Errorf("delete shipped audit segment: %w", err)
+		}
+		return nil
+	})
+}
+
+// advance sets st to the position after line of seg, or to none for line 0, and
+// runs record, which saves it. Another sender may be working on the same queue:
+// under the queue's lock, and from the state on disk, only the first to get
+// here records a batch.
+func (c *Collector) advance(ctx context.Context, seg spoolSegment, line int, st *collectorState, record func() error) error {
+	return c.spool.withLockContext(ctx, func() error {
+		if saved, err := readCollectorState(c.statePath); err == nil {
+			*st = *saved
+		}
+		if _, err := os.Stat(seg.path); os.IsNotExist(err) {
+			return nil // sent, set aside or evicted meanwhile
+		}
+		if line > 0 && st.Segment == seg.seq && st.LinesSent >= line {
+			return nil
+		}
+		st.Segment, st.LinesSent = seg.seq, line
+		if line == 0 {
+			st.Segment = 0
+		}
+		return record()
+	})
 }
 
 type skippedRecords struct {
 	lifecycle   int
 	harnessTool int
 	credential  int
-	unknown     int
-	malformed   int
 	// quarantined holds harness_tool records dropped since the collector
 	// state was last written, by reason code.
 	quarantined map[string]int
 	// decisionQuarantined holds decision records dropped since the collector
 	// state was last written, by reason code.
 	decisionQuarantined map[string]int
+	// unsent holds the current batch's records to keep on disk.
+	unsent []UnsentRecord
 }
 
 func (s *skippedRecords) addQuarantined(counts map[string]int) {
@@ -1023,8 +1050,7 @@ func (s *skippedRecords) add(b parsedBatch, lifecycleShipped, harnessToolShipped
 	if !credentialShipped {
 		s.credential += len(b.credential)
 	}
-	s.unknown += b.unknown
-	s.malformed += b.malformed
+	s.unsent = append(s.unsent, b.unsent...)
 }
 
 func (s skippedRecords) log(logger *slog.Logger, path string) {
@@ -1036,12 +1062,6 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 	if s.credential > 0 {
 		logger.Warn("audit collector skipped credential records; no credential flush route is configured or the catalog has none", "path", path, "records", s.credential)
-	}
-	if s.unknown > 0 {
-		logger.Warn("audit collector skipped records with an unknown event_class", "path", path, "records", s.unknown)
-	}
-	if s.malformed > 0 {
-		logger.Warn("audit collector skipped malformed records", "path", path, "records", s.malformed)
 	}
 }
 
@@ -1086,12 +1106,13 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 			return len(b.decisions), err
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
+		skipped.unsent = append(skipped.unsent, res.Unsent...)
 		c.trace.adopt(res.Canonical)
 	}
 	credentialShipped := c.CredentialClient != nil
 	if len(b.credential) > 0 && c.CredentialClient != nil {
 		payload, _ := json.Marshal(map[string][]json.RawMessage{"records": b.credential})
-		n, err := c.CredentialClient.FlushCredential(ctx, b.credential)
+		res, err := c.CredentialClient.FlushCredential(ctx, b.credential)
 		switch {
 		case errors.Is(err, ErrCredentialRouteUnavailable):
 			// An older catalog without the route: drop the records as when
@@ -1100,7 +1121,8 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		case err != nil:
 			return len(b.decisions), err
 		default:
-			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", n, "payload_bytes", len(payload))
+			c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassCredential, "events_sent", len(b.credential), "records_stored", res.Stored, "payload_bytes", len(payload))
+			skipped.unsent = append(skipped.unsent, res.Unsent...)
 		}
 	}
 	skipped.add(b, c.LifecycleClient != nil, c.HarnessToolClient != nil || c.HarnessAuditClient != nil, credentialShipped)
@@ -1250,8 +1272,8 @@ type parsedBatch struct {
 	lifecycle   []json.RawMessage
 	harnessTool []json.RawMessage
 	credential  []json.RawMessage
-	unknown     int
-	malformed   int
+	// unsent holds the lines that this release cannot send.
+	unsent []UnsentRecord
 
 	// decisionKS is each decision's raw ks_ session (spool session_id),
 	// parallel to decisions. It is read only to resolve the trace session and
@@ -1273,7 +1295,7 @@ func parseBatch(lines []string) parsedBatch {
 	for _, l := range lines {
 		raw := []byte(l)
 		if len(raw) == 0 || raw[0] != '{' {
-			out.malformed++
+			out.unsent = append(out.unsent, unparsed(raw))
 			continue
 		}
 		var probe struct {
@@ -1281,7 +1303,7 @@ func parseBatch(lines []string) parsedBatch {
 			SessionID  string  `json:"session_id"`
 		}
 		if err := json.Unmarshal(raw, &probe); err != nil {
-			out.malformed++
+			out.unsent = append(out.unsent, unparsed(raw))
 			continue
 		}
 		class := EventClassDecision
@@ -1292,7 +1314,7 @@ func parseBatch(lines []string) parsedBatch {
 		case EventClassDecision:
 			e, ok := ParseAuditLine(l)
 			if !ok {
-				out.malformed++
+				out.unsent = append(out.unsent, unparsed(raw))
 				continue
 			}
 			out.order = append(out.order, batchRef{i: len(out.decisions)})
@@ -1306,7 +1328,7 @@ func parseBatch(lines []string) parsedBatch {
 		case EventClassCredential:
 			out.credential = append(out.credential, json.RawMessage(raw))
 		default:
-			out.unknown++
+			out.unsent = append(out.unsent, UnsentRecord{Reason: unsentUnknownClass, Record: raw})
 		}
 	}
 	return out
@@ -1338,20 +1360,31 @@ func WithTraceStamping(s *TraceStamper) CollectorOption {
 	return func(c *Collector) { c.EnableTraceStamping(s) }
 }
 
+// collectorRequestTimeout bounds one request of a collector inside a
+// long-lived process.
+const collectorRequestTimeout = 5 * time.Second
+
 func StartCollector(ctx context.Context, cfg CollectorConfig, auditPath string, pollInterval, finalFlushTimeout time.Duration, opts ...CollectorOption) (stop func()) {
 	if auditPath == "" {
 		return func() {}
 	}
-	audit := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, finalFlushTimeout), 100)
-	audit.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, finalFlushTimeout)
-	audit.CredentialClient = NewCredentialFlushClientFromConfig(cfg, finalFlushTimeout)
-	for _, opt := range opts {
-		opt(audit)
+	build := func(requestTimeout time.Duration) *Collector {
+		c := NewCollector(auditPath, NewABACFlushClientFromConfig(cfg, requestTimeout), 100)
+		c.LifecycleClient = NewLifecycleFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessToolClient = NewHarnessToolFlushClientFromConfig(cfg, requestTimeout)
+		c.HarnessAuditClient = NewHarnessAuditFlushClientFromConfig(cfg, requestTimeout)
+		c.CredentialClient = NewCredentialFlushClientFromConfig(cfg, requestTimeout)
+		for _, opt := range opts {
+			opt(c)
+		}
+		return c
 	}
+	audit := build(collectorRequestTimeout)
+	// At the end one slow answer may take all the time that is left.
+	final := build(max(collectorRequestTimeout, finalFlushTimeout))
 	return collector.Service{
 		Flusher:           audit,
+		Final:             final.SendAll,
 		Path:              auditPath,
 		PollInterval:      pollInterval,
 		FinalFlushTimeout: finalFlushTimeout,

@@ -219,7 +219,8 @@ is not recorded. The spool is bounded:
   sealed into `<path>.<seq>` segments at a tenth of the cap.
 - **Overwrite oldest unsent.** When a decision would cross the cap, the oldest
   segments are deleted, sent or not, so the newest records are kept. The loss
-  is counted in `<path>.meta` and the collector logs a warning for it.
+  is counted in `<path>.meta` before they are deleted, and the collector logs a
+  warning for it. After a crash the count can be too high, never too low.
 - **Decisions reserved.** Decision and lifecycle records share the file,
   distinguished by `event_class` (absent means decision). A lifecycle record
   is refused and counted once the spool would reach 90% of the cap, so it can
@@ -230,7 +231,7 @@ is not recorded. The spool is bounded:
 Writers, rotation, eviction, and the collector's sealing of the active file
 are serialized by an `flock` on `<path>.lock`. The collector records its
 position as `{segment, lines_sent}` in `<path>.state`, deletes a segment once
-every line in it is acknowledged, and migrates the older `<path>.offset` line
+every line in it is acknowledged, never sees a segment number twice, and migrates the older `<path>.offset` line
 count on first run. Flushes stay idempotent: the catalog dedupes on `span_id`.
 
 ### One queue, one installation
@@ -353,7 +354,7 @@ The collector sends each `harness_tool` record to two places:
   `harness_kind` (`claude|codex|opencode`, which the catalog maps to
   `claude_code`, `codex`, and `opencode`), `tool`, `skill?`, `phase`,
   `native_decision`, `args_digest`, `resources_touched?`, `digest_key_id?`,
-  `args_ciphertext?`, `recipient_key_ids?`, `harness_session_id?`,
+  `args_ciphertext?`, `recipient_key_ids?`, `args_status?`, `harness_session_id?`,
   `tool_use_id?`, and `observed_at`. Shell events may include
   `shell:<executable>` and a home-relative `cwd:~/...`; the raw command and
   absolute home path are never forwarded. The catalog recomputes policy
@@ -361,8 +362,15 @@ The collector sends each `harness_tool` record to two places:
   policy is explanatory attribution, not proof of the exact Claude-native
   rule applied at event time. Raw tool input is never sent.
   `args_ciphertext` is passed through unchanged; Kei cannot decrypt it.
-  Batches hold at most 100 records. A record that is missing a required
-  contract field is dropped rather than left to block the spool.
+  Names and IDs that the catalog cannot store (a tool over 255 characters,
+  a session ID over 650, or a NUL character) keep their start and end in
+  `[changed:<hash>]`, with a hash of the original, so shortening does not make
+  two names the same. A name that already ends like that is marked too. See [Incomplete arguments](#incomplete-arguments) for
+  `args_status`.
+  A request holds at most 100 records and 1 MiB, the catalog's limits, so a
+  large batch goes out in several requests. A record the catalog does not take
+  as it is does not hold up the others; see
+  [Records that cannot be sent](#records-that-cannot-be-sent).
 
 Both routes authenticate with `KEI_RUNTIME_TOKEN` and need
 `KEI_RUNTIME_CONTROL_PLANE_URL`. Delivery is at least once. The collector
@@ -370,6 +378,62 @@ advances its `<path>.state` cursor only after every route has acknowledged a
 batch. A `429` waits for `Retry-After` (capped at 5 minutes); any other error,
 including other 4xx (such as `401`) and 5xx responses, keeps the spool and retries with
 exponential backoff (1 second to 15 minutes, with jitter).
+
+#### Incomplete arguments
+
+A hook reads its input as a stream and skips the tool's result. A call whose
+arguments cannot be recorded in full still gets a record, without
+`args_ciphertext` and with `args_status`:
+
+| `args_status` | What happened |
+|---|---|
+| `input_unreadable` | The input ended early, is not valid JSON, or was not complete after 1.5 seconds, also when the harness stops writing without closing it. The digest covers the bytes that were read, and the tool is `unknown` if its name could not be read |
+| `input_too_large` | The arguments are over 4 MiB. The digest covers their raw bytes |
+| `ciphertext_too_large` | The arguments were read and digested as usual, but their ciphertext does not fit in a request |
+
+The field is sent only while the catalog advertises `args_status_v1`; otherwise
+the record goes without it. If a catalog that advertises
+the field answers a request that has it with `400`, the request is sent once more
+without it, and a warning gives the number of records. A second `400` is handled
+like any other.
+
+#### Records that cannot be sent
+
+This applies to `harness_tool` records on their way to `audit:flush`, and to the
+`credential` records of `kei-proxy run`. Requests stay within the catalog's
+limits. A `413` answer, for example from a proxy with a lower limit, splits the
+batch until the large record stands alone. A record that cannot be sent as it is
+is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
+`catalog_error` and the `record`:
+
+| `reason` | What happened |
+|---|---|
+| `ciphertext_not_sent` | The ciphertext is not base64, or over the limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
+| `too_large` | The record is too large even without ciphertext. It was not sent |
+| `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
+| `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
+| `unreadable` | The line is not JSON, for example because the disk was full while it was written. It was not sent, and `record` holds its text |
+| `unknown_class` | This release does not know the record's `event_class`: a newer kei-proxy wrote it, for example before a rollback. It was not sent |
+
+Lines that are `unreadable`, or JSON but no audit record (`malformed`), are kept
+here whatever their class. A line that was cut short never damages the record
+after it. Up to 0.22, kei-proxy only logs the number of `unknown_class` records
+and does not keep them. When several processes share a queue, upgrade the one
+that sends it first.
+
+A `400` or `422` for a whole request never counts against a record: the catalog
+gives the same answer for one bad record and for a request it cannot read at
+all, for example after a catalog rollback. The queue keeps its position, logs
+the answer, and is retried with backoff. So a record that the catalog refuses for
+a reason the runtime does not check holds the queue until the catalog takes it.
+
+`unsent` in `<path>.state` counts the kept records by reason. Each batch that
+adds some logs a warning with the file's path and size. The file is readable by
+its owner only and leaves out the session token. It is not sent again by itself,
+does not count towards `KEI_PROXY_AUDIT_MAX_BYTES`, and is never deleted
+automatically: move it away or delete it when you no longer need it. If the file
+cannot be written, the queue waits. After a crash a record can be in the file twice, and a line cut
+short by the crash can stay in it.
 
 There are two ways to run the collector, for example from the local heartbeat
 service. Both use the same spool default as the hook:
@@ -382,7 +446,104 @@ service. Both use the same spool default as the hook:
   overrides the spool.
 
 Run one collector per spool. Don't run a standalone collector next to a
-`serve` daemon that already ships the same spool.
+`serve` daemon that already ships the same spool, except with `--drain`.
+
+#### Before a machine or container goes away
+
+Records that were not sent are lost with the disk they are on. Two settings help
+when that disk is not kept:
+
+**`KEI_AUDIT_FINAL_FLUSH_TIMEOUT`** is how long `serve` and `runtime heartbeat`
+try to send the queue when they are stopped: a Go duration, `5s` by default, at
+most `5m`. They stop as soon as the queue is empty. After an error they try again
+until the limit, and one slow answer may take all of it. A value that is not
+valid logs `runtime_final_flush_timeout_invalid`. The process must be allowed to
+run that long. Set the stop grace period at least five seconds higher:
+
+| Started by | Grace period, and its default |
+|---|---|
+| Docker | `docker run --stop-timeout`, 10 seconds |
+| Kubernetes | `terminationGracePeriodSeconds`, 30 seconds, `preStop` included |
+| Amazon ECS | `stopTimeout`, 30 seconds |
+| systemd | `TimeoutStopSec`, usually 90 seconds |
+| launchd | `ExitTimeOut`, 20 seconds |
+
+**`kei-proxy collector --drain`** sends every queue until it is empty and prints
+what is left. The queues are the one in `KEI_PROXY_AUDIT` and the one in the
+state directory, or only the one named with `--jsonl`. It gives up after
+`--drain-timeout` (`20s` by default) and tries again after errors until then. Run
+it with the same environment as `serve`, while `serve` runs or after it stopped:
+
+```console
+$ kei-proxy collector --drain
+/var/lib/kei-proxy/audit/harness-tool.jsonl: 14 records left
+  12 not sent: time limit of 20s: ... connection refused
+  2 set aside in this run: too_large
+  1 set aside earlier: malformed
+```
+
+| Line | Meaning |
+|---|---|
+| `not sent` | Still in the queue. The control plane may have some of them, if its answer was lost; a repeat is ignored |
+| `set aside in this run`, `set aside earlier` | In `.unsent`, with the [reason](#records-that-cannot-be-sent), or in the queue of [another installation](#one-queue-one-installation). No run sends them |
+| `sent without their ciphertext` | These arrived. The full records are in `.unsent` |
+| `number of records left unknown` | The queue was not found or cannot be read. Check the path, the volume and the user |
+| `no queue here yet` | The directory is there, but nothing was ever recorded in it. If you expected records, check the path |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Everything is sent |
+| `1` | This run left records or set some aside, or the number is unknown. Also a wrong flag or setting |
+| `3` | This run sent everything, but records set aside earlier are still there |
+
+These codes are for `collector --drain` only. `runtime heartbeat` has its own,
+where `3` means a revoked credential. In a script:
+
+```sh
+kei-proxy collector --drain
+case $? in
+  0) echo "everything is sent" ;;
+  3) echo "everything is sent; look at the records set aside earlier" ;;
+  *) echo "records are left: keep the state directory" >&2; exit 1 ;;
+esac
+```
+
+A state directory without a queue is an instance that recorded nothing yet: the
+exit code is `0`. For a state directory that does not exist it is `1`.
+
+`--drain` deletes nothing that was not sent. If it is stopped or killed, run it
+again: it goes on where it was.
+
+For a container, use both. In Kubernetes:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45 # preStop 20 + final flush 15 + margin
+  containers:
+    - name: kei-proxy
+      env:
+        - name: KEI_AUDIT_FINAL_FLUSH_TIMEOUT
+          value: 15s
+      lifecycle:
+        preStop:
+          exec:
+            command: ["/app/kei-proxy", "collector", "--drain"]
+```
+
+Kubernetes stops the container even if `preStop` fails, and shows its output only
+in an event. To be sure that nothing is left, keep the state directory on a
+volume and check the exit code after the container stopped:
+
+```sh
+docker run -d --name kei-proxy --stop-timeout 20 -e KEI_AUDIT_FINAL_FLUSH_TIMEOUT=15s \
+  -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
+docker stop kei-proxy
+docker run --rm -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime collector --drain
+```
+
+While `serve` runs, `--drain` reads the session map but does not write it. A
+session that is not in the map yet can get a new trace session ID, until the
+control plane's next answer gives both processes the same one.
 
 ## Model profiles and HTTP endpoints
 
@@ -473,8 +634,10 @@ companion container.
 when set, otherwise the harness-tool spool at
 `$KEI_RUNTIME_STATE_DIR/audit/harness-tool.jsonl` (see
 [Harness tool audit](#harness-tool-audit)). It flushes every minute while
-running and makes one five-second bounded flush attempt during graceful
-shutdown. Failed records remain in the spool for the next start.
+running and tries for up to five seconds more during graceful shutdown.
+Failed records remain in the spool for the next start. To change the limit, or to
+send everything before a container goes away, see
+[Before a machine or container goes away](#before-a-machine-or-container-goes-away).
 The health endpoint only confirms that the listener is running. Readiness is
 `503` until both `KEI_RUNTIME_TOKEN` and `KEI_RUNTIME_CONTROL_PLANE_URL` are
 configured; after provisioning, verify with:

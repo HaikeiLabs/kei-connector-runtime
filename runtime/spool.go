@@ -3,10 +3,12 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,6 +68,7 @@ func NewAuditSpool(path string, maxBytes int64) *AuditSpool {
 	if maxBytes <= 0 {
 		maxBytes = defaultAuditMaxBytes
 	}
+	maxBytes = min(maxBytes, math.MaxInt64/100) // room for the percentage below
 	return &AuditSpool{path: path, maxBytes: maxBytes, dirMode: 0o755, fileMode: 0o644}
 }
 
@@ -93,22 +96,46 @@ func (s *AuditSpool) segmentPath(seq uint64) string {
 }
 
 func (s *AuditSpool) withLock(fn func() error) error {
+	return s.withLockContext(context.Background(), fn)
+}
+
+// errSpoolLockHeld means that ctx ended while another process held the lock.
+var errSpoolLockHeld = errors.New("the queue's lock is held by another process")
+
+// withLockContext runs fn under the queue's lock. It waits for the lock until
+// ctx ends, and takes a free lock even after that.
+func (s *AuditSpool) withLockContext(ctx context.Context, fn func() error) error {
 	f, err := os.OpenFile(s.lockPath(), os.O_CREATE|os.O_RDONLY, s.fileMode)
 	if err != nil {
 		return fmt.Errorf("open spool lock: %w", err)
 	}
-	defer func() { _ = f.Close() }()
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
+	err = flock(f, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		locked := make(chan error, 1)
+		go func() { locked <- flock(f, syscall.LOCK_EX) }()
+		select {
+		case err = <-locked:
+		case <-ctx.Done():
+			// The wait cannot be cancelled. Closing the file gives the lock
+			// back as soon as the wait gets it.
+			go func() { <-locked; _ = f.Close() }()
+			return fmt.Errorf("%w: %w", errSpoolLockHeld, ctx.Err())
 		}
 	}
+	defer func() { _ = f.Close() }()
 	if err != nil {
 		return fmt.Errorf("lock spool: %w", err)
 	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = flock(f, syscall.LOCK_UN) }()
 	return fn()
+}
+
+func flock(f *os.File, how int) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), how); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 func (s *AuditSpool) Append(class string, record []byte) error {
@@ -117,11 +144,11 @@ func (s *AuditSpool) Append(class string, record []byte) error {
 	}
 	switch class {
 	case EventClassDecision:
-	case EventClassLifecycle:
-		if got := recordEventClass(record); got != EventClassLifecycle {
-			return fmt.Errorf("audit spool: lifecycle record has event_class %q", got)
+	case EventClassLifecycle, EventClassHarnessTool, EventClassCredential:
+		// Without its class the record would be read back as a decision.
+		if got := recordEventClass(record); got != class {
+			return fmt.Errorf("audit spool: %s record has event_class %q", class, got)
 		}
-	case EventClassHarnessTool, EventClassCredential:
 	default:
 		return fmt.Errorf("audit spool: unknown event class %q", class)
 	}
@@ -142,7 +169,7 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 	if err != nil {
 		return err
 	}
-	activeSize, err := fileSize(s.path)
+	activeSize, err := s.endCutLine()
 	if err != nil {
 		return err
 	}
@@ -174,26 +201,32 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 		return errRecordTooLarge
 	}
 
-	changed := false
-	if activeSize > 0 && activeSize+n > s.segmentBytes() {
-		seg, err := s.rotateLocked(&meta, segs, activeSize)
-		if err != nil {
-			return err
-		}
-		segs = append(segs, seg)
-		changed = true
+	rotate := activeSize > 0 && activeSize+n > s.segmentBytes()
+	if rotate {
+		segs = append(segs, spoolSegment{seq: s.takeSeq(&meta, segs), path: s.path, size: activeSize})
 	}
-	for total+n > s.maxBytes && len(segs) > 0 {
-		s.evictLocked(&meta, segs[0])
-		total -= segs[0].size
-		segs = segs[1:]
-		changed = true
+	evict := 0
+	for ; total+n > s.maxBytes && evict < len(segs); evict++ {
+		s.countEvicted(&meta, segs[evict])
+		total -= segs[evict].size
 	}
-	if changed {
-		if err := syncDir(filepath.Dir(s.path)); err != nil {
-			return err
-		}
+	if rotate || evict > 0 {
+		// The count and the number first: a crash after this counts a segment
+		// twice or skips a number, and never leaves a loss out or uses a number
+		// again.
 		if err := s.writeMeta(meta); err != nil {
+			return err
+		}
+		if rotate {
+			sealed := &segs[len(segs)-1]
+			if sealed.path, err = s.sealAs(sealed.seq); err != nil {
+				return err
+			}
+		}
+		for _, seg := range segs[:evict] {
+			_ = os.Remove(seg.path)
+		}
+		if err := syncDir(filepath.Dir(s.path)); err != nil {
 			return err
 		}
 	}
@@ -209,32 +242,66 @@ func (s *AuditSpool) appendLocked(class string, line []byte) error {
 	return f.Sync()
 }
 
-func (s *AuditSpool) rotateLocked(meta *spoolMeta, segs []spoolSegment, activeSize int64) (spoolSegment, error) {
-	seq := meta.NextSeq
-	if seq == 0 {
-		seq = 1
+// endCutLine returns the size of the active file. A write that stopped part way,
+// for example on a full disk, left a last line without its newline: endCutLine
+// ends it, so that the next record gets a line of its own. The collector reports
+// the line if the record on it is not whole.
+func (s *AuditSpool) endCutLine() (int64, error) {
+	size, err := fileSize(s.path)
+	if err != nil || size == 0 {
+		return 0, err
 	}
-	if n := len(segs); n > 0 && segs[n-1].seq >= seq {
-		seq = segs[n-1].seq + 1
+	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_RDWR, 0)
+	if err != nil {
+		return 0, err
 	}
-	seg := spoolSegment{seq: seq, path: s.segmentPath(seq), size: activeSize}
-	if err := os.Rename(s.path, seg.path); err != nil {
-		return spoolSegment{}, fmt.Errorf("rotate audit spool: %w", err)
+	defer func() { _ = f.Close() }()
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, size-1); err != nil {
+		return 0, err
 	}
-	meta.NextSeq = seq + 1
-	return seg, nil
+	if last[0] == '\n' {
+		return size, nil
+	}
+	if _, err := f.Write([]byte{'\n'}); err != nil {
+		return 0, err
+	}
+	return size + 1, f.Sync()
 }
 
-func (s *AuditSpool) evictLocked(meta *spoolMeta, seg spoolSegment) {
+// takeSeq returns the number of the next segment and marks it used in meta,
+// which the caller saves before it calls sealAs. The number is above every
+// segment and above the collector's position, also when .meta is behind, so
+// that position never matches a later segment.
+func (s *AuditSpool) takeSeq(meta *spoolMeta, segs []spoolSegment) uint64 {
+	seq := max(meta.NextSeq, 1)
+	if n := len(segs); n > 0 {
+		seq = max(seq, segs[n-1].seq+1)
+	}
+	if st, err := readCollectorState(s.collectorPath()); err == nil {
+		seq = max(seq, st.Segment+1)
+	}
+	meta.NextSeq = seq + 1
+	return seq
+}
+
+// sealAs turns the active file into segment seq and returns its path.
+func (s *AuditSpool) sealAs(seq uint64) (string, error) {
+	path := s.segmentPath(seq)
+	if err := os.Rename(s.path, path); err != nil {
+		return "", fmt.Errorf("rotate audit spool: %w", err)
+	}
+	return path, nil
+}
+
+// countEvicted adds the unsent records of seg to the loss in meta.
+func (s *AuditSpool) countEvicted(meta *spoolMeta, seg spoolSegment) {
 	lines, _ := countSpoolLines(seg.path)
 	if st, err := readCollectorState(s.collectorPath()); err == nil && st.Segment == seg.seq {
 		lines -= int64(st.LinesSent)
 		if lines < 0 {
 			lines = 0
 		}
-	}
-	if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
-		return
 	}
 	meta.Loss.EvictedSegments++
 	meta.Loss.EvictedRecords += lines
@@ -245,7 +312,7 @@ func (s *AuditSpool) sealActiveLocked(meta *spoolMeta, floorSeq uint64) (uint64,
 	if meta.NextSeq < floorSeq {
 		meta.NextSeq = floorSeq
 	}
-	activeSize, err := fileSize(s.path)
+	activeSize, err := s.endCutLine()
 	if err != nil || activeSize == 0 {
 		return 0, err
 	}
@@ -253,14 +320,14 @@ func (s *AuditSpool) sealActiveLocked(meta *spoolMeta, floorSeq uint64) (uint64,
 	if err != nil {
 		return 0, err
 	}
-	seg, err := s.rotateLocked(meta, segs, activeSize)
-	if err != nil {
+	seq := s.takeSeq(meta, segs)
+	if err := s.writeMeta(*meta); err != nil {
 		return 0, err
 	}
-	if err := syncDir(filepath.Dir(s.path)); err != nil {
+	if _, err := s.sealAs(seq); err != nil {
 		return 0, err
 	}
-	return seg.seq, s.writeMeta(*meta)
+	return seq, syncDir(filepath.Dir(s.path))
 }
 
 func (s *AuditSpool) segments() ([]spoolSegment, error) {

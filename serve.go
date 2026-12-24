@@ -38,7 +38,7 @@ import (
 
 const (
 	defaultListenAddr     = "127.0.0.1:8085"
-	shutdownFlushTimeout  = 5 * time.Second
+	shutdownTimeout       = 5 * time.Second // for open HTTP requests
 	collectorPollInterval = time.Minute
 )
 
@@ -171,13 +171,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		}()
 	}
 	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
-	queueOwner := newQueueOwner(ctx, cfg, auditPath) // before the first policy sync
+	// Before the first policy sync. Its answer can come before the refresher's.
+	queueOwner := newQueueOwner(cfg, auditPath, func(id *RuntimeIdentity) { features.Set(id.ContractFeatures) })
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
-		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownFlushTimeout)
+		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownTimeout)
 	})
 	children.Go("unix listener", func(ctx context.Context) error {
-		return keiruntime.ServeHTTP(ctx, newServer(socketHandler), unixListener, shutdownFlushTimeout)
+		return keiruntime.ServeHTTP(ctx, newServer(socketHandler), unixListener, shutdownTimeout)
 	})
 	children.Go("session sweeper", func(ctx context.Context) error {
 		local.SweepSessions(ctx)
@@ -191,6 +192,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 				if err != nil {
 					return nil, err
 				}
+				features.Set(id.ContractFeatures) // before Confirm lets the queue go
 				queueOwner.Confirm(id.ID)
 				return identityFromRoot(id), nil
 			},
@@ -228,13 +230,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 				_ = keiruntime.AppendLifecycleEvent(cfg.PolicyAuditPath(), cfg.PolicyAuditMaxBytes(), event)
 			}),
 			keiruntime.WithHarnessResync(keiruntime.NewHarnessResync(cfg, os.Getenv)),
+			keiruntime.WithFirstPartyLifecycle(firstPartyDiagnostics),
 		)
 	})
 	if cfg.IsRuntime() {
 		children.GoService(auditCrypto.KeepFresh)
 	}
 	children.GoService(func(ctx context.Context) func() {
-		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, shutdownFlushTimeout, keiruntime.WithQueueOwner(queueOwner),
+		return keiruntime.StartCollector(ctx, cfg, auditPath, collectorPollInterval, cfg.finalFlushTimeout(), keiruntime.WithQueueOwner(queueOwner),
 			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features, keiruntime.WithInstallationSource(func() string {
 				// A spawned harness joins its parent only when the parent ran
 				// on this installation (eng spec spawned-harness-subagent §6).
@@ -242,13 +245,13 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 					return id.ID
 				}
 				return ""
-			}))))
+			}))), keiruntime.WithCatalogFeatures(&features))
 	})
 	if sessions != nil {
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics))
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -263,7 +266,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures) func(context.Context) error {
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -293,6 +296,7 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 			}
 			return currentPolicyBundleHealth(cfg, &RuntimeIdentity{ID: id.ID, OrgID: id.OrgID, WorkspaceID: id.WorkspaceID})
 		}
+		loop.FirstPartyLifecycle = firstPartyLifecycle
 		slog.Info("runtime_heartbeat_started", "interval", interval.String(), "run_id", runID)
 		if err := loop.Run(ctx, true); err != nil {
 			if IsRuntimeRevocation(err) {

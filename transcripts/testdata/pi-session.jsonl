@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"pi-session-1","timestamp":"2026-12-23T10:00:00.000Z","cwd":"/work/project"}
+{"type":"message","id":"entry-user-1","parentId":null,"timestamp":"2026-12-23T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Summarize the changes."}]}}
+{"type":"message","id":"entry-assistant-1","parentId":"entry-user-1","timestamp":"2026-12-23T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"I will inspect the changes."},{"type":"toolCall","id":"tool-call-1","name":"read_file","arguments":{"path":"README.md"}}]}}
+{"type":"message","id":"entry-tool-result-1","parentId":"entry-assistant-1","timestamp":"2026-12-23T10:00:03.000Z","message":{"role":"toolResult","toolCallId":"tool-call-1","toolName":"read_file","content":[{"type":"text","text":"# Project README\nProject overview and setup instructions."}],"isError":false}}

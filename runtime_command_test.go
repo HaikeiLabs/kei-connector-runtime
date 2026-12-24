@@ -40,6 +40,9 @@ func (c *recordingRuntimeClient) RegisterCredentialSyncKey(context.Context, stri
 	c.registerCalls++
 	return nil
 }
+func (c *recordingRuntimeClient) RegisterTranscriptSigningKey(context.Context, string, string) (string, error) {
+	return "signing-key-1", nil
+}
 func (c *recordingRuntimeClient) StartIdentityClaim(context.Context, string, IdentityClaimStartRequest) (*IdentityClaimStartResponse, error) {
 	return nil, nil
 }
