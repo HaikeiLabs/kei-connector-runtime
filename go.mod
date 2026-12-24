@@ -9,6 +9,8 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets v1.5.1
 	github.com/HaikeiLabs/kei-connector-contracts v0.24.0
+	github.com/HaikeiLabs/kei-connector-runtime/seal v0.0.0
+	github.com/HaikeiLabs/kei-connector-runtime/transcripts v0.0.0
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.52.1
@@ -28,6 +30,10 @@ require (
 	google.golang.org/protobuf v1.36.12
 	pgregory.net/rapid v1.2.0
 )
+
+replace github.com/HaikeiLabs/kei-connector-runtime/seal => ./seal
+
+replace github.com/HaikeiLabs/kei-connector-runtime/transcripts => ./transcripts
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
@@ -60,6 +66,7 @@ require (
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.25 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
