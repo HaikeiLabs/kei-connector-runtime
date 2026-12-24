@@ -96,6 +96,11 @@ type DecisionEvent struct {
 	// session (sessionid.KSRef), never the raw token.
 	Trace      *traceref.TraceRef `json:"trace,omitempty"`
 	SessionRef string             `json:"session_ref,omitempty"`
+	// SpawnedBy names the SDK run that launched this harness (eng spec
+	// spawned-harness-subagent §3), spooled beside caller. Spool-only: the
+	// collector reads it to stamp the record into the parent's trace session
+	// and never forwards it as itself.
+	SpawnedBy *spoolSpawnedBy `json:"spawned_by,omitempty"`
 	// Outcome, ErrorCategory, ErrorCode and DurationMs (ADR-054 I3) are set
 	// by the collector at flush time and sent only to a catalog that
 	// advertises outcome_v1; the collector clears them otherwise. A socket

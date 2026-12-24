@@ -25,6 +25,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/denyhint"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
@@ -78,11 +79,46 @@ type socketAuthorizeRequest struct {
 	// Trace is the SDK's agent run for the audit trail (ADR-054 I8). It is
 	// never a policy input.
 	Trace *socketTrace `json:"trace,omitempty"`
+	// SpawnedBy names the SDK run that launched this harness (eng spec
+	// spawned-harness-subagent §3), beside caller. It is audit metadata for
+	// the collector, never a policy input; the harness retries without it on
+	// HTTP 400.
+	SpawnedBy *spoolSpawnedBy `json:"spawned_by,omitempty"`
 }
 
 type socketAuthorizeConnector struct {
 	ConnectorID string `json:"connector_id"`
 	Capability  string `json:"capability"`
+}
+
+// validate checks a spawned_by against its request (eng spec
+// spawned-harness-subagent §3, §7): all three IDs present and well formed,
+// beside a caller that names its harness and session ref, and never together
+// with the SDK's own trace. A nil spawned_by is valid: it is optional.
+// Errors name the field, never its value.
+func (b *spoolSpawnedBy) validate(caller *authorizerequest.Caller, trace *socketTrace) error {
+	if b == nil {
+		return nil
+	}
+	if trace != nil {
+		return errors.New("spawned_by cannot be combined with trace")
+	}
+	if caller == nil || caller.Harness == nil || *caller.Harness == "" || caller.SessionRef == nil || *caller.SessionRef == "" {
+		return errors.New("spawned_by needs caller harness and session_ref")
+	}
+	if b.InstallationID == "" || b.TraceSessionID == "" || b.AgentRunID == "" {
+		return errors.New("spawned_by needs installation_id, trace_session_id, and agent_run_id")
+	}
+	if installation, err := uuid.Parse(b.InstallationID); err != nil || installation.String() != b.InstallationID {
+		return errors.New("spawned_by installation_id must be a canonical lowercase UUID")
+	}
+	if _, err := traceref.ParseID(b.TraceSessionID); err != nil {
+		return errors.New("spawned_by trace_session_id must be a lowercase UUIDv7")
+	}
+	if _, err := traceref.ParseID(b.AgentRunID); err != nil {
+		return errors.New("spawned_by agent_run_id must be a lowercase UUIDv7")
+	}
+	return nil
 }
 
 type socketAuthorizeResponse struct {
@@ -204,6 +240,11 @@ type socketDecisionEvent struct {
 	// Trace is the SDK's run, spooled for the collector, which adds the trace
 	// session or, for a catalog without trace_ref_v1, removes it.
 	Trace *socketTrace `json:"trace,omitempty"`
+	// SpawnedBy names the SDK run that launched the harness (eng spec
+	// spawned-harness-subagent §3), spooled for the collector, which stamps
+	// the record into the parent's trace session and never forwards it as
+	// itself.
+	SpawnedBy *spoolSpawnedBy `json:"spawned_by,omitempty"`
 }
 
 // ArgsEncrypter encrypts canonical args JSON to the organization's audit keys.
@@ -272,6 +313,15 @@ type LocalPDP struct {
 	// exportable is the KEI_EXPORTABLE_SERVICE_PRINCIPALS allow-list for
 	// POST /v1/session:subjectToken; empty refuses every request.
 	exportable exportablePrincipals
+	// catalogFeatures is the catalog's advertised contract features (see
+	// CatalogFeatures). The socket sends nothing a catalog would reject.
+	catalogFeatures FeatureSource
+}
+
+// SetCatalogFeatures points the socket at the catalog's advertised contract
+// features. A nil source advertises nothing.
+func (l *LocalPDP) SetCatalogFeatures(fs FeatureSource) {
+	l.catalogFeatures = fs
 }
 
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
@@ -1286,21 +1336,40 @@ type socketSessionResponse struct {
 	Status             string `json:"status,omitempty"`
 	IdleTTLSeconds     int64  `json:"idle_ttl_seconds,omitempty"`
 	CredentialStatus   string `json:"credential_status,omitempty"`
+	// Trace is the session's trace position (eng spec spawned-harness-subagent
+	// §4): this installation and the trace session the daemon's session map
+	// holds for the caller's ks_ token, minted the first time the session
+	// asks. An SDK reads it just before it spawns a harness and passes both
+	// values to the child's environment. It is audit metadata, never a policy
+	// input, and stays out when the catalog does not accept spawned runs.
+	Trace *socketSessionTrace `json:"trace,omitempty"`
 	// Features names what this runtime's socket accepts beyond the base
 	// request schemas. Socket requests are decoded strictly, so an SDK sends
 	// an optional field only when its feature is listed here.
 	Features []string `json:"features"`
 }
 
+// socketSessionTrace is the trace position GET /v1/session returns for a
+// session an SDK may spawn a harness from.
+type socketSessionTrace struct {
+	InstallationID string `json:"installation_id"`
+	TraceSessionID string `json:"trace_session_id"`
+}
+
 // sessionFeatureTraceV1: POST /v1/authorize and /v1/credentials:release
 // accept the optional trace object (socketTrace).
 const sessionFeatureTraceV1 = "trace_v1"
+
+// sessionFeatureSpawnedByV1: POST /v1/authorize and /v1/credentials:release
+// accept the optional spawned_by object that ties a spawned harness's
+// records to the parent trace session.
+const sessionFeatureSpawnedByV1 = "spawned_by_v1"
 
 // newSessionResponse is the part every response with a session object shares.
 func (l *LocalPDP) newSessionResponse(id, agentID string) socketSessionResponse {
 	return socketSessionResponse{
 		Schema: sessionSchemaV2, SessionID: id, AgentID: agentID, IdleTTLSeconds: l.idleTTLSeconds(),
-		Features: []string{sessionFeatureTraceV1},
+		Features: []string{sessionFeatureTraceV1, sessionFeatureSpawnedByV1},
 	}
 }
 
@@ -1322,9 +1391,43 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		resp.UserID = subject.UserID
 		resp.Status = string(subject.Status)
 	}
+	if tr, ok := l.sessionTrace(id); ok {
+		resp.Trace = tr
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// sessionTrace resolves the session's trace position for GET /v1/session
+// (eng spec spawned-harness-subagent §4). ok is false — the object stays out
+// — when the catalog does not advertise spawned_runs_v1, there is no session
+// map to resolve with, this installation is not known yet, or the session is
+// the pinned owner session every tokenless caller shares. Resolve mints the
+// trace session the first time the session asks, the way the collector would
+// at its first stamped record; the ks key never moves.
+func (l *LocalPDP) sessionTrace(id string) (*socketSessionTrace, bool) {
+	if l.firstPartyTrace == nil || l.catalogFeatures == nil || !l.catalogFeatures.Has(FeatureSpawnedRunsV1) {
+		return nil, false
+	}
+	l.ownerMu.RLock()
+	owner := l.tokenlessOwnerSession && id == l.ownerID
+	l.ownerMu.RUnlock()
+	if owner {
+		return nil, false
+	}
+	installation := ""
+	if idn := l.identity.Load(); idn != nil {
+		installation = idn.ID
+	}
+	if installation == "" {
+		return nil, false
+	}
+	sess, err := l.firstPartyTrace.Resolve(sessionid.Request{KSToken: id})
+	if err != nil {
+		return nil, false
+	}
+	return &socketSessionTrace{InstallationID: installation, TraceSessionID: sess.TraceSessionID.String()}, true
 }
 
 type socketPolicyBundleStatus struct {
@@ -1376,6 +1479,10 @@ func (l *LocalPDP) handleAuthorize(w http.ResponseWriter, r *http.Request, inclu
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if err := req.SpawnedBy.validate(req.Caller, req.Trace); err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	sessionID := session.FromRequest(r)
 	d, auditTrustedAgent, unmatched, err := l.decideAuthorize(r.Context(), sessionID, req)
 	if err != nil {
@@ -1418,6 +1525,10 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := req.Trace.validate(); err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := req.SpawnedBy.validate(req.Caller, req.Trace); err != nil {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -1808,6 +1919,9 @@ func (l *LocalPDP) decisionEventJSONWithUnmatched(req socketAuthorizeRequest, se
 		e.CallerHarness, e.CallerOrigin, e.CallerSessionRef = c.Harness, c.Origin, c.SessionRef
 	}
 	e.Trace = req.Trace
+	if req.SpawnedBy != nil {
+		e.SpawnedBy = req.SpawnedBy
+	}
 	if d.PolicyID != "" {
 		e.PolicyID = &d.PolicyID
 	}
