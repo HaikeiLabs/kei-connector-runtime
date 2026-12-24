@@ -68,6 +68,10 @@ type Config struct {
 	// gcp-secret-manager). Empty (default) means no secret store; every
 	// secret call fails closed.
 	SecretsBackend string
+	// SessionBlockAlerts is KEI_SESSION_BLOCK_ALERTS=true (proof of concept,
+	// default off): `kei-proxy serve` tells the control plane when a user's
+	// own connector login is missing or expired.
+	SessionBlockAlerts bool
 }
 
 func envOr(key, fallback string) string {
@@ -244,6 +248,7 @@ func configFromEnv() Config {
 		RuntimeHeartbeatInterval:      runtimeHeartbeatIntervalFromEnv(),
 		ExportableServicePrincipals:   exportableServicePrincipalsFromEnv(),
 		SecretsBackend:                os.Getenv("KEI_SECRETS_BACKEND"),
+		SessionBlockAlerts:            os.Getenv("KEI_SESSION_BLOCK_ALERTS") == "true",
 	}
 }
 

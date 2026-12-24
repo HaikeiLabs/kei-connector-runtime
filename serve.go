@@ -393,6 +393,9 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 	local.SetSessionIdleTTL(cfg.SessionIdleTTL)
 	local.SetTokenlessOwnerSession(cfg.TokenlessOwnerSession)
 	local.SetExportableServicePrincipals(cfg.ExportableServicePrincipals)
+	if cfg.SessionBlockAlerts {
+		local.SetSessionBlockReporter(keiruntime.NewSessionBlockReporter(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken))
+	}
 	if creds != nil {
 		store := connectorSecretStore()
 		secretResolver := invoke.SecretResolver{Locations: keiruntime.NewConnectorCredentialLocationsClient(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken, 10*time.Second), Store: store}
@@ -401,6 +404,7 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 		local.SetCommandRunner(&runcommand.Daemon{
 			Authorize:     local.ConnectorGrant,
 			UseCredential: local.UseCredential,
+			ReportDenial:  local.ReportCredentialDenial,
 			Secrets:       local.ConnectorSecrets(),
 			AppendAudit: func(record []byte) error {
 				emitFunc(record)
