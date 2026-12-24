@@ -7,8 +7,8 @@ import (
 
 	"github.com/google/uuid"
 
-	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 // TestSessionGetReturnsTrace covers eng-spec spawned-harness-subagent §4: an
