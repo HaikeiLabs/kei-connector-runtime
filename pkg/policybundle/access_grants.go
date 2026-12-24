@@ -8,7 +8,7 @@ import (
 )
 
 // The reasons a call the runtime's own rule matching did not cover can end
-// with (ADR-038 §2, HAI-615). They are the shared policy package's reasons,
+// with (live access grants). They are the shared policy package's reasons,
 // carried through unchanged.
 const (
 	// ReasonAccessGrantExpired is the deny reason for a grant that matched
@@ -23,13 +23,13 @@ const (
 )
 
 // v2ToolTarget is the typed target of one registered v2 tool
-// ("tool:<name>"), the target an access grant names (ADR-038 §2).
+// ("tool:<name>"), the target an access grant names.
 func v2ToolTarget(name string) string {
 	return "tool:" + name
 }
 
 // v2GrantDecision decides a call the runtime's own rule matching did not
-// cover against the bundle's access grants (ADR-038 §2, HAI-615). The shared
+// cover against the bundle's access grants. The shared
 // policy package decides: a live grant permits the call, a grant that has
 // ended denies with access_grant_expired, and a bundle whose grants cover
 // nothing denies with no_grant_matched.
@@ -71,7 +71,7 @@ func (v *Verified) v2GrantDecision(target string, subject *SessionSubject, group
 
 // v2GrantOrRule returns the decision for one call: the runtime's own rule
 // matching decides it, and where no rule matched the bundle's access grants
-// may still open it (ADR-038 §2). A rule that matched is never overridden,
+// may still open it. A rule that matched is never overridden,
 // and a matching deny always wins.
 func (v *Verified) v2GrantOrRule(decision Decision, target string, subject *SessionSubject, groups []string, now time.Time) Decision {
 	if decision.Outcome == "allow" || decision.ReasonCode != "no_matching_policy" {
@@ -135,7 +135,7 @@ func capabilityDotSegmentMatch(pattern, capability string) bool {
 // own matcher: the shared policy package has no capability scheme, and a
 // trailing .* capability grant must match by dot segment and never open a
 // write. It reports false when no capability grant matched the principal, so
-// the caller keeps the tool-target decision (ADR-038 §2 semantics: any live
+// the caller keeps the tool-target decision (access-grant semantics: any live
 // matching grant permits; a matched-but-ended grant denies with
 // access_grant_expired).
 func (v *Verified) v2CapabilityGrantDecision(capability, operationClass string, subject *SessionSubject, groups []string, now time.Time) (Decision, bool) {

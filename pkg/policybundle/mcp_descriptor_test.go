@@ -8,7 +8,7 @@ import (
 
 const testToolHash = "sha256:9e84a27116887ce94c79f25184ee07da9b9dd0288847be9e0ee885fdc61ec537"
 
-// mcpDescriptorDoc is the catalog's HAI-570 descriptor for an mcp connector.
+// mcpDescriptorDoc is the catalog's descriptor for an mcp connector.
 func mcpDescriptorDoc() map[string]any {
 	return map[string]any{
 		"id": "conn-grafana", "name": "Grafana (prod)", "provider": "grafana_mcp",
@@ -37,7 +37,7 @@ func withMCPDescriptor(t *testing.T, mutate func(d map[string]any)) map[string]a
 func TestV2BundleDecodesMCPDescriptors(t *testing.T) {
 	v, err := validateConnectorsDoc(t, withMCPDescriptor(t, nil))
 	if err != nil {
-		t.Fatalf("a bundle with an HAI-570 mcp descriptor must validate: %v", err)
+		t.Fatalf("a bundle with an mcp descriptor must validate: %v", err)
 	}
 	c, ok := v.MCPConnector("grafana_prod")
 	if !ok {

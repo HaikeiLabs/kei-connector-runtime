@@ -174,7 +174,7 @@ func TestSecretValueNeverAppearsInLogsOrErrors(t *testing.T) {
 	}
 }
 
-// HAI-1022: Validate classifies a permission failure as ErrPermissionDenied
+// Validate classifies a permission failure as ErrPermissionDenied
 // (still ErrUnavailable for existing callers) so credential sync can report it.
 func TestValidatePermissionDeniedIsClassified(t *testing.T) {
 	for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated} {

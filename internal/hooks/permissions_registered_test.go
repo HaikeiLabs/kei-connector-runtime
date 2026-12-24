@@ -170,7 +170,7 @@ func TestHarnessRegisteredKindMapping(t *testing.T) {
 		{"codex", "codex", true},
 		{"opencode", "opencode", true},
 		{"cursor", "cursor", true},
-		// pi is a valid hook kind (HAI-922); `kei connect pi` registers it as a
+		// pi is a valid hook kind; `kei connect pi` registers it as a
 		// custom (SDK) harness, so the report-only flag matches kind "custom".
 		{"pi", "custom", true},
 		{"claude", "codex", false},
@@ -193,7 +193,7 @@ func TestHarnessRegisteredKindMapping(t *testing.T) {
 }
 
 // The short name a hook is installed with comes from the bundle's harness kind
-// registry (HAI-622, CA-5), so a kind added to the registry needs no code
+// registry, so a kind added to the registry needs no code
 // change here; a short name neither built in nor in the registry is still an
 // unknown subcommand.
 func TestHookKindShortNameComesFromTheBundleRegistry(t *testing.T) {

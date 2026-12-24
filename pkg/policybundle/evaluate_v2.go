@@ -112,7 +112,7 @@ type v2PolicySet struct {
 	ToolPolicies          []v2Check         `json:"tool_policies"`
 	HarnessMatchSemantics string            `json:"harness_match_semantics"`
 	HarnessPolicies       []v2HarnessPolicy `json:"harness_policies"`
-	// Connectors is the optional descriptor section (HAI-378); see Connector.
+	// Connectors is the optional descriptor section; see Connector.
 	Connectors []Connector `json:"connectors,omitempty"`
 }
 
@@ -141,7 +141,7 @@ type v2Tool struct {
 }
 
 // denyOverrides reports whether the policy set declares the deny_overrides
-// evaluation id in its precedence (ADR-038 D-1). Bundles without it keep the
+// evaluation id in its precedence. Bundles without it keep the
 // legacy priority order.
 func (s v2PolicySet) denyOverrides() bool {
 	for _, id := range s.Evaluation.Precedence {
@@ -152,7 +152,7 @@ func (s v2PolicySet) denyOverrides() bool {
 	return false
 }
 
-// v2HarnessPolicy is one ADR-029 harness policy row as the catalog emits it
+// v2HarnessPolicy is one harness policy row as the catalog emits it
 // under policy_set.harness_policies (kei.harness-match/v1).
 type v2HarnessPolicy struct {
 	PolicyID string `json:"policy_id"`
@@ -167,7 +167,7 @@ type v2HarnessPolicy struct {
 		AgentID     *string `json:"agent_id"`
 	} `json:"scope"`
 	// When narrows the policy to calls made through one harness kind
-	// (ADR-038 D-6). Absent means it applies to every kind.
+	// (the when-narrowing rule). Absent means it applies to every kind.
 	When *struct {
 		Harness string `json:"harness"`
 	} `json:"when,omitempty"`
@@ -231,7 +231,7 @@ func (v *Verified) EvaluateV2HarnessToolForTarget(toolName, agentID, connectorID
 }
 
 // ReasonConnectorNotNamed is the deny reason for a credential release whose
-// call a permit allowed without naming the requested connector (HAI-1070).
+// call a permit allowed without naming the requested connector.
 const ReasonConnectorNotNamed = "connector_not_named"
 
 // EvaluateV2HarnessToolRelease decides a connector credential release for a
@@ -309,7 +309,7 @@ func (v *Verified) evaluateV2HarnessToolForTarget(toolName, agentID, connectorID
 		return Decision{Outcome: "deny", ReasonCode: "no_matching_policy", Reason: "no matching policy"}, nil
 	}
 	// No rule matched. A live access grant may still open the call
-	// (ADR-038 §2); it decides without a check.
+	// (a live access grant); it decides without a check.
 	return v.v2GrantOrRule(decision, v2ToolTarget(registered.Name), subject, groups, now), nil
 }
 
@@ -474,7 +474,7 @@ func (v *Verified) EvaluateV2Plan(toolName, agentID string, subject *SessionSubj
 }
 
 // connectorDeclares reports whether the policy set registers every capability
-// for connectorID (HAI-1050: the bundle alone decides). A set with a
+// for connectorID (the bundle alone decides). A set with a
 // connectors section must carry a descriptor for the connector that declares
 // each capability; a set without one (an older catalog) registers a tool's
 // capabilities only through its required_capabilities, which every operation
@@ -529,7 +529,7 @@ func (v *Verified) operationResourceRegistered(tool *V2Tool, op Operation) bool 
 // groups and roles are the session user's and match every check. agentGroups
 // are the calling agent's groups from the bundle and match deny checks only: a
 // deny that names one of them denies, but they never satisfy a permit
-// (HAI-1273, the same rule as the contracts evaluator).
+// (the same rule as the contracts evaluator).
 func evaluateV2Check(denyOverrides bool, checks []v2Check, request map[string]string, subject *SessionSubject, groups, roles, agentGroups []string, agentID, orgID, workspaceID string, capabilityPermits bool) Decision {
 	decision, _ := evaluateV2CheckWinner(denyOverrides, checks, request, subject, groups, roles, agentGroups, agentID, orgID, workspaceID, capabilityPermits)
 	return decision

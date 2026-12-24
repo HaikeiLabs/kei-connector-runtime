@@ -1,6 +1,6 @@
 // Package session resolves the authenticated subject for a Kei runtime session.
 // The subject lives only in the runtime's per-session memory, set through
-// authenticated session routes (HAI-338). It is obtained either from an in-memory
+// authenticated session routes. It is obtained either from an in-memory
 // Sessions struct (for the serve daemon) or by calling GET /v1/session on the
 // serve daemon's Unix socket (for one-shot commands like connector invoke and
 // authorize).

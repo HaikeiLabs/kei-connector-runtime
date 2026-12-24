@@ -15,7 +15,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
 
-// ADR-036 §4.4: `kei-proxy run -- <harness>` delivers the session's MCP route
+// `kei-proxy run -- <harness>` delivers the session's MCP route
 // key to the child as KEI_MCP_ROUTE_KEY. The daemon mints it for the run's
 // named session, agent and harness kind; it reaches only the child's
 // environment and is revoked when the child exits.

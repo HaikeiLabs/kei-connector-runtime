@@ -1,5 +1,5 @@
 // Command kei-proxy is the tenant-side runtime entrypoint. The binary name is
-// an external contract (ADR-017): kei-chat-harness resolves it through
+// an external contract: kei-chat-harness resolves it through
 // KEI_PROXY_PATH, kei-cli through exec.LookPath("kei-proxy"), and releases are
 // published under the kei-proxy/ S3 prefix.
 package main

@@ -8,12 +8,12 @@ import (
 
 // Connector is a policy_set.connectors entry: a workspace connector the bundle
 // knows, with its provider and declared capabilities. In a v2 bundle the entry
-// is also the connector's non-secret descriptor (ADR-034, HAI-378 amendment):
+// is also the connector's non-secret descriptor (the v2 amendment):
 // where its credential lives and its non-secret config, never a credential.
 // v1 entries carry only id, provider and capabilities.
 type Connector = bundle.Connector
 
-// MCPDescriptor is the mcp block of a v2 connector descriptor (ADR-036 §4.3).
+// MCPDescriptor is the mcp block of a v2 connector descriptor.
 type MCPDescriptor = bundle.MCPDescriptor
 
 // MCPCredentialField is one credential_fields entry of a secret_ref mcp
@@ -22,7 +22,7 @@ type MCPDescriptor = bundle.MCPDescriptor
 // It never carries a value.
 type MCPCredentialField = bundle.MCPCredentialField
 
-// MCPApprovedTool is one approved tool of an mcp descriptor (ADR-036 §4.3).
+// MCPApprovedTool is one approved tool of an mcp descriptor.
 // approved_tools is sorted by name.
 type MCPApprovedTool = bundle.MCPApprovedTool
 
@@ -58,20 +58,20 @@ func (v *Verified) CarriesConnectorDescriptors() bool {
 }
 
 // MCPConnector returns the bundle's mcp connector descriptor whose slug is
-// slug (ADR-036 §4.3, §4.5 step 5). The closed v2 schema guarantees an mcp
+// slug (the mcp connector lookup; see the v2 schema). The closed v2 schema guarantees an mcp
 // descriptor has its mcp block.
 func (v *Verified) MCPConnector(slug string) (Connector, bool) {
 	return v.toBundle().MCPConnector(slug)
 }
 
 // MCPHosts returns host:port of every mcp descriptor URL in the bundle, the
-// only upstream destinations the MCP route may dial (ADR-036 §4.10).
+// only upstream destinations the MCP route may dial.
 func (v *Verified) MCPHosts() []string {
 	return v.toBundle().MCPHosts()
 }
 
 // AgentBoundToConnector reports whether agent_connector_bindings binds agentID
-// to connectorID, whatever the capabilities (ADR-036 §4.5 step 6).
+// to connectorID, whatever the capabilities (the binding rule).
 func (v *Verified) AgentBoundToConnector(agentID, connectorID string) bool {
 	return v.toBundle().AgentBoundToConnector(agentID, connectorID)
 }

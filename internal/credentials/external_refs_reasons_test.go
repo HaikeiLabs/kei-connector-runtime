@@ -13,7 +13,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/secrets"
 )
 
-// HAI-1022: every unresolved external ref carries a coarse reason, and
+// Every unresolved external ref carries a coarse reason, and
 // neither the reason nor anything else sync emits ever names the ref.
 
 const (

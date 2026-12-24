@@ -486,7 +486,7 @@ func TestNonOpencodeHarnessesHaveNoSkill(t *testing.T) {
 	}
 }
 
-// TestHookPiSessionEventReportsHarnessTool pins the HAI-922 contract: the Pi
+// TestHookPiSessionEventReportsHarnessTool pins the hook contract: the Pi
 // extension runs `kei-proxy hook pi` (no --harness flag) with a session-level
 // event whose pseudo tool is pi.session, and the hook writes exactly one
 // harness_tool record with harness_kind "pi" and harness_session_id from the

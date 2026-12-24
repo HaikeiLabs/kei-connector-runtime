@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// HAI-724 slice 2: `connector invoke` and the POST /v1/connectors:invoke
-// route are deleted (the runtime is decision-only; ADR-039). The serve
+// `connector invoke` and the POST /v1/connectors:invoke
+// route are deleted (the runtime is decision-only). The serve
 // daemon must 404 the route — including in identity mode, where the invoker
 // used to be wired — and the CLI must treat `connector` as an unknown
 // command.

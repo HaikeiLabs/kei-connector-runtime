@@ -8,7 +8,7 @@ import (
 
 // TestValidatePolicyBundleV2SchemaAcceptsAccessGrants proves the embedded
 // closed v2 contract accepts the access_grants projection the catalog emits
-// (ADR-038, HAI-615). The contract is closed, so without the field every
+// (the access_grants projection). The contract is closed, so without the field every
 // bundle that carries a grant is rejected as unsupported and the
 // installation denies every call.
 func TestValidatePolicyBundleV2SchemaAcceptsAccessGrants(t *testing.T) {

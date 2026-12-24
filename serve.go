@@ -83,7 +83,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		slog.Warn("runtime_core_limit_failed", "error", err)
 	}
 	// serve owns its state directory: it is the one process that refreshes
-	// policy, ships audit, and reports heartbeats for it (HAI-438). Claim it
+	// policy, ships audit, and reports heartbeats for it. Claim it
 	// before any child starts, so a `runtime heartbeat` beside it can never
 	// win the refresher lock and leave the daemon without an identity.
 	releaseStateDir, err := keiruntime.ClaimStateDir(cfg.RuntimeStateDir)
@@ -313,7 +313,7 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 const sessionMapSaveInterval = 5 * time.Minute
 
 // openSessionMap opens the trace session map of the state directory,
-// <state>/sessions.json (ADR-054 §2). Only the process that claimed the
+// <state>/sessions.json. Only the process that claimed the
 // directory (serve or runtime heartbeat) may open it. Without a state
 // directory, or if the map cannot be opened, the process runs without trace
 // stamping.
@@ -464,8 +464,8 @@ type runtimeHTTPHandler struct {
 	profiles ControlPlaneModelProfileClient
 	client   *http.Client
 	sessions *pdp.Sessions
-	// auditModelCredentialListing records a deprecated model-key read
-	// (ADR-051); nil records nothing.
+	// auditModelCredentialListing records a deprecated model-key read;
+	// nil records nothing.
 	auditModelCredentialListing func(*http.Request, *ModelProfile)
 }
 
@@ -614,7 +614,7 @@ func (h *runtimeHTTPHandler) handleModels(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handleModelConfig serves GET /v1/model-config (HAI-671): returns the selected
+// handleModelConfig serves GET /v1/model-config: returns the selected
 // assigned profile and its agent/profile identity as a config source for the
 // harness. The Unix-socket handler applies auth before reaching this method;
 // TCP requires runtime-token auth.
@@ -660,7 +660,7 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 		Model: profile.DefaultModel, Endpoint: profile.Endpoint, AuthType: profile.AuthType, IsDefault: profile.IsDefault,
 	}
 	if profile.AuthType == "api_key" {
-		// ADR-051: the reference is what the harness reads the key with.
+		// The reference is what the harness reads the key with.
 		resp.CredentialSource, resp.SecretRef = profile.CredentialSource, profile.SecretRef
 		if !h.cfg.OmitModelCredentialInListings {
 			h.addDeprecatedModelCredential(r, profile, &resp)
@@ -678,8 +678,8 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 
 // modelConfigResponse is the GET /v1/model-config body for an active profile
 // (testdata/model-config holds its contract fixtures). For an api_key profile
-// it names the key's location (secret_ref) and, until the ADR-051
-// compatibility window ends, still carries the key as credential.
+// it names the key's location (secret_ref) and, until the compatibility
+// window ends, still carries the key as credential.
 type modelConfigResponse struct {
 	AgentID          string   `json:"agent_id"`
 	ProfileID        string   `json:"profile_id"`

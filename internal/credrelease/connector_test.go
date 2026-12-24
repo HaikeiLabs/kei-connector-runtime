@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// HAI-577 (kei-oidc-bridge #69): one connector's token for one resource,
+// One connector's token for one resource,
 // POST /api/v1/connectorCredentials/{connector}:resolve {"resource": "..."}.
 // The bridge echoes connector_id, issuer, resource and account_model, and
 // answers a token for another audience with AUDIENCE_MISMATCH.

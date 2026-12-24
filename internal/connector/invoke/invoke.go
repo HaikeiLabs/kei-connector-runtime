@@ -2,8 +2,8 @@
 // governed connector calls, plus the decision types the serve daemon's
 // credentialed connector routes use (the POST /v1/commands:run runner in
 // internal/run). The runtime's own connector execution (`connector invoke`
-// and POST /v1/connectors:invoke) was removed by HAI-724: the runtime is
-// decision-only (ADR-039).
+// and POST /v1/connectors:invoke) was removed: the runtime is
+// decision-only.
 package invoke
 
 import (

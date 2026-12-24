@@ -10,7 +10,7 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// The classified backend failures (HAI-1022). Not found and permission
+// The classified backend failures. Not found and permission
 // denied are fixed, redacted errors: the provider's message can echo the
 // reference, so it is dropped. Permission denied also wraps ErrUnavailable so
 // callers that only check ErrUnavailable keep failing closed.

@@ -98,7 +98,7 @@ func TestHintUnknownCodeIsEmpty(t *testing.T) {
 }
 
 // TestShellSyntaxHintNamesConstructAndAllowedRewrite pins, for each construct
-// coding agents hit most (HAI-1466), that the hint names the construct's own
+// coding agents hit most, that the hint names the construct's own
 // token and one concrete allowed rewrite, and does not invite deliberation.
 // The hint is static: it never carries command text, a snippet or an offset.
 func TestShellSyntaxHintNamesConstructAndAllowedRewrite(t *testing.T) {

@@ -1,5 +1,5 @@
 // Package pdp is kei-proxy's Go contract / in-process policy evaluator
-// (ADR-011, ADR-026). It decides governed calls from the persisted policy
+// (the data-plane boundary): it decides governed calls from the persisted policy
 // bundle and the in-memory session subject, with no network call per decision.
 // The bundle schema validator is registered by the kei-connector-runtime root
 // package; without it every bundle fails validation and every call is denied.
@@ -202,7 +202,7 @@ type ConnectorGrant struct {
 	// Connector is the bundle's entry for the requested connector, if any.
 	Connector *Connector
 	// Descriptors is true when the bundle carries connector descriptors
-	// (HAI-378): Connector is then the connector's descriptor, and a missing
+	// (the descriptor section): Connector is then the connector's descriptor, and a missing
 	// entry is a broken bundle rather than an older catalog.
 	Descriptors bool
 	// Subject is the session subject the decision was made for (no token);
@@ -266,12 +266,12 @@ func (e *Evaluator) evaluate(v *policybundle.Verified, state policybundle.State,
 	return out
 }
 
-// HarnessCall is a pre-built harness tool call (ADR-029 §1.2, §1.3).
+// HarnessCall is a pre-built harness tool call.
 type HarnessCall = policybundle.HarnessCall
 
 // HarnessResult is the kei.harness-match/v1 outcome: permit, deny, unmatched
 // or not_renderable, the deciding policy, and a reason code for non-permit,
-// non-deny outcomes (ADR-029 §1.5 extension).
+// non-deny outcomes (the harness-result extension).
 type HarnessResult struct {
 	Outcome  string
 	PolicyID string
@@ -312,7 +312,7 @@ func (e *Evaluator) AuthorizeV2HarnessToolForTarget(ctx context.Context, req Req
 
 // AuthorizeV2HarnessToolRelease decides a connector credential release for a
 // harness-executed tool: the target decision, plus the rule that only a permit
-// whose selector names connectorID releases (HAI-1070). It reads only the
+// whose selector names connectorID releases. It reads only the
 // in-memory bundle.
 func (e *Evaluator) AuthorizeV2HarnessToolRelease(ctx context.Context, req Request, connectorID, capability, resource string) (Decision, error) {
 	return e.authorizeV2HarnessToolWith(ctx, req, func(v *policybundle.Verified, subject *policybundle.SessionSubject, now time.Time) policybundle.Decision {
@@ -470,7 +470,7 @@ func (e *Evaluator) authorizeV2HarnessToolWith(ctx context.Context, req Request,
 }
 
 // AuthorizeV2Model decides a model call for the subject held by the request's
-// session (ADR-035 §6). The calling agent's model-profile assignment in the
+// session. The calling agent's model-profile assignment in the
 // bundle is the permission; nothing is resolved online. An unusable bundle
 // (missing, expired, revoked, stale) is a denial, because no path may permit a
 // model call from it.

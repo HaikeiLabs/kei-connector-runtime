@@ -33,11 +33,11 @@ type permissionEvent struct {
 	SessionID string `json:"session_id,omitempty"`
 	// SessionSource is "pid_fallback" when HarnessSessionID is the parent
 	// pid because the harness gave no session ID. The daemon's session
-	// resolver never persists such a session (ADR-054 §2): pids are reused.
+	// resolver never persists such a session: pids are reused.
 	SessionSource string `json:"session_source,omitempty"`
 	// AgentID and AgentType name the Claude Code subagent that made the call
 	// (empty for the main agent). The daemon's collector turns them into a
-	// child run (ADR-054 §3); the flush mappers never forward them as is.
+	// child run; the flush mappers never forward them as is.
 	AgentID   string `json:"agent_id,omitempty"`
 	AgentType string `json:"agent_type,omitempty"`
 	// SpawnedBy is the harness that launched this harness, from the three
@@ -303,7 +303,7 @@ func diagnosticOutcome(kind string, in ToolInput) (diagnostics.ToolOutcome, bool
 }
 
 // handleSessionEvent accepts a Codex or OpenCode session lifecycle event
-// (SessionStart, Stop, SessionEnd; see the HAI-497 hook envelope). These
+// (SessionStart, Stop, SessionEnd; see the hook envelope). These
 // carry no tool, so no harness_tool record is written: the collector would
 // drop a tool-less record. SessionEnd closes the session's opencode skill
 // attribution. Codex is deliberately not routed through the Claude
@@ -404,7 +404,7 @@ func skillToolName(name string, raw json.RawMessage) (string, bool) {
 }
 
 // bundleKind maps a hook's short harness kind to the kind recorded in the
-// policy bundle's harnesses[] (ADR-029). The rendered hook CLI uses short
+// policy bundle's harnesses[]. The rendered hook CLI uses short
 // kinds (claude, codex, opencode, cursor, pi); the bundle records claude_code,
 // codex, opencode, cursor and custom — `kei connect pi` registers Pi as a
 // custom (SDK) harness. This is the single place that translates between the

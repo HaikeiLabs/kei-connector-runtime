@@ -26,7 +26,7 @@ type TranscriptRecord struct {
 	TruncatedBytes int64           `json:"truncated_bytes,omitempty"`
 }
 
-// NormalizeContext supplies the canonical, already-established ADR-054 IDs.
+// NormalizeContext supplies the canonical, already-established trace session IDs.
 type NormalizeContext struct {
 	Trace json.RawMessage
 }

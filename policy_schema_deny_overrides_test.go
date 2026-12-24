@@ -8,7 +8,7 @@ import (
 
 // TestValidatePolicyBundleV2SchemaAcceptsDenyOverrides proves the embedded
 // closed v2 contract accepts the deny_overrides evaluation id the catalog emits
-// as policy_set.evaluation.precedence (ADR-038 D-1, HAI-620), keeps accepting
+// as policy_set.evaluation.precedence (the deny_overrides id), keeps accepting
 // the legacy precedence, and still rejects any other precedence.
 func TestValidatePolicyBundleV2SchemaAcceptsDenyOverrides(t *testing.T) {
 	raw, err := os.ReadFile("docs/contracts/examples/policy-bundle-v2.payload.example.json")

@@ -1,7 +1,7 @@
 package invoke
 
 // Secret resolution for opaque_ref connector descriptors inside the serve
-// daemon (ADR-034, HAI-378 amendment). The descriptor names only a
+// daemon (the v2 descriptor amendment). The descriptor names only a
 // kei://connectors/<id>/<field> reference and a backend kind; the
 // backend-qualified location comes from an in-memory catalog snapshot, and the value from the tenant secret
 // store, read with the runtime's own cloud identity. The value is returned to
@@ -26,13 +26,13 @@ type Descriptor struct {
 	contract.Metadata
 	CredentialBackend string `json:"credential_backend,omitempty"`
 	// CredentialSecretRef is where the control plane's connector secret
-	// delivery wrote the credential (HAI-262), when it did.
+	// delivery wrote the credential, when it did.
 	CredentialSecretRef string `json:"credential_secret_ref,omitempty"`
 }
 
 // Secrets resolves opaque_ref descriptor credentials for the serve daemon.
 // SecretResolver reads the tenant secret store on each call; SecretCache
-// (HAI-1071) serves shared connectors from memory.
+// serves shared connectors from memory.
 type Secrets interface {
 	Resolve(ctx context.Context, c policybundle.Connector) (string, error)
 	CheckExternalField(c policybundle.Connector, field string) error
@@ -73,7 +73,7 @@ type SecretResolver struct {
 }
 
 // SecretError is a fail-closed descriptor credential outcome with a reason
-// code from the ADR-034 failure table. It never carries a reference or value.
+// code from the descriptor failure table. It never carries a reference or value.
 type SecretError struct {
 	Code   string
 	Reason string
@@ -97,7 +97,7 @@ func ParseConnectorRef(ref string) (connectorID, field string, ok bool) {
 }
 
 // IsExternalRef reports whether a descriptor credential_ref is the
-// customer's own secret (an external credential_ref, HAI-1000) rather than a
+// customer's own secret (an external credential_ref) rather than a
 // kei://connectors reference.
 func IsExternalRef(ref string) bool {
 	return ref != "" && !strings.HasPrefix(ref, connectorRefPrefix)

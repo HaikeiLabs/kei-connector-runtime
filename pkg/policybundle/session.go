@@ -5,11 +5,11 @@ import (
 	"time"
 )
 
-// DecisionPermit is the ADR-028 permit decision word, for callers that report
+// DecisionPermit is the shared permit decision word, for callers that report
 // a decision in that vocabulary.
 const DecisionPermit = bundle.DecisionPermit
 
-// Session subject statuses (ADR-026 G0, kei#681). The subject is established
+// Session subject statuses. The subject is established
 // for a worker session by machine login plus kei or harness login and is held
 // only in kei-proxy memory; it is never read from a per-call request.
 const (
@@ -98,7 +98,7 @@ func statusReasonCode(status string) string {
 }
 
 // SubjectSnapshotFresh reports whether the bundle subject snapshot is usable.
-// HAI-452: the snapshot is trusted for the session lifetime — no
+// The snapshot is trusted for the session lifetime — no
 // max_cache_seconds window is enforced. Returns true when the bundle
 // itself has been issued (IssuedAt ≤ now, allowing MaxIssuedAtClockSkew so a
 // bundle Validate accepted is usable at once).
@@ -107,7 +107,7 @@ func (v *Verified) SubjectSnapshotFresh(now time.Time) bool {
 }
 
 // LookupIdentity resolves an external session key against the verified
-// bundle's ADR-034 identities table. Duplicate matches and expired entries are
+// bundle's identities table. Duplicate matches and expired entries are
 // rejected rather than allowing array order to select an identity.
 func (v *Verified) LookupIdentity(source, externalID string, now time.Time) (Identity, bool) {
 	return v.toBundle().LookupIdentity(source, externalID, now)

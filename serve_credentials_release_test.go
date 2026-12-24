@@ -13,7 +13,7 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
-// HAI-722: POST /v1/credentials:release is served by the daemon's real startup
+// POST /v1/credentials:release is served by the daemon's real startup
 // wiring (newServeLocalPDP + newServeHandlers) and releases the session-held
 // connector credential over the owner-only socket after an allow. This test
 // fails if the route or the credential store wiring is removed.

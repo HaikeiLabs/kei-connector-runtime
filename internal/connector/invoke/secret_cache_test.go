@@ -14,7 +14,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
-// HAI-1071: shared opaque_ref connector credentials are served from daemon
+// Shared opaque_ref connector credentials are served from daemon
 // memory. They are prefetched when a session starts and when the bundle
 // syncs, refreshed in the background with backoff, dropped on session end,
 // connector removal or a changed reference, never logged, and a call never

@@ -8,7 +8,7 @@ import (
 
 // TestValidatePolicyBundleV2SchemaAcceptsWhenHarness proves the embedded closed
 // v2 contract accepts the optional when {harness} member on a harness_policies
-// row (ADR-038 D-6) and still rejects every other shape, and rejects the member
+// row (the when-narrowing rule) and still rejects every other shape, and rejects the member
 // on rows of the other policy sections, which are not given the harness kind.
 func TestValidatePolicyBundleV2SchemaAcceptsWhenHarness(t *testing.T) {
 	raw, err := os.ReadFile("docs/contracts/examples/policy-bundle-v2.payload.example.json")

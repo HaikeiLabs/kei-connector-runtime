@@ -6,7 +6,7 @@ import (
 )
 
 // postResult is what a harness's post-tool callback established about how a
-// call ended (ADR-054 I3). It holds only bounded values: never the error
+// call ended. It holds only bounded values: never the error
 // text, tool output, or anything else from the payload. The daemon's
 // collector maps it to outcome, error_category and error_code with
 // outcome.Classify, and sends them only to a catalog that advertises

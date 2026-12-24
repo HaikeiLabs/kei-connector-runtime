@@ -163,7 +163,7 @@ func TestV2StoreCheckAfterStalenessWindow(t *testing.T) {
 	if err != nil || fresh == nil || state != Active {
 		t.Fatalf("fresh check verified=%v state=%s err=%v", fresh != nil, state, err)
 	}
-	// HAI-452: the subject snapshot remains fresh after the old
+	// The subject snapshot remains fresh after the old
 	// max_cache_seconds window. Store.Check returns Active, not Stale.
 	verified, state, err := store.Check(v2Installation, v2Org, v2Workspace, now.Add(30*time.Second))
 	if verified == nil || state != Active || err != nil {
@@ -216,7 +216,7 @@ func TestSubjectSnapshotFreshWithAbsentMaxCacheSeconds(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &Verified{Payload: payload, PayloadBytes: raw, Digest: "sha256:test"}
-	// HAI-452: absent max_cache_seconds means the snapshot is fresh for
+	// Absent max_cache_seconds means the snapshot is fresh for
 	// the bundle lifetime. SubjectSnapshotFresh returns true and identity
 	// lookup succeeds even after 61s.
 	if !v.SubjectSnapshotFresh(now.Add(61 * time.Second)) {

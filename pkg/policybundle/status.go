@@ -93,7 +93,7 @@ func (s *Store) Status(now time.Time) (Status, error) {
 }
 
 // ErrRefresherLocked means another process already refreshes this state
-// directory (ADR-026 §5: one refresher per state directory).
+// directory (one refresher per state directory).
 var ErrRefresherLocked = errors.New("another process holds the policy refresher lock")
 
 // LockRefresher takes the state directory's exclusive refresher lock without

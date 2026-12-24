@@ -61,7 +61,7 @@ type pendingDelivery struct {
 	SealedPayload  string `json:"sealed_payload"`
 	RecipientKeyID string `json:"recipient_key_id"`
 	IdempotencyKey string `json:"idempotency_key"`
-	// OperationKind, ConnectorID, and Field are additive (HAI-262). A
+	// OperationKind, ConnectorID, and Field are additive. A
 	// connector_secret delivery writes one connector's secret setup field; it
 	// is written exactly like a model-profile key, to SecretRef.
 	OperationKind string `json:"operation_kind,omitempty"`
@@ -172,7 +172,7 @@ type SyncOutput struct {
 	Error         string `json:"error,omitempty"` // redacted error class only
 	ProcessedAt   string `json:"processed_at"`
 	// ExternalRefs is the external credential ref resolution that ran with
-	// this sync (HAI-1000); it names connectors, never a ref or a value.
+	// this sync; it names connectors, never a ref or a value.
 	ExternalRefs *ExternalRefsOutput `json:"external_refs,omitempty"`
 }
 

@@ -202,8 +202,8 @@ func TestLookupIdentityUsesBundleKeysAndFailsClosed(t *testing.T) {
 }
 
 // A v2 bundle resolves subjects from its own identities snapshot; the only
-// supported subject_resolution mode is "bundle" (HAI-622-F removed the v1
-// "online" mode with the v1 bundle).
+// supported subject_resolution mode is "bundle" (the v1
+// "online" mode went away with the v1 bundle).
 func TestBundleValidateAcceptsBundleModeAndRejectsAnyOtherMode(t *testing.T) {
 	SetV2SchemaValidator(func([]byte) error { return nil })
 	t.Cleanup(func() { SetV2SchemaValidator(nil) })

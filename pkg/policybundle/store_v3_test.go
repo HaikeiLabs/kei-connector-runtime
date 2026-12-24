@@ -18,7 +18,7 @@ func v3EnvelopeWithVersion(now time.Time, version int64, bundleID string) map[st
 
 // TestActivateV3BadPolicyNoPreviousFails verifies that activating a v3 bundle
 // with a corrupt policy payload returns an error when there is no previously
-// good policy (fail-closed per ADR-039).
+// good policy (fail-closed).
 func TestActivateV3BadPolicyNoPreviousFails(t *testing.T) {
 	store, err := OpenStore(filepath.Join(t.TempDir(), "state"))
 	if err != nil {

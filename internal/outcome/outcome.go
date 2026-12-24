@@ -1,5 +1,5 @@
 // Package outcome holds the one bounded vocabulary for how a tool call ended,
-// shared by the audit flush (ADR-054 I3) and the diagnostics exporter. It is a
+// shared by the audit flush and the diagnostics exporter. It is a
 // leaf package: it imports nothing from internal/, so any internal package can
 // depend on it without a cycle.
 //

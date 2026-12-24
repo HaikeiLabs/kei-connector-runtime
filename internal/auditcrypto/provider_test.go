@@ -286,7 +286,7 @@ func newTestServer(t *testing.T, digestKey []byte, digestKeyID string, recipient
 
 // A failed fetch is not retried on every call: the MCP route digests and
 // encrypts on the request path, so an unreachable control plane must not add
-// a fetch timeout to each tools/call (HAI-488).
+// a fetch timeout to each tools/call.
 func TestProviderBacksOffAfterAFailedFetch(t *testing.T) {
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

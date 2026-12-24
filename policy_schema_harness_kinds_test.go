@@ -8,7 +8,7 @@ import (
 
 // TestValidatePolicyBundleV2SchemaAcceptsHarnessKinds proves the embedded
 // closed v2 contract accepts the harness kind registry the catalog emits
-// (HAI-622, CA-5), and that harnesses[].kind is no longer a fixed enum: the
+// (the harness kind registry), and that harnesses[].kind is no longer a fixed enum: the
 // registry, validated by the contracts package, says which kinds exist.
 func TestValidatePolicyBundleV2SchemaAcceptsHarnessKinds(t *testing.T) {
 	raw, err := os.ReadFile("docs/contracts/examples/policy-bundle-v2.payload.example.json")

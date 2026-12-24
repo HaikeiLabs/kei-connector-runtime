@@ -64,7 +64,7 @@ var allowedSchemaKeywords = map[string]bool{
 // ValidateV2Plan rejects plans outside the closed declarative v4 profile
 // before a policy bundle can be accepted. An operation's capability must be
 // one the tool registers in the bundle (required_capabilities); the runtime
-// never consults a provider registry outside the bundle (HAI-1050). Whether
+// never consults a provider registry outside the bundle. Whether
 // the bound connector declares those capabilities is checked against the
 // bundle's connector descriptors when the plan is decided (EvaluateV2Plan).
 func ValidateV2Plan(tool V2Tool) error {

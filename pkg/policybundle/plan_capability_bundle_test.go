@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// HAI-1050: a plan operation's capability is decided from the policy bundle
+// A plan operation's capability is decided from the policy bundle
 // alone, never from kei-connector-contracts' provider registry.
 
 // A provider the contracts registry does not know is valid when its tool

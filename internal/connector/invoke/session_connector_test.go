@@ -6,7 +6,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 )
 
-// HAI-1050: whether a connector's credential is the session subject's own
+// Whether a connector's credential is the session subject's own
 // OAuth connection is read from its bundle descriptor, not from contracts.
 func TestIsSessionConnectorReadsDescriptorFields(t *testing.T) {
 	for name, tc := range map[string]struct {

@@ -33,7 +33,7 @@ const (
 )
 
 // Outcome and ErrorCode are the observed tool-execution vocabulary, moved to
-// the leaf package internal/outcome (HAI-1408). The aliases keep every
+// the leaf package internal/outcome. The aliases keep every
 // existing diagnostics caller compiling.
 type Outcome = outcome.Outcome
 

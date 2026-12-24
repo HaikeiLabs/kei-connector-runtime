@@ -11,8 +11,7 @@ quoted argument or `git commit -F FILE`, and an unclosed quote to closing it
 (with `rg -e A -e B` for alternation). The hints no longer say "Reformulate
 only if you can preserve its meaning", which made weaker models deliberate
 instead of rewriting. Reason codes, `syntax_code` values and decisions are
-unchanged, and the hint still carries no command text, snippet or offset
-(HAI-1466).
+unchanged, and the hint still carries no command text, snippet or offset.
 
 ### Changed: unparseable shell lines are unmatched unless a denied command appears
 
@@ -179,7 +178,7 @@ catalog is unreachable before the first snapshot, the connector is unavailable;
 a later failed refresh retains the previous snapshot and cached credentials.
 Credential sync validates external references using the catalog connector-credential-locations route.
 
-### Changed: model credentials by reference; the key in listings is deprecated (ADR-051)
+### Changed: model credentials by reference; the key in listings is deprecated
 
 `GET /v1/model-config` and `kei-proxy model profile` now return an
 `api_key` profile's `secret_ref` (where its key is stored) and
@@ -278,7 +277,7 @@ Each decision now evaluates and audits the same live-session subject snapshot.
 A concurrent owner-session refresh can no longer turn a successful liveness
 check followed by a second lookup into a false `subject_unlinked` denial.
 
-### Changed: agent-connector bindings no longer gate authorization (HAI-623)
+### Changed: agent-connector bindings no longer gate authorization
 
 kei-proxy no longer denies a connector call with `agent_not_bound_to_connector`
 before policy runs. `agent_connector_bindings` in the bundle is wiring only;
@@ -299,14 +298,14 @@ Profile selection remains scoped to assignments authorized by the runtime API,
 and secret-store credential lookup is unchanged. The serve daemon has no
 `POST /v1/chat/completions` route; model invocation remains `model invoke`.
 
-### Previous release behavior: tool manifest v3 only (HAI-875)
+### Previous release behavior: tool manifest v3 only
 
 Proxy v0.7.2 accepted `kei.tool-manifest/v3` only and rejected v1, v2, and v4. This release adds negotiated v4 support; v1 and v2 remain rejected. Agentware 0.12.0 continues to post v3.
 
-### Added: live access grants in the v2 policy bundle (HAI-617)
+### Added: live access grants in the v2 policy bundle
 
 A v2 policy bundle may carry a top-level `access_grants` array: the
-workspace's live JIT access grants (ADR-038 §2). Each entry names the
+workspace's live JIT access grants. Each entry names the
 principal the grant is for, the typed target it opens and when it ends.
 
 The runtime decides a governed call as before: a rule that matches decides
@@ -324,9 +323,9 @@ decides them (kei-connector-contracts#38).
 
 - `collector` sends decision audit batches to the canonical
   `/api/v1/runtime/audit:flush` route. Catalog skipped records count as
-  acknowledged; count mismatches fail the batch for retry (HAI-436).
+  acknowledged; count mismatches fail the batch for retry.
 
-### Removed: in-cluster relay credential modes (GW Phase 5, ADR-033)
+### Removed: in-cluster relay credential modes
 
 `ABAC_URL`, `ABAC_API_SECRET` and `OIDC_BRIDGE_SECRET` are no longer read; set
 `KEI_RUNTIME_CONTROL_PLANE_URL` + `KEI_RUNTIME_TOKEN`.
@@ -365,7 +364,7 @@ Behaviour changes:
   comes only from its credential binding
   (`/api/v1/runtime/credential-bindings/...`). For OAuth connectors, use
   `kei-proxy connector invoke`: the catalog fetches the token per call
-  (ADR-020, `docs/connector-execution-contract.md`).
+  (see `docs/connector-execution-contract.md`).
 - `authorize` and `serve` always resolve subjects at
   `KEI_RUNTIME_CONTROL_PLANE_URL` (`/api/v1/runtime/subject-attributes:resolve`).
   A leftover `ABAC_URL` is ignored.

@@ -948,7 +948,7 @@ func TestHandleModelConfig(t *testing.T) {
 		}
 	})
 
-	// ADR-051: a failed key read no longer fails the route; the response
+	// A failed key read no longer fails the route; the response
 	// names the key's location and says the deprecated key is unavailable.
 	t.Run("credential_unavailable", func(t *testing.T) {
 		h := &runtimeHTTPHandler{

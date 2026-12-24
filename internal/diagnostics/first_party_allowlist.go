@@ -12,8 +12,8 @@ import (
 
 // firstPartyAllowlist is the parsed embedded contract
 // (docs/contracts/diagnostics_allowlist.json): the exact resource and record
-// attribute keys and event names the first-party exporter may send. ADR-054 D7
-// keeps first-party diagnostics content-free; the allowlist is the pre-send
+// attribute keys and event names the first-party exporter may send. First-party
+// diagnostics stay content-free; the allowlist is the pre-send
 // enforcement of that boundary.
 type firstPartyAllowlist struct {
 	resourceKeys map[string]bool

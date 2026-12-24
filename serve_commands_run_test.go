@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// HAI-346 L3c: POST /v1/commands:run on the serve daemon, and `kei-proxy run`
+// POST /v1/commands:run on the serve daemon, and `kei-proxy run`
 // as its thin client. The child is this test binary re-executed with
 // KEI_RUN_HELPER=1 (see runHelperChild): it reports the SHA-256 of $GH_TOKEN
 // and its environment's keys, echoes the raw token on stdout and stderr, and

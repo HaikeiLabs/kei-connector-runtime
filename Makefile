@@ -110,7 +110,7 @@ dev-openwebui-logs:
 test:
 	go test ./...
 
-# Build the e2e kei-proxy: the private upstream allowance (ADR-036 §10) is
+# Build the e2e kei-proxy: the private upstream allowance is
 # compiled in only with the e2e tag. Release binaries stay untagged
 # (.goreleaser.yaml, Dockerfile without GO_TAGS).
 IMAGE ?= kei-connector-runtime

@@ -9,8 +9,8 @@ import (
 
 // ErrProviderUnauthorized is what a Use callback returns (or wraps) when the
 // provider answered 401 with the held credential. It triggers the one
-// single-provider re-fetch and one retry the owner allowed (ADR-034 expiry
-// retry); every other callback error is returned as is.
+// single-provider re-fetch and one retry the owner allowed for an expiry
+// rejection); every other callback error is returned as is.
 var ErrProviderUnauthorized = errors.New("credrelease: provider rejected the credential")
 
 // ReasonProviderUnauthorized is the deny reason when the retried call still

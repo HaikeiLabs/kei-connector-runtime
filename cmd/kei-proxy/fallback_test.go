@@ -54,7 +54,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // On macOS the system keychain always supplies roots, so this test validates
 // the import and the pool interface rather than the fallback path specifically.
 // Full isolation testing (no system roots) requires a Linux environment without
-// ca-certificates, e.g. the pde-harness container that motivated HAI-168.
+// ca-certificates, e.g. the pde-harness container that motivated this fallback.
 func TestFallbackRootsRegistered(t *testing.T) {
 	pool, err := x509.SystemCertPool()
 	if err != nil {

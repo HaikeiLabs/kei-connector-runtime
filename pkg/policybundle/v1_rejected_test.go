@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// HAI-622-F: no installation is on a v1 bundle any more, and the v1 evaluator
+// No installation is on a v1 bundle any more, and the v1 evaluator
 // is gone. A kei.policy-bundle/v1 bundle, whatever its evaluation order, is
 // rejected as unsupported with an error that names the upgrade.
 func TestValidateRejectsAV1BundleNamingTheUpgrade(t *testing.T) {

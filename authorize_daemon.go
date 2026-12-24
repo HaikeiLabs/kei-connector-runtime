@@ -81,7 +81,7 @@ func authorizeViaDaemon(ctx context.Context, socketPath, runtimeToken, sessionID
 	}
 	out := keiruntime.AuthorizeOutput{Decision: "deny", ReasonCode: decided.ReasonCode, Hint: decided.Hint, DenySource: decided.DenySource, Reason: decided.Reason, Enrollment: decided.Enrollment}
 	switch decided.Decision {
-	// The shared decision word, not a literal: the ADR-026 static guard bans a
+	// The shared decision word, not a literal: the static guard bans a
 	// bare permit string in non-test Go.
 	case policybundle.DecisionPermit:
 		out.Decision = "allow"

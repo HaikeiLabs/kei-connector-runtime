@@ -92,7 +92,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func (rig *socketRig) serveI11(w http.ResponseWriter, r *http.Request) {
-	// HAI-577: one connector's token for one resource.
+	// One connector's token for one resource.
 	if connector, ok := strings.CutPrefix(r.URL.Path, "/api/v1/connectorCredentials/"); ok && strings.HasSuffix(connector, ":resolve") && r.Header.Get("X-Kei-Subject-Token") == subjectCanary {
 		connector = strings.TrimSuffix(connector, ":resolve")
 		var body struct {

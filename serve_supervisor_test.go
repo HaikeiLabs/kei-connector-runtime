@@ -266,7 +266,7 @@ func TestRuntimeHeartbeatRefusesWhenServeOwnsStateDir(t *testing.T) {
 	}
 }
 
-// The order that used to break (HAI-438): `runtime heartbeat` and `serve`
+// The order that used to break: `runtime heartbeat` and `serve`
 // start together on one state directory. Exactly one of them may own it. If
 // serve wins it must resolve its identity; if the heartbeat wins, serve must
 // fail loudly instead of serving without one.

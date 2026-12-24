@@ -2,7 +2,7 @@ package outcome
 
 import "testing"
 
-// TestNewConstantValues pins the audit wire spellings added for ADR-054.
+// TestNewConstantValues pins the audit wire spellings.
 func TestNewConstantValues(t *testing.T) {
 	cases := map[string]string{
 		string(OutcomeDenied):     "denied",
