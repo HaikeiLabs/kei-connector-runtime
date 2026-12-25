@@ -34,8 +34,8 @@ type SessionBlock struct {
 }
 
 // SessionBlockReporter tells the control plane about blocked sessions, in the
-// background and at most once per user and connector in a quiet period. A lost
-// report changes no decision.
+// background and at most once per user and connector in a quiet period, which
+// ends early once the login works. A lost report changes no decision.
 type SessionBlockReporter struct {
 	send func(context.Context, SessionBlock) error
 	now  func() time.Time
@@ -100,6 +100,11 @@ func (r *SessionBlockReporter) claim(key sessionBlockKey) bool {
 	return true
 }
 
+// Resolved ends the quiet period: the login works, so a later block is new.
+func (r *SessionBlockReporter) Resolved(userID, connectorID string) {
+	r.release(sessionBlockKey{userID, connectorID})
+}
+
 func (r *SessionBlockReporter) release(key sessionBlockKey) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -135,11 +140,16 @@ func postSessionBlock(ctx context.Context, client *http.Client, endpoint, token 
 // (KEI_SESSION_BLOCK_ALERTS). Without one, nothing is reported.
 func (l *LocalPDP) SetSessionBlockReporter(r *SessionBlockReporter) { l.sessionBlocks = r }
 
-// ReportCredentialDenial reports err if userID can fix it by signing in to
+// ReportCredentialResult reports err if userID can fix it by signing in to
 // their own account on connectorID. A shared account needs an admin, and other
-// failures need no login, so neither is reported.
-func (l *LocalPDP) ReportCredentialDenial(userID, connectorID, harness string, err error) {
+// failures need no login, so neither is reported. A nil err means the login
+// works, so the next block is reported again.
+func (l *LocalPDP) ReportCredentialResult(userID, connectorID, harness string, err error) {
 	if l.sessionBlocks == nil || userID == "" {
+		return
+	}
+	if err == nil {
+		l.sessionBlocks.Resolved(userID, connectorID)
 		return
 	}
 	var denied *credrelease.DeniedError

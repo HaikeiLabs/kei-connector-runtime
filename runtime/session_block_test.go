@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -42,6 +43,10 @@ func TestSessionBlockReporterSendsOncePerQuietPeriod(t *testing.T) {
 		fail = errSessionBlockRefused
 		report("d", 6)
 		report("d", 6) // a refused one is not
+		r.Resolved("other", "d")
+		r.Resolved("u", "b")
+		report("d", 6) // only the login that works again is new
+		report("b", 7)
 	})
 }
 
@@ -82,7 +87,7 @@ func TestReportCredentialDenial(t *testing.T) {
 				got <- b
 				return nil
 			}, time.Now))
-			local.ReportCredentialDenial(tc.user, sessionBlockConnector, "pi", tc.err)
+			local.ReportCredentialResult(tc.user, sessionBlockConnector, "pi", tc.err)
 			if tc.want == "" {
 				select {
 				case b := <-got:
@@ -137,6 +142,40 @@ func TestCredentialReleaseReportsMissingLogin(t *testing.T) {
 	case extra := <-reports:
 		t.Fatalf("second report %s", extra)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// Signing in ends the quiet period, so being blocked again is reported again.
+func TestCredentialReleaseReportsNewBlockAfterLogin(t *testing.T) {
+	var connected atomic.Bool
+	reports := make(chan struct{}, 4)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == sessionBlocksPath:
+			reports <- struct{}{}
+		case connected.Load():
+			token := map[string]string{"provider": "gmail", "access_token": "gmail-token", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)}
+			_ = json.NewEncoder(w).Encode(map[string]any{"credentials": []any{token}, "credential": token})
+		default:
+			failure := map[string]string{"provider": "gmail", "reason": "NOT_CONNECTED"}
+			_ = json.NewEncoder(w).Encode(map[string]any{"failures": []any{failure}, "failure": failure})
+		}
+	}))
+	defer control.Close()
+
+	local, release := sessionBlockPDP(t, "per_user", control.URL)
+	local.SetSessionBlockReporter(NewSessionBlockReporter(control.URL, "runtime-token"))
+	release()
+	<-reports
+	connected.Store(true)
+	if got := release(); !strings.Contains(got, `"decision":"allow"`) {
+		t.Fatalf("after login: %s", got)
+	}
+	local.ReportCredentialResult("user-alice", sessionBlockConnector, "pi", &credrelease.DeniedError{Reason: "RECONNECT_REQUIRED"})
+	select {
+	case <-reports:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second block was not reported")
 	}
 }
 
