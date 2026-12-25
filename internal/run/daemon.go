@@ -65,11 +65,11 @@ type Daemon struct {
 	// subject and provider (credrelease.Store.Use); a session reaches only its
 	// own credentials.
 	UseCredential func(ctx context.Context, session, subject, provider string, fn func(token string) error) error
-	// ReportDenial, when set, is told that subject had no usable credential
-	// for a referenced connector. It must not block.
-	ReportDenial func(subject, connectorID, harness string, err error)
-	AppendAudit  func([]byte) error
-	AuditCrypto  *auditcrypto.Provider
+	// ReportCredential, when set, is told whether subject had a usable
+	// credential for a referenced connector: err is nil if so. It must not block.
+	ReportCredential func(subject, connectorID, harness string, err error)
+	AppendAudit      func([]byte) error
+	AuditCrypto      *auditcrypto.Provider
 	// Secrets resolves references to opaque_ref connectors from the bundle's
 	// connector descriptors. The serve daemon passes its shared
 	// credential cache, so a run never waits on the secret store.
@@ -303,12 +303,17 @@ func (d *Daemon) run(ctx context.Context, sessionID string, req daemonRunRequest
 			secrets = append(secrets, routeKey)
 		}
 		handedOutAt = time.Now().UTC()
+		if d.ReportCredential != nil {
+			for _, ref := range refs {
+				d.ReportCredential(subject, ref.ref.connectorID, req.HarnessKind, nil)
+			}
+		}
 		exitCode, spawnErr = spawn(ctx, argv, env, req.Dir, frames, secrets)
 	})
 	if err != nil {
 		var denied *credrelease.DeniedError
-		if d.ReportDenial != nil && errors.As(err, &denied) {
-			d.ReportDenial(subject, denied.ConnectorID, req.HarnessKind, denied)
+		if d.ReportCredential != nil && errors.As(err, &denied) {
+			d.ReportCredential(subject, denied.ConnectorID, req.HarnessKind, denied)
 		}
 		code, reason, connect := invoke.CredentialDenial(err)
 		done := deny(code, reason, 1, connectorIDs, fields)

@@ -402,10 +402,10 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 		local.SetCredentialStore(creds)
 		local.SetConnectorSecrets(secretResolver)
 		local.SetCommandRunner(&runcommand.Daemon{
-			Authorize:     local.ConnectorGrant,
-			UseCredential: local.UseCredential,
-			ReportDenial:  local.ReportCredentialDenial,
-			Secrets:       local.ConnectorSecrets(),
+			Authorize:        local.ConnectorGrant,
+			UseCredential:    local.UseCredential,
+			ReportCredential: local.ReportCredentialResult,
+			Secrets:          local.ConnectorSecrets(),
 			AppendAudit: func(record []byte) error {
 				emitFunc(record)
 				return nil
