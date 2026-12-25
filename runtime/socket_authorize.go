@@ -1625,12 +1625,12 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 				return nil
 			})
 		}
+		harness := ""
+		if req.Caller != nil && req.Caller.Harness != nil {
+			harness = *req.Caller.Harness
+		}
+		l.ReportCredentialResult(subject, req.Connector.ConnectorID, harness, releaseErr)
 		if releaseErr != nil {
-			harness := ""
-			if req.Caller != nil && req.Caller.Harness != nil {
-				harness = *req.Caller.Harness
-			}
-			l.ReportCredentialDenial(subject, req.Connector.ConnectorID, harness, releaseErr)
 			var denied *credrelease.DeniedError
 			var secretErr *invoke.SecretError
 			if errors.As(releaseErr, &secretErr) {
