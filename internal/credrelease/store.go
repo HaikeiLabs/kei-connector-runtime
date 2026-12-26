@@ -132,11 +132,16 @@ func (s *Store) flushLocked() {
 // made for, so a session that changed since then denies. The token is a copy
 // and fn must not retain or return it. If fn reports ErrProviderUnauthorized,
 // Use re-fetches that one provider through I11, retries fn once, and returns
-// a *DeniedError if the re-fetch or the retry fails. There is no other fetch.
+// a *DeniedError if the re-fetch or the retry fails. When the store holds no
+// credential for provider and the subject could fix that by connecting, Use
+// asks I11 for it once first, so connecting an account during a session takes
+// effect on the next call. There is no other fetch.
 func (s *Store) Use(ctx context.Context, subject, provider string, fn func(token string) error) error {
 	token, gen, err := s.take(subject, provider)
 	if err != nil {
-		return err
+		if token, err = s.recheck(ctx, provider, gen, err); err != nil {
+			return err
+		}
 	}
 	err = fn(token)
 	if !errors.Is(err, ErrProviderUnauthorized) {
@@ -153,6 +158,40 @@ func (s *Store) Use(ctx context.Context, subject, provider string, fn func(token
 		return &DeniedError{Provider: provider, Reason: ReasonProviderUnauthorized}
 	}
 	return err
+}
+
+// recheck asks I11 again for a provider the subject may have connected since
+// it was denied. It returns denied unchanged for any other denial, for a
+// credential the provider itself rejected, and when I11 cannot answer: an
+// outage must not replace a denial the subject can fix.
+func (s *Store) recheck(ctx context.Context, provider string, gen uint64, denied error) (string, error) {
+	var d *DeniedError
+	if !errors.As(denied, &d) || !d.Connect() || d.Reason == ReasonProviderUnauthorized {
+		return "", denied
+	}
+	s.mu.Lock()
+	subjectToken := s.subjectToken
+	current := s.gen == gen
+	s.mu.Unlock()
+	if !current {
+		return "", &DeniedError{Provider: provider, Reason: ReasonNoSession}
+	}
+
+	res, err := s.client.resolve(ctx, subjectToken, []string{provider})
+	defer zeroAll(res.tokens)
+	if err != nil {
+		return "", denied
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen {
+		return "", &DeniedError{Provider: provider, Reason: ReasonNoSession}
+	}
+	if err := s.replaceLocked(provider, res); err != nil {
+		return "", err
+	}
+	return string(s.tokens[provider]), nil
 }
 
 // reject drops provider's credential after a 401 on the retried call and

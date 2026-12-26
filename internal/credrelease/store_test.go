@@ -136,7 +136,7 @@ func TestStoreMakesExactlyOneI11CallAcrossManyUses(t *testing.T) {
 	}
 }
 
-func TestStoreUnheldProviderDeniesWithoutFetch(t *testing.T) {
+func TestStoreUnheldProviderChecksOnceThenDenies(t *testing.T) {
 	s, f := newTestStore(t, credentials(map[string]string{"github": canary}, map[string]string{"linear": ReasonReconnectRequired}))
 	if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
 		t.Fatal(err)
@@ -152,8 +152,72 @@ func TestStoreUnheldProviderDeniesWithoutFetch(t *testing.T) {
 			t.Fatalf("%s: callback ran without a credential", provider)
 		}
 	}
-	if got := f.count(); got != 1 {
-		t.Fatalf("I11 calls = %d, want 1 (no per-use fetch)", got)
+	if got := f.count(); got != 3 {
+		t.Fatalf("I11 calls = %d, want 3 (load + one check for each use)", got)
+	}
+}
+
+// A user who connects an account during a session is served on the next use,
+// whether the provider was reported as failed or not reported at all.
+func TestStoreUseAfterConnectingMidSession(t *testing.T) {
+	for name, reported := range map[string]map[string]string{
+		"never connected":    nil,
+		"not connected":      {"github": ReasonNotConnected},
+		"reconnect required": {"github": ReasonReconnectRequired},
+		"lifetime exceeded":  {"github": ReasonMaxLifetimeExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f := newTestStore(t,
+				credentials(nil, reported),
+				status(http.StatusServiceUnavailable),
+				credentials(nil, reported),
+				credentials(map[string]string{"github": canary}, nil),
+			)
+			if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
+				t.Fatal(err)
+			}
+			want := reported["github"]
+			if want == "" {
+				want = ReasonNotConnected
+			}
+			// An outage keeps the reason the user can act on.
+			for _, when := range []string{"during an outage", "still not connected"} {
+				err := s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
+				var denied *DeniedError
+				if !errors.As(err, &denied) || denied.Reason != want {
+					t.Fatalf("%s: err = %v, want %s", when, err, want)
+				}
+			}
+			for range 2 {
+				var got string
+				if err := s.Use(context.Background(), testSubject, "github", func(token string) error { got = token; return nil }); err != nil || got != canary {
+					t.Fatalf("after connecting: got credential = %v, err = %v", got == canary, err)
+				}
+			}
+			if got := f.count(); got != 4 {
+				t.Fatalf("I11 calls = %d, want 4 (load + three checks, then held)", got)
+			}
+			if p := f.calls[1].Providers; len(p) != 1 || p[0] != "github" {
+				t.Fatalf("check providers = %v, want [github]", p)
+			}
+		})
+	}
+}
+
+// A session that ends while the check is running gets no credential.
+func TestStoreFlushDuringCheckDenies(t *testing.T) {
+	var s *Store
+	s, _ = newTestStore(t, credentials(nil, nil), func(w http.ResponseWriter) {
+		s.Flush()
+		credentials(map[string]string{"github": canary}, nil)(w)
+	})
+	if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
+	var denied *DeniedError
+	if !errors.As(err, &denied) || denied.Reason != ReasonNoSession {
+		t.Fatalf("err = %v, want %s", err, ReasonNoSession)
 	}
 }
 
@@ -293,10 +357,15 @@ func TestStoreProvider401RefetchFailureDenies(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("callback ran %d times, want 1 (no retry after a failed re-fetch)", calls)
 			}
-			// The rejected credential is gone and is not fetched again.
+			// The rejected credential is gone. Only a denial the user can fix
+			// by reconnecting is checked again on the next use.
 			_ = s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
-			if got := f.count(); got != 2 {
-				t.Fatalf("I11 calls = %d, want 2", got)
+			want := 2
+			if denied.Connect() {
+				want = 3
+			}
+			if got := f.count(); got != want {
+				t.Fatalf("I11 calls = %d, want %d", got, want)
 			}
 			if strings.Contains(err.Error(), canary) {
 				t.Fatal("denial error carries I11 body")

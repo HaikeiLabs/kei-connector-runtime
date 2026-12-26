@@ -231,10 +231,11 @@ func TestServeSessionCredentialsNeverLeak(t *testing.T) {
 	if !strings.Contains(spool, "u-canary") {
 		t.Fatalf("audit spool has no session decision to check: %q", spool)
 	}
-	if calls.Load() != 5 {
-		// Initial load, the github 401 re-fetch, and three bounded attempts
+	if calls.Load() != 7 {
+		// Initial load, the github 401 re-fetch, one check each for the
+		// unconnected linear and slack, and three bounded attempts
 		// for the second session's transiently unavailable load.
-		t.Fatalf("I11 calls = %d, want 5", calls.Load())
+		t.Fatalf("I11 calls = %d, want 7", calls.Load())
 	}
 	if log := logs.String(); !strings.Contains(log, "credential_release_host=127.0.0.1") ||
 		!strings.Contains(log, "credential_release_request_id=") ||

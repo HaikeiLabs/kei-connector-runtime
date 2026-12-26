@@ -100,8 +100,9 @@ func TestReconnectHintStoredAfterFailedRefetch(t *testing.T) {
 			t.Fatalf("use %d denial = %#v", i, denied)
 		}
 	}
-	if calls != 2 {
-		t.Fatalf("requests = %d, want 2", calls)
+	// The load, the re-fetch after the 401, and the second use's check.
+	if calls != 3 {
+		t.Fatalf("requests = %d, want 3", calls)
 	}
 }
 
