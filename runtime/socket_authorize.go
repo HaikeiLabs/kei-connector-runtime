@@ -316,6 +316,8 @@ type LocalPDP struct {
 	// catalogFeatures is the catalog's advertised contract features (see
 	// CatalogFeatures). The socket sends nothing a catalog would reject.
 	catalogFeatures FeatureSource
+	// sessionBlocks reports missing connector logins; nil reports nothing.
+	sessionBlocks *SessionBlockReporter
 }
 
 // SetCatalogFeatures points the socket at the catalog's advertised contract
@@ -1623,6 +1625,11 @@ func (l *LocalPDP) handleCredentialRelease(w http.ResponseWriter, r *http.Reques
 				return nil
 			})
 		}
+		harness := ""
+		if req.Caller != nil && req.Caller.Harness != nil {
+			harness = *req.Caller.Harness
+		}
+		l.ReportCredentialResult(subject, req.Connector.ConnectorID, harness, releaseErr)
 		if releaseErr != nil {
 			var denied *credrelease.DeniedError
 			var secretErr *invoke.SecretError
