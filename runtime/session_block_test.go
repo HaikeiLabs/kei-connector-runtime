@@ -50,6 +50,31 @@ func TestSessionBlockReporterSendsOncePerQuietPeriod(t *testing.T) {
 	})
 }
 
+// A report that fails late does not end the quiet period of a newer one.
+func TestSessionBlockLateFailureKeepsNewerQuietPeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sent atomic.Int32
+		r := newSessionBlockReporter(func(context.Context, SessionBlock) error {
+			if sent.Add(1) == 1 {
+				time.Sleep(5 * time.Second)
+				return errors.New("down")
+			}
+			return nil
+		}, time.Now)
+		block := SessionBlock{UserID: "u", ConnectorID: "a"}
+		r.Report(block)
+		time.Sleep(time.Second)
+		r.Resolved("u", "a")
+		r.Report(block)
+		time.Sleep(10 * time.Second)
+		r.Report(block)
+		synctest.Wait()
+		if got := sent.Load(); got != 2 {
+			t.Fatalf("sent = %d, want 2", got)
+		}
+	})
+}
+
 func TestSessionBlockReportDoesNotWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newSessionBlockReporter(func(ctx context.Context, _ SessionBlock) error {
