@@ -68,7 +68,8 @@ var errSessionBlockRefused = errors.New("session block report refused")
 // quiet period, so the next blocked call tries again; a refused one does not.
 func (r *SessionBlockReporter) Report(block SessionBlock) {
 	key := sessionBlockKey{block.UserID, block.ConnectorID}
-	if !r.claim(key) {
+	claimed, ok := r.claim(key)
+	if !ok {
 		return
 	}
 	go func() {
@@ -76,15 +77,16 @@ func (r *SessionBlockReporter) Report(block SessionBlock) {
 		defer cancel()
 		if err := r.send(ctx, block); err != nil {
 			if !errors.Is(err, errSessionBlockRefused) {
-				r.release(key)
+				r.release(key, claimed)
 			}
 			slog.Warn("runtime_session_block_report_failed", "connector_id", block.ConnectorID, "error", err)
 		}
 	}()
 }
 
-// claim starts key's quiet period, or reports false if one is running.
-func (r *SessionBlockReporter) claim(key sessionBlockKey) bool {
+// claim starts key's quiet period and returns its start, or false if one is
+// running.
+func (r *SessionBlockReporter) claim(key sessionBlockKey) (time.Time, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
@@ -94,21 +96,26 @@ func (r *SessionBlockReporter) claim(key sessionBlockKey) bool {
 		}
 	}
 	if _, quiet := r.reported[key]; quiet {
-		return false
+		return time.Time{}, false
 	}
 	r.reported[key] = now
-	return true
+	return now, true
 }
 
 // Resolved ends the quiet period: the login works, so a later block is new.
 func (r *SessionBlockReporter) Resolved(userID, connectorID string) {
-	r.release(sessionBlockKey{userID, connectorID})
-}
-
-func (r *SessionBlockReporter) release(key sessionBlockKey) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.reported, key)
+	delete(r.reported, sessionBlockKey{userID, connectorID})
+}
+
+// release ends the quiet period that started at claimed, but not a newer one.
+func (r *SessionBlockReporter) release(key sessionBlockKey, claimed time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reported[key].Equal(claimed) {
+		delete(r.reported, key)
+	}
 }
 
 func postSessionBlock(ctx context.Context, client *http.Client, endpoint, token string, block SessionBlock) error {
