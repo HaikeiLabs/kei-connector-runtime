@@ -94,16 +94,19 @@ func TestResolveKSRules(t *testing.T) {
 			t.Fatalf("ks-only resolve = %s, want the first harness session %s", ks.TraceSessionID, a.TraceSessionID)
 		}
 	})
-	t.Run("ks only session is joined by the harness session that arrives later", func(t *testing.T) {
+	t.Run("harness session adopts the ks-only session that arrived earlier", func(t *testing.T) {
 		r := New()
 		sdk := mustResolve(t, r, Request{KSToken: "ks_late"})
 		h := mustResolve(t, r, Request{HarnessKind: "claude", HarnessSessionID: "native", KSToken: "ks_late"})
-		if h.TraceSessionID == sdk.TraceSessionID {
-			t.Fatalf("harness session reused the ks-only session %s; the harness key decides", sdk.TraceSessionID)
+		if h.TraceSessionID != sdk.TraceSessionID {
+			t.Fatalf("harness session minted %s instead of adopting the SDK's %s", h.TraceSessionID, sdk.TraceSessionID)
+		}
+		if h.Kind != "claude" || h.HarnessSessionID != "native" || h.Source != SourceHarness {
+			t.Fatalf("adopted session = %+v, want the harness fields", h)
 		}
 		again := mustResolve(t, r, Request{KSToken: "ks_late"})
 		if again.TraceSessionID != h.TraceSessionID {
-			t.Fatalf("ks key = %s, want it moved to the harness session %s", again.TraceSessionID, h.TraceSessionID)
+			t.Fatalf("ks key = %s, want the adopted session %s", again.TraceSessionID, h.TraceSessionID)
 		}
 	})
 	t.Run("same ks token without a harness id is stable", func(t *testing.T) {

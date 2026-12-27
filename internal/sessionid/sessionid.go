@@ -189,6 +189,25 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 
 	hk := harnessKey{kind: req.HarnessKind, native: req.HarnessSessionID}
 	e := r.live(r.harness[hk], now)
+	if e == nil && req.KSToken != "" && !req.PIDFallback {
+		// The harness key is unbound, but the token already names a live
+		// session without a harness key — minted by GET /v1/session for an
+		// SDK caller reading its position before the collector's first
+		// stamped record. Adopt that session as the harness session instead
+		// of minting a second one: minting would move the token to the new
+		// session and orphan a harness the SDK spawned from the old one.
+		// The harness key decides which session a record lands in either
+		// way; adoption only keeps the ID the SDK saw.
+		if cur := r.live(r.ks[kk], now); cur != nil && !cur.harnessKeyed {
+			cur.session.Kind = req.HarnessKind
+			cur.session.HarnessSessionID = req.HarnessSessionID
+			cur.session.Source = SourceHarness
+			cur.harnessKeyed = true
+			r.harness[hk] = cur.session.TraceSessionID
+			r.touch(cur, now)
+			return cur.session, true, nil
+		}
+	}
 	if e == nil {
 		changed = !req.PIDFallback
 		source := SourceHarness
