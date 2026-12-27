@@ -136,24 +136,81 @@ func TestStoreMakesExactlyOneI11CallAcrossManyUses(t *testing.T) {
 	}
 }
 
-func TestStoreUnheldProviderDeniesWithoutFetch(t *testing.T) {
+func TestStoreConnectableDenialResolvesProviderOnceMore(t *testing.T) {
 	s, f := newTestStore(t, credentials(map[string]string{"github": canary}, map[string]string{"linear": ReasonReconnectRequired}))
 	if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
 		t.Fatal(err)
 	}
-	for provider, want := range map[string]string{"linear": ReasonReconnectRequired, "slack": ReasonNotConnected} {
+	for _, tc := range []struct{ provider, want string }{
+		{"linear", ReasonReconnectRequired},
+		{"slack", ReasonNotConnected},
+	} {
 		called := false
-		err := s.Use(context.Background(), testSubject, provider, func(string) error { called = true; return nil })
+		err := s.Use(context.Background(), testSubject, tc.provider, func(string) error { called = true; return nil })
 		var denied *DeniedError
-		if !errors.As(err, &denied) || denied.Reason != want || !denied.Connect() {
-			t.Fatalf("%s: err = %v, want connect denial %s", provider, err, want)
+		if !errors.As(err, &denied) || denied.Reason != tc.want || !denied.Connect() {
+			t.Fatalf("%s: err = %v, want connect denial %s", tc.provider, err, tc.want)
 		}
 		if called {
-			t.Fatalf("%s: callback ran without a credential", provider)
+			t.Fatalf("%s: callback ran without a credential", tc.provider)
 		}
 	}
-	if got := f.count(); got != 1 {
-		t.Fatalf("I11 calls = %d, want 1 (no per-use fetch)", got)
+	// Each connectable denial resolved its one provider before denying.
+	if got := f.count(); got != 3 {
+		t.Fatalf("I11 calls = %d, want 3 (load + one resolve per denial)", got)
+	}
+	if p := f.calls[1].Providers; len(p) != 1 || p[0] != "linear" {
+		t.Fatalf("linear resolve providers = %v, want [linear]", p)
+	}
+	if p := f.calls[2].Providers; len(p) != 1 || p[0] != "slack" {
+		t.Fatalf("slack resolve providers = %v, want [slack]", p)
+	}
+	// The held github credential is still used without a fetch.
+	if err := s.Use(context.Background(), testSubject, "github", func(token string) error {
+		if token != canary {
+			return errors.New("wrong token")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(); got != 3 {
+		t.Fatalf("I11 calls after github use = %d, want 3", got)
+	}
+}
+
+func TestStoreUseResolvesAfterMidSessionConnect(t *testing.T) {
+	s, f := newTestStore(t,
+		credentials(map[string]string{"github": canary}, map[string]string{"gmail": ReasonNotConnected}),
+		credentials(map[string]string{"github": canary, "gmail": canary}, nil),
+	)
+	if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
+		t.Fatal(err)
+	}
+	// The user connected gmail after the session loaded. The next use
+	// resolves gmail once more and succeeds.
+	called := false
+	if err := s.Use(context.Background(), testSubject, "gmail", func(token string) error {
+		called = true
+		if token != canary {
+			t.Errorf("callback token = %q", token)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("use after mid-session connect: %v", err)
+	}
+	if !called {
+		t.Fatal("callback did not run")
+	}
+	if p := f.calls[1].Providers; len(p) != 1 || p[0] != "gmail" {
+		t.Fatalf("re-resolve providers = %v, want [gmail]", p)
+	}
+	// The resolved credential is held; later uses do not fetch again.
+	if err := s.Use(context.Background(), testSubject, "gmail", func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(); got != 2 {
+		t.Fatalf("I11 calls = %d, want 2 (load + one re-resolve)", got)
 	}
 }
 
@@ -213,14 +270,21 @@ func TestStoreProvider401RefetchesOnceRetriesOnceThenDenies(t *testing.T) {
 	if strings.Contains(err.Error(), canary) {
 		t.Fatal("denial error carries the credential")
 	}
-	// The rejected re-fetched credential is dropped: later uses deny
-	// without another fetch.
-	err = s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
-	if !errors.As(err, &denied) || denied.Reason != ReasonProviderUnauthorized {
-		t.Fatalf("later use err = %v", err)
+	// The rejected re-fetched credential is dropped, and the recorded
+	// PROVIDER_UNAUTHORIZED denial is connectable: a later use resolves
+	// github once more. The fixture now holds a good credential, so it
+	// succeeds and the credential is held again.
+	err = s.Use(context.Background(), testSubject, "github", func(token string) error {
+		if token != canary {
+			t.Errorf("later-use token = %q", token)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := f.count(); got != 2 {
-		t.Fatalf("I11 calls = %d after the denial, want 2", got)
+	if got := f.count(); got != 3 {
+		t.Fatalf("I11 calls = %d, want 3 (start + re-fetch + re-resolve)", got)
 	}
 }
 
@@ -273,30 +337,42 @@ func TestStoreProvider401RefetchSucceedsAndRetrySucceeds(t *testing.T) {
 }
 
 func TestStoreProvider401RefetchFailureDenies(t *testing.T) {
-	for name, reply := range map[string]func(http.ResponseWriter){
-		ReasonReconnectRequired: credentials(nil, map[string]string{"github": ReasonReconnectRequired}),
-		"UNAUTHENTICATED":       status(http.StatusUnauthorized),
-		"SUBJECT_UNLINKED":      status(http.StatusForbidden),
-		"UNAVAILABLE":           status(http.StatusServiceUnavailable),
+	for _, tc := range []struct {
+		name      string
+		reply     func(http.ResponseWriter)
+		refetches bool // the recorded denial is connectable: a later use re-resolves
+	}{
+		{ReasonReconnectRequired, credentials(nil, map[string]string{"github": ReasonReconnectRequired}), true},
+		{"UNAUTHENTICATED", status(http.StatusUnauthorized), false},
+		{"SUBJECT_UNLINKED", status(http.StatusForbidden), false},
+		{"UNAVAILABLE", status(http.StatusServiceUnavailable), false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			s, f := newTestStore(t, credentials(map[string]string{"github": canary}, nil), reply)
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newTestStore(t, credentials(map[string]string{"github": canary}, nil), tc.reply)
 			if err := s.Load(context.Background(), testSubject, testSubjectToken); err != nil {
 				t.Fatal(err)
 			}
 			calls := 0
 			err := s.Use(context.Background(), testSubject, "github", func(string) error { calls++; return errProvider401 })
 			var denied *DeniedError
-			if !errors.As(err, &denied) || denied.Reason != name {
-				t.Fatalf("err = %v, want denial %s", err, name)
+			if !errors.As(err, &denied) || denied.Reason != tc.name {
+				t.Fatalf("err = %v, want denial %s", err, tc.name)
 			}
 			if calls != 1 {
 				t.Fatalf("callback ran %d times, want 1 (no retry after a failed re-fetch)", calls)
 			}
-			// The rejected credential is gone and is not fetched again.
-			_ = s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
-			if got := f.count(); got != 2 {
-				t.Fatalf("I11 calls = %d, want 2", got)
+			// A later use resolves a connectable recorded denial once more
+			// before denying; a non-connectable one denies without a fetch.
+			err = s.Use(context.Background(), testSubject, "github", func(string) error { t.Fatal("callback ran"); return nil })
+			if !errors.As(err, &denied) || denied.Reason != tc.name {
+				t.Fatalf("later use err = %v, want denial %s", err, tc.name)
+			}
+			want := 2
+			if tc.refetches {
+				want = 3
+			}
+			if got := f.count(); got != want {
+				t.Fatalf("I11 calls = %d, want %d", got, want)
 			}
 			if strings.Contains(err.Error(), canary) {
 				t.Fatal("denial error carries I11 body")
