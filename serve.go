@@ -603,6 +603,10 @@ func (h *runtimeHTTPHandler) handleModels(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	profile, err := h.resolveSelectedModelProfile(ctx, r.URL.Query().Get("agent_id"), r.URL.Query().Get("profile_id"))
+	if errors.Is(err, keiruntime.ErrModelProfileLookupFailed) {
+		writeModelProfileLookupFailed(w, err)
+		return
+	}
 	if err != nil || profile == nil || profile.Status != "active" {
 		writeRuntimeError(w, http.StatusNotFound, "model_not_assigned", "no active assigned model profile was found")
 		return
@@ -633,6 +637,10 @@ func (h *runtimeHTTPHandler) handleModelConfig(w http.ResponseWriter, r *http.Re
 	defer cancel()
 
 	profile, err := h.resolveSelectedModelProfile(ctx, r.URL.Query().Get("agent_id"), r.URL.Query().Get("profile_id"))
+	if errors.Is(err, keiruntime.ErrModelProfileLookupFailed) {
+		writeModelProfileLookupFailed(w, err)
+		return
+	}
 	if err != nil {
 		slog.Warn("model_config_no_profile", "error", err)
 		w.Header().Set("Content-Type", "application/json")
@@ -805,6 +813,13 @@ func (h *runtimeHTTPHandler) resolveAssignedOrDefaultProfile(ctx context.Context
 		return nil, fmt.Errorf("runtime has no active model profile assigned to its default agent (or has no default agent assigned)")
 	}
 	return profile, nil
+}
+
+// writeModelProfileLookupFailed answers like GET /v1/model-profiles does when
+// its lookup fails, so a harness does not take an outage for "no profile".
+func writeModelProfileLookupFailed(w http.ResponseWriter, err error) {
+	slog.Warn("model_profile_lookup_failed", "error", err)
+	writeRuntimeError(w, http.StatusBadGateway, "model_profiles_unavailable", "model profiles could not be resolved")
 }
 
 func writeRuntimeError(w http.ResponseWriter, status int, code, message string) {

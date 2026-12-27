@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -46,6 +47,11 @@ type ModelProfileSummary struct {
 type ModelProfileList struct {
 	ModelProfiles []ModelProfileSummary `json:"model_profiles"`
 }
+
+// ErrModelProfileLookupFailed means the control plane could not be reached or
+// could not answer, so it is not known whether a profile is assigned. A later
+// lookup can succeed.
+var ErrModelProfileLookupFailed = errors.New("the control plane could not answer, try again")
 
 type ControlPlaneModelProfileClient interface {
 	GetRuntimeModelProfile(ctx context.Context, profileID string) (*ModelProfile, error)
@@ -186,7 +192,7 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 	}
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("model profile request failed: %w", err)
+		return nil, fmt.Errorf("model profile request failed: %w: %w", ErrModelProfileLookupFailed, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
@@ -195,8 +201,11 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, fmt.Errorf("model profile auth failed (status %d)", resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusConflict {
+		return nil, fmt.Errorf("model profile is not ready (status %d)", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("model profile request failed (status %d)", resp.StatusCode)
+		return nil, fmt.Errorf("model profile request failed (status %d): %w", resp.StatusCode, ErrModelProfileLookupFailed)
 	}
 
 	var profile struct {
@@ -215,7 +224,7 @@ func (c *controlPlaneModelProfileClient) getRuntimeModelProfile(ctx context.Cont
 		CredentialSource              string     `json:"credential_source,omitempty"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
-		return nil, fmt.Errorf("unmarshal model profile response: %w", err)
+		return nil, fmt.Errorf("unmarshal model profile response: %w: %w", ErrModelProfileLookupFailed, err)
 	}
 
 	result := &ModelProfile{
