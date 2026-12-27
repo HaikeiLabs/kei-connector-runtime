@@ -107,7 +107,7 @@ func TestCommandRunDenyPaths(t *testing.T) {
 // preflight_required before the daemon reaches credential release:
 // pkg/policybundle EvaluateSessionAt denies every connector operation on a
 // fresh v2 bundle, so credrelease.Store.Use's mid-session-connect recovery
-// is unreachable from `kei-proxy run` under a v2 bundle (HAI-1614). The run
+// is unreachable from `kei-proxy run` under a v2 bundle. The run denial
 // denial points the user to POST /v1/credentials:release, which re-fetches
 // and recovers. The decision itself is unchanged.
 func TestCommandRunPreflightRequiredPointsToCredentialsRelease(t *testing.T) {
