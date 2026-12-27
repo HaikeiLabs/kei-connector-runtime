@@ -130,13 +130,24 @@ func (s *Store) flushLocked() {
 // Use runs fn with the store's credential for provider, if the held
 // credentials belong to subject; a caller passes the subject its decision was
 // made for, so a session that changed since then denies. The token is a copy
-// and fn must not retain or return it. If fn reports ErrProviderUnauthorized,
-// Use re-fetches that one provider through I11, retries fn once, and returns
-// a *DeniedError if the re-fetch or the retry fails. There is no other fetch.
+// and fn must not retain or return it. A denial the subject can fix by
+// (re)connecting the provider (DeniedError.Connect) is re-resolved for that
+// one provider before Use denies: the user may have connected it after the
+// last fetch. If fn reports ErrProviderUnauthorized, Use re-fetches that one
+// provider through I11, retries fn once, and returns a *DeniedError if the
+// re-fetch or the retry fails. There is no other fetch.
 func (s *Store) Use(ctx context.Context, subject, provider string, fn func(token string) error) error {
 	token, gen, err := s.take(subject, provider)
 	if err != nil {
-		return err
+		var denied *DeniedError
+		if !errors.As(err, &denied) || !denied.Connect() {
+			return err
+		}
+		// The denial may be stale: the user may have connected the provider
+		// after the last fetch. Resolve this one provider once more.
+		if token, err = s.refetch(ctx, provider, gen); err != nil {
+			return err
+		}
 	}
 	err = fn(token)
 	if !errors.Is(err, ErrProviderUnauthorized) {
@@ -148,7 +159,8 @@ func (s *Store) Use(ctx context.Context, subject, provider string, fn func(token
 	err = fn(token)
 	if errors.Is(err, ErrProviderUnauthorized) {
 		// The re-fetched credential was rejected too. Drop it so no later
-		// use loops through another re-fetch; the session must reconnect.
+		// use hands out a known-rejected token; the session must reconnect,
+		// and a later use resolves the connectable denial once more.
 		s.reject(provider, gen)
 		return &DeniedError{Provider: provider, Reason: ReasonProviderUnauthorized}
 	}
