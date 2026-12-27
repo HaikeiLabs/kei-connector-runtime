@@ -263,6 +263,12 @@ warning and no record; the harness sends no `Authorization` header. A failed
 key read no longer fails the route with `500 credential_unavailable`: it
 answers `200` with `secret_ref` and `credential_error`.
 
+`{"status":"no_profile"}` means no active profile is assigned to the selected
+agent. When the control plane cannot be reached or fails (a 5xx or a 429), the
+route answers `502` with the error code `model_profiles_unavailable`, as
+`GET /v1/model-profiles` does; try again later. `GET /v1/models` does the same,
+and answers `404 model_not_assigned` when there is no active profile.
+
 Contract fixtures for each case live in `testdata/model-config/`.
 
 The `kei.authorize-response/v1` `decision` is `permit`, `deny`, or `unmatched`.
