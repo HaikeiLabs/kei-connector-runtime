@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/canonicaljson"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/shellword"
 )
 
@@ -82,15 +83,9 @@ func reportHook(ctx context.Context, rec Recorder, h Harness, stdin io.Reader, s
 			}
 		}
 	}
-	if len(args) > 0 && json.Valid(args) {
-		var normalized any
-		if json.Unmarshal(args, &normalized) == nil {
-			canonical, e := json.Marshal(normalized)
-			if e == nil {
-				sum := sha256.Sum256(canonical)
-				event.ArgsDigest = "sha256:" + hex.EncodeToString(sum[:])
-			}
-		}
+	if canonical, e := canonicaljson.Form(args); e == nil {
+		sum := sha256.Sum256(canonical)
+		event.ArgsDigest = "sha256:" + hex.EncodeToString(sum[:])
 	}
 	_ = rec.RecordHarnessEvent(ctx, event)
 	return nil

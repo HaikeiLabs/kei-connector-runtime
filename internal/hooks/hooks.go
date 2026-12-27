@@ -1,12 +1,12 @@
 package hooks
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/auditcrypto"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/canonicaljson"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
 )
@@ -64,17 +64,15 @@ func sessionLevelEvent(eventName string) bool {
 	return false
 }
 
-// CanonicalJSON decodes JSON and re-encodes it with deterministic object keys.
+// CanonicalJSON returns the form of tool arguments that is digested and
+// encrypted, or nil when raw is not a JSON value. The result may share memory
+// with raw.
 func CanonicalJSON(raw []byte) []byte {
-	var value any
-	if json.Unmarshal(bytes.TrimSpace(raw), &value) != nil {
-		return nil
-	}
-	b, err := json.Marshal(value)
+	form, err := canonicaljson.Form(raw)
 	if err != nil {
 		return nil
 	}
-	return b
+	return form
 }
 
 // WriteAudit sends a hook record to the runtime spool. Spool errors are

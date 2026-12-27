@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 )
@@ -45,5 +46,25 @@ func TestManifestFromDiscoveryUsesV4HarnessRoutes(t *testing.T) {
 		if tool.Route.HarnessExecutor.Executor == "" || tool.Route.HarnessExecutor.Registration == "" {
 			t.Fatalf("tool missing explicit harness route: %#v", tool)
 		}
+	}
+}
+
+func TestHookDigestKeepsLargeNumbers(t *testing.T) {
+	digest := func(args string) string {
+		r := &captureRecorder{}
+		in := `{"tool_name":"Write","tool_input":` + args + `,"session_id":"s","tool_use_id":"u"}`
+		if err := (ClaudeCodeAdapter{}).Hook(context.Background(), r, Harness{ID: "h-1", Kind: ClaudeCode}, strings.NewReader(in), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return r.event.ArgsDigest
+	}
+	if a, b := digest(`{"id":9007199254740992}`), digest(`{"id":9007199254740993}`); a == b {
+		t.Errorf("two numbers share the digest %s", a)
+	}
+	if a, b := digest(`{"b":0,"a":1.0}`), digest(`{"a":1,"b":-0}`); a != b {
+		t.Errorf("equal arguments have the digests %s and %s", a, b)
+	}
+	if digest(`{"n":1e309}`) == "" {
+		t.Error("no digest for a number beyond float64")
 	}
 }
