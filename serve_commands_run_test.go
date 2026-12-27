@@ -103,6 +103,29 @@ func TestCommandRunDenyPaths(t *testing.T) {
 	}
 }
 
+// A fresh v2 bundle denies every kei://connectors reference with
+// preflight_required before the daemon reaches credential release:
+// pkg/policybundle EvaluateSessionAt denies every connector operation on a
+// fresh v2 bundle, so credrelease.Store.Use's mid-session-connect recovery
+// is unreachable from `kei-proxy run` under a v2 bundle (HAI-1614). The run
+// denial points the user to POST /v1/credentials:release, which re-fetches
+// and recovers. The decision itself is unchanged.
+func TestCommandRunPreflightRequiredPointsToCredentialsRelease(t *testing.T) {
+	rig := newSocketRig(t)
+	helper := helperBinary(t)
+	rig.startSession(t)
+	code, stdout, stderr := runProxyRunCLI(t, rig.socket, map[string]string{"GH_TOKEN": githubTokenRef}, "--", helper)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "preflight_required") {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "/v1/credentials:release") {
+		t.Fatalf("run denial does not point to credentials:release: %s", stderr)
+	}
+	if i11, _ := rig.counts(); len(i11) != 1 {
+		t.Fatalf("I11 calls = %v, want only the session start (credential release not reached)", i11)
+	}
+}
+
 func TestCommandRunRequiresRuntimeTokenAndIdentityMode(t *testing.T) {
 	rig := newSocketRig(t)
 	req, _ := http.NewRequest(http.MethodPost, "http://unix/v1/commands:run", strings.NewReader(`{}`))

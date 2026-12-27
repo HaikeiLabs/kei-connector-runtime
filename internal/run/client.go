@@ -120,6 +120,11 @@ func finishRun(done runDone, stderr io.Writer) int {
 	switch done.ReasonCode {
 	case "no_session":
 		fmt.Fprintln(stderr, "Error: no active kei-proxy session; the harness must start one with PUT /v1/session (fail closed)")
+	case "preflight_required":
+		// A fresh v2 policy bundle denies every connector operation here
+		// (complete-plan preflight), so the session credential is never
+		// resolved. Point the user at the route that releases it.
+		fmt.Fprintln(stderr, "Error: run denied (preflight_required): the active v2 policy bundle decides connector operations only through complete-plan preflight; release the session credential with POST /v1/credentials:release on the runtime socket instead (fail closed)")
 	case "connector_not_connected", "connector_reconnect_required":
 		if safeRunReason(done.Reason) {
 			fmt.Fprintf(stderr, "Error: run denied (%s): %s\n", done.ReasonCode, done.Reason)
