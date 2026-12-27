@@ -2,9 +2,9 @@ name: Nightly fuzz
 
 # The formal property tests for longer than a pull request can wait: fuzzing of
 # the arguments digest and of the canonical form of arguments, the argument
-# canary with many random seeds, and long random plans for the recipient cache
-# and the audit spool. Pull requests run the committed seeds and short plans of
-# the same tests in ci.yaml.
+# canary with many random seeds, and long random plans for the recipient cache,
+# the audit spool and the transcript chunks. Pull requests run the committed
+# seeds and short plans of the same tests in ci.yaml.
 #
 # There is no pull_request trigger, so code from a fork never reaches this
 # self-hosted runner through this workflow. The runner has no cloud or cluster
@@ -78,6 +78,10 @@ jobs:
         env:
           KEI_SPOOL_KILL_ROUNDS: "100"
         run: go test ./runtime -run '^(TestSpoolProperties|TestSpoolSurvivesKilledWriters)$' -count 1 -timeout 10m -rapid.checks 300
+
+      - name: Every transcript record is in one chunk
+        if: ${{ !cancelled() }}
+        run: go test ./internal/transcript -run '^(TestEveryRecordIsInOneChunk|TestSealedChunksDoNotDependOnLaterRecords|TestRecordBoundCoversTheEncodedRecord|TestChunkLimitsHoldAtTheEdge|TestSourcesLoseNoRecord)$' -count 1 -timeout 10m -rapid.checks 500
 
       - name: Show the failing inputs
         if: failure()
