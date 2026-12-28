@@ -1,18 +1,16 @@
 package diagnostics
 
 import (
-	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	collecttrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 const testPiSession = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
@@ -64,23 +62,71 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	if !strings.Contains(payload, `"name":"agent.run"`) || !strings.Contains(payload, `"name":"kei-connector-runtime/traces"`) || !strings.Contains(payload, `"key":"kei.trace_session.id"`) || !strings.Contains(payload, `"key":"kei.agent_run.id"`) || strings.Contains(payload, "daemon-secret") || strings.Contains(payload, "operation.outcome") {
 		t.Fatalf("unsafe/invalid span payload: %s", payload)
 	}
-	var exported collecttrace.ExportTraceServiceRequest
-	if err := protojson.Unmarshal([]byte(payload), &exported); err != nil {
-		t.Fatal(err)
+	parsed, err := parseOTLPJSONContract([]byte(payload))
+	if err != nil {
+		t.Fatalf("HAI-1643 OTLP JSON parser contract rejected payload: %v", err)
 	}
-	span := exported.ResourceSpans[0].ScopeSpans[0].Spans[0]
 	start, _ := time.Parse(time.RFC3339Nano, "2026-12-17T12:00:00Z")
 	end, _ := time.Parse(time.RFC3339Nano, "2026-12-17T12:00:03Z")
-	if span.StartTimeUnixNano != uint64(start.UnixNano()) || span.EndTimeUnixNano != uint64(end.UnixNano()) {
-		t.Fatalf("span timestamps = %d..%d, want %d..%d", span.StartTimeUnixNano, span.EndTimeUnixNano, start.UnixNano(), end.UnixNano())
+	if parsed.start != strconv.FormatInt(start.UnixNano(), 10) || parsed.end != strconv.FormatInt(end.UnixNano(), 10) {
+		t.Fatalf("timestamps = %s..%s, want %d..%d", parsed.start, parsed.end, start.UnixNano(), end.UnixNano())
 	}
-	if allZero(span.TraceId) || allZero(span.SpanId) {
-		t.Fatal("OTel trace/span ID is zero")
-	}
-	keisession, _ := hex.DecodeString(strings.ReplaceAll(testPiSession, "-", ""))
-	keirun, _ := hex.DecodeString(strings.ReplaceAll(testPiRun, "-", ""))
-	if bytes.Equal(span.TraceId, keisession) || bytes.Equal(span.SpanId, keirun[:8]) || bytes.Equal(span.SpanId, keirun[8:]) {
+	keisession := strings.ReplaceAll(testPiSession, "-", "")
+	keirun := strings.ReplaceAll(testPiRun, "-", "")
+	if parsed.traceID == keisession || parsed.spanID == keirun[:16] || parsed.spanID == keirun[16:] {
 		t.Fatal("OTel IDs reused Kei IDs")
+	}
+}
+
+type parsedOTLPSpan struct{ traceID, spanID, start, end string }
+
+// parseOTLPJSONContract mirrors the receiver's critical HAI-1643 wire checks:
+// OTLP IDs are nonzero hexadecimal strings, and root spans omit parentSpanId.
+func parseOTLPJSONContract(body []byte) (parsedOTLPSpan, error) {
+	var doc struct {
+		ResourceSpans []struct {
+			ScopeSpans []struct {
+				Spans []struct {
+					TraceID      string  `json:"traceId"`
+					SpanID       string  `json:"spanId"`
+					ParentSpanID *string `json:"parentSpanId"`
+					Start        string  `json:"startTimeUnixNano"`
+					End          string  `json:"endTimeUnixNano"`
+				} `json:"spans"`
+			} `json:"scopeSpans"`
+		} `json:"resourceSpans"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return parsedOTLPSpan{}, err
+	}
+	if len(doc.ResourceSpans) != 1 || len(doc.ResourceSpans[0].ScopeSpans) != 1 || len(doc.ResourceSpans[0].ScopeSpans[0].Spans) != 1 {
+		return parsedOTLPSpan{}, fmt.Errorf("unexpected span cardinality")
+	}
+	span := doc.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	trace, err := hex.DecodeString(span.TraceID)
+	if err != nil || len(span.TraceID) != 32 || strings.ToLower(span.TraceID) != span.TraceID || allZero(trace) {
+		return parsedOTLPSpan{}, fmt.Errorf("invalid OTLP traceId")
+	}
+	id, err := hex.DecodeString(span.SpanID)
+	if err != nil || len(span.SpanID) != 16 || strings.ToLower(span.SpanID) != span.SpanID || allZero(id) {
+		return parsedOTLPSpan{}, fmt.Errorf("invalid OTLP spanId")
+	}
+	if span.ParentSpanID != nil {
+		return parsedOTLPSpan{}, fmt.Errorf("root span unexpectedly has parentSpanId")
+	}
+	if _, err := strconv.ParseUint(span.Start, 10, 64); err != nil {
+		return parsedOTLPSpan{}, err
+	}
+	if _, err := strconv.ParseUint(span.End, 10, 64); err != nil {
+		return parsedOTLPSpan{}, err
+	}
+	return parsedOTLPSpan{traceID: span.TraceID, spanID: span.SpanID, start: span.Start, end: span.End}, nil
+}
+
+func TestPiRunSpanParserContractRejectsProtoJSONBase64IDs(t *testing.T) {
+	payload := []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"AAECAwQFBgcICQoLDA0ODw==","spanId":"AAECAwQFBgc=","startTimeUnixNano":"1","endTimeUnixNano":"2"}]}]}]}`)
+	if _, err := parseOTLPJSONContract(payload); err == nil {
+		t.Fatal("base64 protojson IDs passed hex-only receiver contract")
 	}
 }
 

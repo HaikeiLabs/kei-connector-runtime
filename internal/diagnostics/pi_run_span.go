@@ -4,19 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	collecttrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
-	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
-	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
-	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 const (
@@ -61,6 +57,45 @@ type piRunPair struct {
 	start, end   time.Time
 	receivedAt   time.Time
 	outcome      string
+}
+
+type otlpStringValue struct {
+	StringValue string `json:"stringValue"`
+}
+type otlpKeyValue struct {
+	Key   string          `json:"key"`
+	Value otlpStringValue `json:"value"`
+}
+type otlpTraceSpan struct {
+	TraceID           string         `json:"traceId"`
+	SpanID            string         `json:"spanId"`
+	Name              string         `json:"name"`
+	Kind              int            `json:"kind"`
+	StartTimeUnixNano string         `json:"startTimeUnixNano"`
+	EndTimeUnixNano   string         `json:"endTimeUnixNano"`
+	Attributes        []otlpKeyValue `json:"attributes,omitempty"`
+	Status            struct {
+		Code int `json:"code"`
+	} `json:"status"`
+}
+type otlpTraceScopeSpans struct {
+	Scope struct {
+		Name string `json:"name"`
+	} `json:"scope"`
+	Spans []otlpTraceSpan `json:"spans"`
+}
+type otlpTraceResourceSpans struct {
+	Resource struct {
+		Attributes []otlpKeyValue `json:"attributes"`
+	} `json:"resource"`
+	ScopeSpans []otlpTraceScopeSpans `json:"scopeSpans"`
+}
+type otlpTraceRequest struct {
+	ResourceSpans []otlpTraceResourceSpans `json:"resourceSpans"`
+}
+
+func otlpKV(key, value string) otlpKeyValue {
+	return otlpKeyValue{Key: key, Value: otlpStringValue{StringValue: value}}
 }
 
 type PiRunSpanExporter struct {
@@ -152,16 +187,23 @@ func (e *PiRunSpanExporter) export(p piRunPair) bool {
 	if err := randomNonZero(spanID[:]); err != nil {
 		return false
 	}
-	status := &tracepb.Status{}
+	statusCode := 0 // UNSET; unknown or missing outcome is not success.
 	if p.outcome == "success" {
-		status.Code = tracepb.Status_STATUS_CODE_OK
+		statusCode = 1
 	}
 	if p.outcome == "error" {
-		status.Code = tracepb.Status_STATUS_CODE_ERROR
+		statusCode = 2
 	}
-	span := &tracepb.Span{TraceId: traceID[:], SpanId: spanID[:], Name: "agent.run", Kind: tracepb.Span_SPAN_KIND_INTERNAL, StartTimeUnixNano: uint64(p.start.UnixNano()), EndTimeUnixNano: uint64(p.end.UnixNano()), Status: status, Attributes: []*commonpb.KeyValue{stringKeyValue("kei.trace_session.id", p.session), stringKeyValue("kei.agent_run.id", p.run)}}
-	request := &collecttrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{stringKeyValue("service.name", "kei-connector-runtime"), stringKeyValue("service.namespace", "kei")}}, ScopeSpans: []*tracepb.ScopeSpans{{Scope: &commonpb.InstrumentationScope{Name: "kei-connector-runtime/traces"}, Spans: []*tracepb.Span{span}}}}}}
-	body, err := (protojson.MarshalOptions{UseEnumNumbers: true}).Marshal(request)
+	span := otlpTraceSpan{TraceID: hex.EncodeToString(traceID[:]), SpanID: hex.EncodeToString(spanID[:]), Name: "agent.run", Kind: 1, StartTimeUnixNano: strconv.FormatInt(p.start.UnixNano(), 10), EndTimeUnixNano: strconv.FormatInt(p.end.UnixNano(), 10), Attributes: []otlpKeyValue{otlpKV("kei.trace_session.id", p.session), otlpKV("kei.agent_run.id", p.run)}}
+	span.Status.Code = statusCode
+	var request otlpTraceRequest
+	request.ResourceSpans = append(request.ResourceSpans, otlpTraceResourceSpans{})
+	rs := &request.ResourceSpans[0]
+	rs.Resource.Attributes = []otlpKeyValue{otlpKV("service.name", "kei-connector-runtime"), otlpKV("service.namespace", "kei")}
+	rs.ScopeSpans = append(rs.ScopeSpans, otlpTraceScopeSpans{})
+	rs.ScopeSpans[0].Scope.Name = "kei-connector-runtime/traces"
+	rs.ScopeSpans[0].Spans = []otlpTraceSpan{span}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return false
 	}
