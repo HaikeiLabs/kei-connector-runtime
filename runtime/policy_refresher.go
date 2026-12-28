@@ -20,6 +20,9 @@ const (
 	// failureLogInterval suppresses repeated failure logs: at most one log
 	// per N polls while the store state does not change.
 	failureLogInterval = 10
+	// firstIdentityRetry is the wait after the first identity request that
+	// got no answer. It doubles with each further one.
+	firstIdentityRetry = 2 * time.Second
 )
 
 // PolicyRefresher keeps the persisted bundle current inside `kei-proxy serve`
@@ -27,6 +30,10 @@ const (
 // [30 s, 300 s] with ±10 % jitter, and holds the state directory's refresher
 // lock so only one process refreshes. A failed refresh never replaces the
 // active bundle; it ages into stale_but_valid and then expires on time.
+//
+// Until the control plane has answered the first identity request, decisions
+// deny for lack of an assigned agent. So that request is repeated after 2 s,
+// 4 s and so on, up to the poll interval.
 type PolicyRefresher struct {
 	cfg     PolicyConfig
 	timeout time.Duration
@@ -61,6 +68,10 @@ type PolicyRefresher struct {
 	lastFailureState policybundle.State
 	// failureLogTick counts consecutive failure polls; reset on success.
 	failureLogTick int
+	// answered is set once an identity request of this run got an answer, a
+	// revocation included. identityRetry is the last wait before that.
+	answered      bool
+	identityRetry time.Duration
 	// stateDirClaimed means the caller already holds the refresher lock
 	// through ClaimStateDir, so Run must not take it again.
 	stateDirClaimed bool
@@ -129,6 +140,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		switch {
 		case err == nil && refreshed != nil:
 			identity = refreshed
+			r.answered = true
 			if r.OnIdentity != nil {
 				r.OnIdentity(identity)
 			}
@@ -136,6 +148,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 			r.RevokeState()
 			r.notify(ErrInstallationRevoked)
 			identity = nil
+			r.answered = true
 		case ctx.Err() == nil && identity == nil:
 			slog.Warn("policy refresher identity unavailable; runtime stays deny-only until it resolves", "error", err)
 		}
@@ -166,9 +179,19 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.After(r.Jitter(PollInterval(store, identity))):
+		case <-r.After(r.Jitter(r.nextWait(PollInterval(store, identity)))):
 		}
 	}
+}
+
+// nextWait returns how long to wait before the next identity request: poll, or
+// less while no request of this run got an answer.
+func (r *PolicyRefresher) nextWait(poll time.Duration) time.Duration {
+	if r.answered {
+		return poll
+	}
+	r.identityRetry = min(max(2*r.identityRetry, firstIdentityRetry), poll)
+	return r.identityRetry
 }
 
 // seedIdentityFromStore tries to build an Identity from the persisted policy
@@ -196,8 +219,11 @@ func seedIdentityFromStore(store *policybundle.Store, now time.Time) *Identity {
 		ID:          status.Audience.InstallationID,
 		OrgID:       status.Audience.OrgID,
 		WorkspaceID: &status.Audience.WorkspaceID,
-		// AgentID is unknown without whoami; it is not needed for
-		// evaluator construction or for policy decisions.
+		// AgentID and AgentIDs stay empty: only whoami knows the assigned
+		// agents. The evaluator can be built without them, but it denies
+		// every tool call with agent_not_assigned until whoami answers. They
+		// are not kept on disk on purpose: an agent that was unassigned
+		// since could then permit calls.
 	}
 }
 
