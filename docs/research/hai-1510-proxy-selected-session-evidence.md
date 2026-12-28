@@ -4,9 +4,11 @@
 
 ## Source and limits
 
-This worktree starts at local commit `120cff3557419c5207c635a7c99bb64d6323c82e`, tree `83bbab6cf520b57b308c159d5c0487c4f6b7d342`. Coordinator verification reports remote `main` at `c1d726af` with that same tree. These are distinct commit IDs and histories; this worktree does **not** claim `120cff3` is a descendant of or identical in history to `c1d726af`.
+Merged design discussion: [PR #1479](https://github.com/HaikeiLabs/kei-connector-runtime/pull/1479). This worktree starts at local commit `120cff3557419c5207c635a7c99bb64d6323c82e`, tree `83bbab6cf520b57b308c159d5c0487c4f6b7d342`. Coordinator verification reports remote `main` at `c1d726af` with that same tree. These are distinct commit IDs and histories; this worktree does **not** claim `120cff3` is a descendant of or identical in history to `c1d726af`.
 
 At this tree, `pkg/pdp/session.go` has a private `selectSnapshot` that copies selected fields while holding lifecycle and entry locks. It excludes `Token` and `Enrollment`, and the selection is active-lifecycle-only. It can return `StatusUnlinked` or other non-revoked status. Its result does not prove human eligibility, sender provenance, or authorization. The current `Subject`/`idSession` have no trusted root/delegated provenance, parent, or authority deadline. `Create`/`CreatePinned` accept ordinary `Subject` values and do not distinguish trusted session origins. Service principals are represented by `SubjectKind == "service_principal"`; this is not a human identity and must never be relabeled as one.
+
+The root/delegated provenance, workspace-bound human evidence, issuer-owned parent/deadline, and same-generation binding below are **requirements for a future trusted flow**, not capabilities established by runtime #509 or by its returned snapshot. In particular, #509 does not establish consistency between a session-pinned `AgentID` and the authenticated installation's assignment; that is a required future cross-boundary check, not a fact conveyed by the snapshot.
 
 ## Logical evidence to preserve (not field names or wire format)
 
@@ -17,7 +19,7 @@ A future proxy-selected immutable value would need to bind, as one selection fro
 - **Authenticated sender installation:** derived from the runtime credential/authenticated runtime identity at the trusted boundary. It is not accepted from request data. This is an installation-bound proxy assertion, not independent Pod/process attestation.
 - **Explicit provenance kind:** exactly root or delegated. Unknown/missing provenance is not root and cannot be upgraded based on absent parent fields, current linkage, or old sessions.
 - **Issuer-owned ancestry and bound:** root has no parent and no inherited delegated deadline; delegated carries the exact issuer-recognized parent reference and inherited authority deadline associated with the verified receiver activation. The issuer, not the proxy request, remains authoritative for parent status and deadline. Runtime cannot invent, replace, or extend either.
-- **Selection context:** enough internal/session-generation context to ensure the selected subject, agent, and provenance came from the same active session record. The local session ID may be a correlation reference, but is not portable proof and does not identify a session to the issuer.
+- **Selection context:** enough internal/session-generation context to ensure the selected subject, agent, and provenance came from the same active session record. This is an internal consistency requirement, not a requirement for a portable session ID, epoch, new proof, or any particular selected wire mechanism. The local session ID may be a correlation reference, but is not portable proof and does not identify a session to the issuer.
 
 These are semantic requirements only. Whether/how the session record stores provenance, which issuer evidence is retained locally, snapshot serialization, and any request identifier/digest remain unapproved.
 
