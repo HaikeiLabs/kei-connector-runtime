@@ -37,7 +37,7 @@ type DecisionFlushResult struct {
 	// (status, reason, message). It never carries record contents.
 	CatalogRejection string
 	// Canonical lists the trace sessions and agent runs the catalog kept in
-	// place of the ones submitted (first wins, ADR-054 §2).
+	// place of the ones submitted (the first accepted IDs win).
 	Canonical CanonicalIDs
 }
 
@@ -132,8 +132,8 @@ func decisionFlushResponseError(resp *http.Response) error {
 // and its 400 body names the failed check, not the record at fault (the
 // audit_records handler answers "invalid request body" without pointing at a
 // record), so one record the catalog will never accept — for example an empty
-// invoking_subject on an older catalog build — would hold the spool forever
-// (HAI-928). A batch the catalog rejects is therefore split in halves until
+// invoking_subject on an older catalog build — would hold the spool forever.
+// A batch the catalog rejects is therefore split in halves until
 // each rejected record stands alone and is quarantined; the rest ship.
 func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (DecisionFlushResult, error) {
 	var res DecisionFlushResult
@@ -727,7 +727,7 @@ type Collector struct {
 	HarnessAuditClient HarnessAuditFlushClient
 	CredentialClient   CredentialFlushClient
 	// trace stamps decision and harness_tool records with their trace
-	// session (ADR-054). Nil in the standalone `kei-proxy collector`, which
+	// session. Nil in the standalone `kei-proxy collector`, which
 	// does not own the state directory; see EnableTraceStamping.
 	trace *TraceStamper
 	// Owner, when set, keeps records of another installation from being sent.
