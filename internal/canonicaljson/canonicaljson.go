@@ -19,12 +19,17 @@
 package canonicaljson
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
+	"io"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -40,117 +45,136 @@ const maxExponentDigits = 100
 // of the result are bounded by the length of raw. It does not change raw, and
 // the result may share memory with it.
 func Form(raw []byte) ([]byte, error) {
+	if !utf8.Valid(raw) {
+		return asSent(raw)
+	}
+	// The value is written as it is read, with its members in the order sent.
+	// Members that are out of order are moved at the end. There is no tree of
+	// the value, which would take many times its size.
+	in, out := string(raw), make([]byte, 0, len(raw))
+	var open []member     // of the objects that d is inside of
+	var unsorted []object // in out
+	d := jsontext.NewDecoder(bytes.NewBuffer(raw), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	for {
+		// n counts the items before this one, keys and values alike.
+		parent, n := d.StackIndex(d.StackDepth())
+		kind := d.PeekKind()
+		if parent == '{' && n > 0 && n%2 == 0 {
+			open[len(open)-1].end = len(out)
+		}
+		switch {
+		case parent == jsontext.KindInvalid && n > 0: // after the value
+			if _, err := d.ReadToken(); err != io.EOF {
+				return nil, ErrInvalid
+			}
+			if len(unsorted) == 0 {
+				return out, nil
+			}
+			slices.SortFunc(unsorted, func(a, b object) int { return a.start - b.start })
+			return arrange(make([]byte, 0, len(out)), out, unsorted, 0, len(out)), nil
+		case kind == '}' || kind == ']' || n == 0:
+		case parent == '{' && n%2 == 1:
+			out = append(out, ':')
+		default:
+			out = append(out, ',')
+		}
+		switch kind {
+		case '{', '[', ']', '}':
+			if _, err := d.ReadToken(); err != nil {
+				return nil, ErrInvalid
+			}
+			if kind == '}' {
+				first := len(open) - int(n/2)
+				if members := open[first:]; !inOrder(members) {
+					o := object{start: members[0].start - 1, end: len(out)}
+					o.members = sorted(members)
+					unsorted = append(unsorted, o)
+				}
+				open = open[:first]
+			}
+			out = append(out, byte(kind))
+			continue
+		}
+		token, err := d.ReadValue()
+		if err != nil {
+			return nil, ErrInvalid
+		}
+		end := int(d.InputOffset())
+		value := in[end-len(token) : end]
+		switch kind {
+		case '"':
+			s := text(value[1 : len(value)-1])
+			if parent == '{' && n%2 == 0 {
+				open = append(open, member{key: s, start: len(out)})
+			}
+			out = appendString(out, s)
+		case '0':
+			if _, _, exponent, _ := split(value); len(exponent) > maxExponentDigits {
+				return asSent(raw)
+			}
+			out = appendNumber(out, value)
+		default:
+			out = append(out, value...)
+		}
+	}
+}
+
+// asSent returns raw as its own form.
+func asSent(raw []byte) ([]byte, error) {
 	if !json.Valid(raw) {
 		return nil, ErrInvalid
 	}
-	if !utf8.Valid(raw) {
-		return raw, nil
-	}
-	r := reader{in: string(raw)}
-	r.scan()
-	if r.exponentTooLong {
-		return raw, nil
-	}
-	slices.SortFunc(r.unsorted, func(a, b object) int { return a.start - b.start })
-	r.pos, r.out = 0, make([]byte, 0, len(raw))
-	r.write()
-	return r.out, nil
+	return raw, nil
 }
 
-// reader reads a value that json.Valid and utf8.Valid have accepted, twice:
-// scan finds the objects whose keys are not in order yet, and write writes the
-// form. It holds no tree of the value, which would take many times its size.
-type reader struct {
-	in              string
-	pos             int
-	exponentTooLong bool
-	open            []member // of the objects that scan is inside of
-	unsorted        []object
-	out             []byte
-}
-
-// object is an object whose members have to be written in another order.
+// object is an object that was written with its members out of order. start is
+// the position of its opening brace and end that of its closing one.
 type object struct {
 	start, end int
 	members    []member
 }
 
-// member is one key, as reader.text returns it, and where its value starts.
+// member is one key, as text returns it, and where the member was written.
 type member struct {
-	key   string
-	value int
+	key        string
+	start, end int
 }
 
-// next skips white space and returns the byte after it without consuming it.
-func (r *reader) next() byte {
-	for {
-		switch c := r.in[r.pos]; c {
-		case ' ', '\t', '\r', '\n':
-			r.pos++
-		default:
-			return c
+// inOrder reports whether the members are sorted and no two keys are equal.
+func inOrder(members []member) bool {
+	for i := 1; i < len(members); i++ {
+		if members[i-1].key >= members[i].key {
+			return false
 		}
-	}
-}
-
-// more reports whether an array or object has another item, and moves to it.
-// Otherwise it moves past the end.
-func (r *reader) more(end byte) bool {
-	switch r.next() {
-	case end:
-		r.pos++
-		return false
-	case ',':
-		r.pos++
-		r.next()
 	}
 	return true
 }
 
-// key reads a member's key and moves to its value.
-func (r *reader) key() string {
-	key := r.text()
-	r.next()
-	r.pos++ // the colon
-	return key
-}
-
-// scan moves past one value.
-func (r *reader) scan() {
-	switch r.next() {
-	case '[':
-		r.pos++
-		for r.more(']') {
-			r.scan()
+// arrange appends in[start:end] to out, with the members of the unsorted
+// objects in it in order.
+func arrange(out, in []byte, unsorted []object, start, end int) []byte {
+	for {
+		i, _ := slices.BinarySearchFunc(unsorted, start, func(o object, start int) int { return o.start - start })
+		if i == len(unsorted) || unsorted[i].start >= end {
+			return append(out, in[start:end]...)
 		}
-	case '{':
-		o, first, sorted := object{start: r.pos}, len(r.open), true
-		r.pos++
-		for r.more('}') {
-			m := member{key: r.key(), value: r.pos}
-			sorted = sorted && (len(r.open) == first || r.open[len(r.open)-1].key < m.key)
-			r.open = append(r.open, m)
-			r.scan()
+		o := unsorted[i]
+		out = append(out, in[start:o.start+1]...)
+		for i, m := range o.members {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = arrange(out, in, unsorted, m.start, m.end)
 		}
-		if !sorted {
-			o.end, o.members = r.pos, inOrder(r.open[first:])
-			r.unsorted = append(r.unsorted, o)
-		}
-		r.open = r.open[:first]
-	case '"':
-		r.quoted()
-	default:
-		if _, _, exponent, _ := split(r.token()); len(exponent) > maxExponentDigits {
-			r.exponentTooLong = true
-		}
+		start = o.end
 	}
 }
 
-// inOrder returns the members to write, sorted.
-func inOrder(members []member) []member {
+// sorted returns the members to write, in order.
+func sorted(members []member) []member {
 	// Byte order is code point order, for the surrogates of text too.
 	slices.SortFunc(members, func(a, b member) int {
-		return cmp.Or(strings.Compare(a.key, b.key), a.value-b.value)
+		return cmp.Or(strings.Compare(a.key, b.key), a.start-b.start)
 	})
 	last := members[:0]
 	for i, m := range members {
@@ -162,81 +186,10 @@ func inOrder(members []member) []member {
 	return slices.Clone(last)
 }
 
-// write writes the form of one value to out and moves past the value.
-func (r *reader) write() {
-	switch c := r.next(); c {
-	case '[':
-		r.pos++
-		r.out = append(r.out, '[')
-		for i := 0; r.more(']'); i++ {
-			if i > 0 {
-				r.out = append(r.out, ',')
-			}
-			r.write()
-		}
-		r.out = append(r.out, ']')
-	case '{':
-		r.out = append(r.out, '{')
-		i, unsorted := slices.BinarySearchFunc(r.unsorted, r.pos, func(o object, start int) int { return o.start - start })
-		if unsorted {
-			o := r.unsorted[i]
-			for i, m := range o.members {
-				r.pos = m.value
-				r.member(i, m.key)
-			}
-			r.pos = o.end
-		} else {
-			r.pos++
-			for i := 0; r.more('}'); i++ {
-				r.member(i, r.key())
-			}
-		}
-		r.out = append(r.out, '}')
-	case '"':
-		r.out = appendString(r.out, r.text())
-	case 't', 'f', 'n':
-		r.out = append(r.out, r.token()...)
-	default:
-		r.out = appendNumber(r.out, r.token())
-	}
-}
-
-// member writes one member, whose value is next.
-func (r *reader) member(i int, key string) {
-	if i > 0 {
-		r.out = append(r.out, ',')
-	}
-	r.out = append(appendString(r.out, key), ':')
-	r.write()
-}
-
-// token reads a number or a literal.
-func (r *reader) token() string {
-	start := r.pos
-	for r.pos < len(r.in) && strings.IndexByte(" \t\r\n,]}", r.in[r.pos]) < 0 {
-		r.pos++
-	}
-	return r.in[start:r.pos]
-}
-
-// quoted reads a string and returns what is between its quotes.
-func (r *reader) quoted() string {
-	r.pos++
-	start := r.pos
-	for r.in[r.pos] != '"' {
-		if r.in[r.pos] == '\\' {
-			r.pos++
-		}
-		r.pos++
-	}
-	r.pos++
-	return r.in[start : r.pos-1]
-}
-
-// text reads a string. An unpaired surrogate becomes the three bytes UTF-8
-// would give it, which valid UTF-8 input cannot contain.
-func (r *reader) text() string {
-	in := r.quoted()
+// text returns the string that is written as in between its quotes. An unpaired
+// surrogate becomes the three bytes UTF-8 would give it, which valid UTF-8
+// input cannot contain.
+func text(in string) string {
 	if strings.IndexByte(in, '\\') < 0 {
 		return in
 	}
@@ -260,14 +213,14 @@ func (r *reader) text() string {
 		}
 		unit := codeUnit(in)
 		in = in[4:]
-		if isHigh(unit) && strings.HasPrefix(in, `\u`) {
-			if low := codeUnit(in[2:]); isLow(low) {
-				out.WriteRune(0x10000 + (unit-0xD800)<<10 + (low - 0xDC00))
+		if strings.HasPrefix(in, `\u`) {
+			if pair := utf16.DecodeRune(unit, codeUnit(in[2:])); pair != utf8.RuneError {
+				out.WriteRune(pair)
 				in = in[6:]
 				continue
 			}
 		}
-		if isHigh(unit) || isLow(unit) {
+		if utf16.IsSurrogate(unit) {
 			out.Write([]byte{0xED, byte(0x80 | unit>>6&0x3F), byte(0x80 | unit&0x3F)})
 			continue
 		}
@@ -275,27 +228,15 @@ func (r *reader) text() string {
 	}
 }
 
-func isHigh(unit rune) bool { return unit >= 0xD800 && unit <= 0xDBFF }
-func isLow(unit rune) bool  { return unit >= 0xDC00 && unit <= 0xDFFF }
-
 // codeUnit is the value of the four hex digits that s starts with.
 func codeUnit(s string) rune {
-	var n rune
-	for _, c := range s[:4] {
-		switch {
-		case c <= '9':
-			c -= '0'
-		default:
-			c = c | 0x20 - 'a' + 10
-		}
-		n = n<<4 | c
-	}
-	return n
+	n, _ := strconv.ParseUint(s[:4], 16, 16)
+	return rune(n)
 }
 
 const hexDigits = "0123456789abcdef"
 
-// appendString writes what reader.text returned.
+// appendString writes what text returned.
 func appendString(out []byte, s string) []byte {
 	escape := func(unit rune) {
 		out = append(out, '\\', 'u', hexDigits[unit>>12&0xF], hexDigits[unit>>8&0xF], hexDigits[unit>>4&0xF], hexDigits[unit&0xF])

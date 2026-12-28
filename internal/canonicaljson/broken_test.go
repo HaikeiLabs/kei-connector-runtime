@@ -21,7 +21,7 @@ const (
 	brokenRunMemory = 1 << 30
 	brokenRunEnv    = "KEI_TEST_BROKEN_RULE"
 	overMemory      = "stopped: over the memory limit"
-	loopingRule     = "writing goes on after a sorted object"
+	loopingRule     = "copying goes on after a sorted object"
 )
 
 func TestMain(m *testing.M) {
@@ -72,24 +72,30 @@ func TestBrokenRulesAreCaught(t *testing.T) {
 		{"exponent limit is 100 digits", `maxExponentDigits = 100`, `maxExponentDigits = 101`},
 		{"exponent limit is not lower", `maxExponentDigits = 100`, `maxExponentDigits = 99`},
 		{"leading zeros do not count", `strings.TrimLeft(exponent, "+0")`, `strings.TrimLeft(exponent, "+")`},
-		{"over the limit is as sent, not refused", "if r.exponentTooLong {\n\t\treturn raw, nil", "if r.exponentTooLong {\n\t\treturn nil, ErrInvalid"},
-		{"over the limit, all of it is as sent", `r.exponentTooLong = true`, `r.exponentTooLong = false`},
+		{"over the limit is as sent, not refused", `maxExponentDigits {
+				return asSent(raw)`, `maxExponentDigits {
+				return nil, ErrInvalid`},
+		{"over the limit, all of it is as sent", `len(exponent) > maxExponentDigits {`, `len(exponent) > len(in) {`},
 		{"bytes that are not UTF-8 are as sent", `if !utf8.Valid(raw) {`, `raw = []byte(strings.ToValidUTF8(string(raw), "\ufffd")); if !utf8.Valid(raw) {`},
 		{"unpaired surrogates are kept", `escape(0xD000 | rune(s[i+1]&0x3F)<<6 | rune(s[i+2]&0x3F))`, `escape(utf8.RuneError)`},
 		{"surrogates are in lower case", `"0123456789abcdef"`, `"0123456789ABCDEF"`},
-		{"a low surrogate needs a high one", `if low := codeUnit(in[2:]); isLow(low) {`, `if low := codeUnit(in[2:]); isLow(low) || isHigh(low) {`},
+		{"a low surrogate needs a high one", `utf16.DecodeRune(unit, codeUnit(in[2:]))`, `utf16.DecodeRune(unit, 0xDC00|codeUnit(in[2:])&0x3FF)`},
 		{"html characters are escaped", `"<>&\u2028\u2029"`, `"\u2028\u2029"`},
 		{"line separators are escaped", `"<>&\u2028\u2029"`, `"<>&"`},
 		{"short escapes are used", "strings.ContainsRune(\"\\b\\f\\n\\r\\t\", c):", "strings.ContainsRune(\"\\n\\r\\t\", c):"},
-		{"keys are sorted", `if !sorted {`, `if false {`},
+		{"keys are sorted", `!inOrder(members) {`, `len(members) < 0 {`},
 		{"objects out of order are sorted", `strings.Compare(a.key, b.key)`, `0`},
 		{"keys are sorted by code point", `strings.Compare(a.key, b.key)`,
 			`slices.Compare(utf16.Encode([]rune(a.key)), utf16.Encode([]rune(b.key)))`},
-		{"the last equal key counts", `a.value-b.value`, `b.value-a.value`},
+		{"the last equal key counts", `a.start-b.start`, `b.start-a.start`},
 		{"equal keys are dropped", `members[i+1].key == m.key {`, `false {`},
-		{"equal keys in a row are found", `.key < m.key)`, `.key <= m.key)`},
-		{loopingRule, `r.pos = o.end`, `r.pos = o.start`},
-		{"only JSON is accepted", `if !json.Valid(raw) {`, `if !json.Valid(raw) && len(raw) < 2 {`},
+		{"equal keys in a row are found", `members[i-1].key >= members[i].key`, `members[i-1].key > members[i].key`},
+		{"objects in unsorted objects are found", `return a.start - b.start`, `return 0`},
+		{loopingRule, `start = o.end`, `start = o.start`},
+		{"nothing follows the value", `err != io.EOF {`, `err != io.EOF && n > 1 {`},
+		{"what is as sent is JSON too", `if !json.Valid(raw) {`, `if !json.Valid(raw) && len(raw) < 2 {`},
+		{"equal keys are accepted", `jsontext.AllowDuplicateNames(true)`, `jsontext.AllowDuplicateNames(false)`},
+		{"unpaired surrogates are accepted", `jsontext.AllowInvalidUTF8(true)`, `jsontext.AllowInvalidUTF8(false)`},
 	} {
 		t.Run(rule.name, func(t *testing.T) {
 			t.Parallel()
@@ -101,9 +107,6 @@ func TestBrokenRulesAreCaught(t *testing.T) {
 			broken := string(source)
 			if rule.from != "" {
 				broken = strings.Replace(broken, rule.from, rule.to, 1)
-			}
-			if strings.Contains(rule.to, "utf16.") {
-				broken = strings.Replace(broken, "\t\"unicode/utf8\"\n", "\t\"unicode/utf16\"\n\t\"unicode/utf8\"\n", 1)
 			}
 			dir := t.TempDir()
 			copied := filepath.Join(dir, "canonicaljson.go")

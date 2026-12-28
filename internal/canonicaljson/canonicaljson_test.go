@@ -72,10 +72,25 @@ func TestFormRefusesWhatIsNotOneJSONValue(t *testing.T) {
 	for _, in := range []string{
 		"", " ", "{", `{"a":}`, `{"a" 1}`, "[1,]", "01", "1.", ".5", "+1", "1e", "NaN", "Infinity", "'a'", `"\x"`, `"\ud80"`,
 		"\"\n\"", "1 2", "{} []", "nul", "\"\xff", "\ufeff1",
+		"1 x", "{}}", `"a"]`, "1,", "1\x00", "1\v", "1\u00a0", "\"\xff\" 1", "1e" + strings.Repeat("9", 101) + " 1", "[1e" + strings.Repeat("9", 101) + ",]",
 		strings.Repeat("[", 10001) + strings.Repeat("]", 10001), // as encoding/json does
+		strings.Repeat(`{"b":0,"a":`, 10001) + "1" + strings.Repeat("}", 10001),
 	} {
 		if got, err := Form([]byte(in)); !errors.Is(err, ErrInvalid) || got != nil {
 			t.Errorf("Form(%.40q) = %.40q, %v, want ErrInvalid", in, got, err)
+		}
+	}
+}
+
+func TestFormTakesWhiteSpaceAndDeepValues(t *testing.T) {
+	const deepest = 10000 // as encoding/json
+	for in, want := range map[string]string{
+		" \t\r\n1 \t\r\n": "1",
+		"{ } \n":          "{}",
+		strings.Repeat(`{"b":0,"a":`, deepest) + "1.0" + strings.Repeat("}", deepest): strings.Repeat(`{"a":`, deepest) + "1" + strings.Repeat(`,"b":0}`, deepest),
+	} {
+		if got, err := Form([]byte(in)); err != nil || string(got) != want {
+			t.Errorf("Form(%.40q) = %.40q, %v, want %.40q", in, got, err, want)
 		}
 	}
 }
@@ -102,6 +117,7 @@ func TestCostGrowsWithTheInput(t *testing.T) {
 		fmt.Fprintf(keys, `"%s%07d":1,`, strings.Repeat("k", 200), i*7919%10000)
 	}
 	deep := strings.Repeat(`{"b":0,"a":`, 9000)
+	nested := `{"c":{"b":[{"b":1,"a":2}],"a":3},"b":{"b":{"b":1,"a":2},"a":3},"a":0},`
 	for name, in := range map[string]string{
 		"digits":              fill("", "7", ""),
 		"digits of a zero":    fill("0.", "0", ""),
@@ -116,6 +132,7 @@ func TestCostGrowsWithTheInput(t *testing.T) {
 		"empty arrays":        fill("[", "[],", "0]"),
 		"keys alike":          "{" + keys.String() + `"z":0}`,
 		"one key repeated":    fill("{", `"a":1,`, `"a":2}`),
+		"nested and unsorted": fill("[", nested, "0]"),
 		"deep objects":        deep + fill(`"`, "x", `"`) + strings.Repeat("}", 9000),
 	} {
 		var before, after runtime.MemStats
