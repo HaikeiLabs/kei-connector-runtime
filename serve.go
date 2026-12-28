@@ -111,11 +111,17 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	if firstPartyDiagnostics != nil {
 		defer firstPartyDiagnostics.Shutdown(context.Background())
 	}
+	// features are the catalog's advertised contract features, from whoami
+	// and every heartbeat; new audit fields are sent only when advertised.
+	// Only an answer of the catalog sets them: the identity the refresher reads
+	// from disk at start names none, and can come after the first answer.
+	var features keiruntime.CatalogFeatures
 	local.SetIdentityResolver(func(ctx context.Context) (*keiruntime.Identity, error) {
 		root, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {
 			return nil, err
 		}
+		features.Set(root.ContractFeatures)
 		return identityFromRoot(root), nil
 	})
 	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
@@ -151,9 +157,6 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// signal or any child's fatal error stops all of them, and the collector
 	// makes its final flush on the way out.
 	var identity atomic.Pointer[keiruntime.Identity]
-	// features are the catalog's advertised contract features, from whoami
-	// and every heartbeat; new audit fields are sent only when advertised.
-	var features keiruntime.CatalogFeatures
 	sessions := openSessionMap(cfg)
 	// First-party diagnostics read the trace session map; the collector keeps
 	// sole write access to it.
@@ -206,7 +209,6 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			func(id *keiruntime.Identity) {
 				identity.Store(id)
 				local.SetIdentity(id)
-				features.Set(id.ContractFeatures)
 			},
 			func(err error) {
 				local.AfterSync(err)
