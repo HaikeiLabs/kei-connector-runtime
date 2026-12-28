@@ -79,6 +79,83 @@ func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
 	}
 }
 
+func TestSelectSnapshotCopiesActiveSubjectBeforeEnd(t *testing.T) {
+	s := NewSessions()
+	id, err := s.Create(Subject{
+		UserID: "u-snapshot", Status: StatusUnlinked,
+		Groups: []string{"original"}, Enrollment: []byte(`{"code":"original"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, ok := s.selectSnapshot(id)
+	if !ok || snapshot.UserID != "u-snapshot" {
+		t.Fatalf("selectSnapshot = %+v, %t", snapshot, ok)
+	}
+	snapshot.Groups[0] = "mutated"
+	snapshot.Enrollment[9] = 'X'
+	second, ok := s.selectSnapshot(id)
+	if !ok || second.Groups[0] != "original" || string(second.Enrollment) != `{"code":"original"}` {
+		t.Fatalf("snapshot mutation changed stored subject: %+v, live=%t", second, ok)
+	}
+	if !s.EndID(id) {
+		t.Fatal("EndID did not end selected entry")
+	}
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected an entry after EndID")
+	}
+}
+
+func TestSelectSnapshotRejectsRevokedAndRunsEndHookOutsideLocks(t *testing.T) {
+	s := NewSessions()
+	id, err := s.Create(Subject{UserID: "u-revoked", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.revokeIf(func(Subject) bool { return true })
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected a revoked session")
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("end hook id %q, want %q", got, id)
+		}
+		close(entered)
+		<-release
+	})
+	done := make(chan bool, 1)
+	go func() { done <- s.EndID(id) }()
+	<-entered
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected while the end hook was blocked")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("EndID did not end revoked entry")
+	}
+}
+
+func TestSelectSnapshotExpiryPreservesRecycleMarker(t *testing.T) {
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	id, err := s.Create(Subject{UserID: "u-expired", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(SessionMaxAge)
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected a max-age-expired session")
+	}
+	if !s.ConsumeRecycled(id) || s.ConsumeRecycled(id) {
+		t.Fatal("max-age recycle marker was not one-shot")
+	}
+}
+
 func TestSessionsDoNotStoreEmptyDefaultSession(t *testing.T) {
 	s := NewSessions()
 	if err := s.Start(Subject{UserID: "u-default", Status: StatusLinked}); err == nil {
