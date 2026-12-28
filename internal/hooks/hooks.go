@@ -96,7 +96,7 @@ func validHarnessKind(kind string) bool {
 }
 
 // validHarnessKindIn is validHarnessKind plus the short names the persisted
-// bundle's harness kind registry declares (HAI-622, CA-5), so a kind added to
+// bundle's harness kind registry declares, so a kind added to
 // the registry needs no code change. A short name that is neither built in nor
 // registered is still unknown.
 func validHarnessKindIn(stateDir, kind string) bool {
