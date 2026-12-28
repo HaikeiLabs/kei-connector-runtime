@@ -1,6 +1,6 @@
 # HAI-1510: proxy-selected sender-session evidence (design input)
 
-**Status: design input only; not a wire contract or implementation authorization.** This note records the minimum evidence the trusted runtime would need to select and preserve for a sender-session request, plus decisions that remain for HAI-1511/owners. It does not propose a route, wire encoding, freshness value, issuer behavior, or authorization rule.
+**Status: design input only; not an approved wire contract or implementation authorization.** This note records the minimum evidence the trusted runtime would need to select and preserve for a sender-session request, the owner-selected ordering/freshness decision, and decisions that remain for HAI-1511/owners. It does not propose a route, wire encoding, issuer implementation, or authorization rule.
 
 ## Source and limits
 
@@ -25,7 +25,9 @@ These are semantic requirements only. Whether/how the session record stores prov
 
 The only safe role for the existing selector is to return a detached lifecycle snapshot from an active record. It is not an eligibility filter, a credential verifier, or a policy decision. The current implementation's lifecycle locks order snapshot selection against session end/replacement/expiry, and its entry lock orders against in-place revocation; a successful selection means only that selection won at its local linearization point. It does not guarantee the session remains live at a later issuer commit.
 
-A future protocol must explicitly choose what happens when session end races the request. Under snapshot-wins semantics, selection-first may preserve the already-selected immutable evidence; end-first yields no evidence. Do not imply that issuer commit observes local session liveness. Any freshness limit, clock source/skew, replay/idempotency model, and cancellation-vs-issue ordering must be separately approved; no duration is inferred here.
+**Owner decision — snapshot wins:** if active-session selection linearizes first, its immutable evidence may proceed even if the local session ends before issuer commit; if session end/invalidation wins first, selection yields no evidence. This is a bounded snapshot assertion, not a claim that the issuer observes local session liveness at commit.
+
+**Provisional owner-selected bound:** allow 60 seconds from active proxy selection to the final protected issuance write, evaluated after the relevant issuer locks are acquired. The issuance transaction/commit may finish after that write and after the 60-second interval. A failed or unknown final write/commit is not success and must not be reported as an issued delegation. This records the decision and its boundary; it does not define a clock source, timestamp representation, skew allowance, equality/rounding rule, retry/recovery semantics, or implementation.
 
 ## Required rejection invariants
 
@@ -41,8 +43,8 @@ A future protocol must explicitly choose what happens when session end races the
 1. Which trusted session-creation paths can establish root provenance, and which authenticated receiver-verification/activation path can establish delegated provenance? What happens to existing `Unknown` sessions?
 2. What exact issuer-verifiable human/workspace evidence is carried or referenced, and how does issuer verification bind it to the authenticated installation and selected agent without confusing service principals with humans?
 3. Which issuer-owned parent identifier and authority-deadline semantics are returned to the runtime on successful delegated activation? How are parent revocation and descendants handled?
-4. What request/snapshot binding, freshness, clock/skew, retry, replay/idempotency, cancellation, and uncertain-outcome semantics are accepted? No wire fields or values are chosen here.
-5. What exact session-end/expiry/revocation linearization point is required at the runtime-to-issuer handoff, and which issuer check remains authoritative at commit?
+4. How is the provisional 60-second selection-to-final-write interval represented and checked: trusted clock/source, skew, timestamp authenticity, and exact boundary/equality behavior? What request/snapshot binding, retry, replay/idempotency, and uncertain-commit recovery semantics are accepted?
+5. How is the owner-selected snapshot-wins ordering implemented across runtime session end/expiry/revocation and issuer locks/write? What does explicit cancellation do before/after the protected write, and which issuer checks remain authoritative at that write? The decision is snapshot-wins; its implementation is not yet specified.
 6. Which acceptance tests and independent security review establish no substitution, root downgrade, cross-installation reuse, stale evidence, or service-principal confusion?
 
 Until these decisions are resolved and reviewed, `selectSnapshot` must remain unwired for delegation, and its output must not authorize anything.
