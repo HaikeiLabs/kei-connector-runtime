@@ -25,6 +25,11 @@ The refresher polls at the bundle's `refresh.poll_interval_seconds` (the
 catalog sends 60), clamped to 30–300 seconds with ±10% jitter. When no bundle
 is active it polls every 60 seconds. It does not read `Retry-After`.
 
+Each poll first asks for the runtime's identity (`whoami`). If the control
+plane does not answer that request after a start, the refresher tries again
+after 2, 4, 8, 16 and 32 seconds (±10%), and then at the normal interval. After
+the first answer, a failed request waits for the normal interval.
+
 ## Responses
 
 | Response | What the runtime does | Log line (warn) |
@@ -117,6 +122,11 @@ When the control plane is unreachable, a network or TLS error likewise records
 a failed check and keeps the bundle. Its failure log is rate limited. The
 bundle moves to `stale_but_valid` after `stale_after_seconds` and remains usable
 for authorization until `not_after`; after expiry, the runtime denies.
+
+This holds for a runtime that keeps running. A runtime that starts while the
+control plane is unreachable does not know its assigned agent. It denies tool
+calls with `agent_not_assigned` until the control plane answers, also when the
+bundle on disk is still valid.
 
 `subject_snapshot_stale` remains possible when the snapshot is not usable for
 reasons other than its age, such as a missing v2 snapshot or an `issued_at`
