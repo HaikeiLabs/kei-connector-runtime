@@ -219,6 +219,69 @@ func (s *Sessions) Get(id string) (Subject, bool) {
 	return copySubject(e.sub), true
 }
 
+// selectSnapshot returns a detached copy only when this exact session entry is
+// active at the selection linearization point. The per-ID lifecycle lock
+// orders selection against EndID, replacement, and expiry; the entry lock
+// orders it against in-place revocation. The bool reports active lifecycle
+// only, not human eligibility, authentication, policy, or provenance. The
+// returned snapshot omits Token and Enrollment. Its explicit field list is a
+// data-minimization boundary, not an approved final typed contract. Lifecycle
+// hooks always run after both locks are released.
+func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
+	if id == DefaultSession {
+		return Subject{}, false
+	}
+
+	lifecycle := &s.recycleMu[recycleShard(id)]
+	lifecycle.Lock()
+	v, ok := s.byID.Load(id)
+	if !ok {
+		lifecycle.Unlock()
+		return Subject{}, false
+	}
+	e := v.(*idSession)
+	e.mu.Lock()
+	now := s.now()
+	maxAgeExpired := s.maxAgeExpired(e, now)
+	idleExpired := !maxAgeExpired && s.expired(e, now)
+	if maxAgeExpired || idleExpired {
+		ended := s.byID.CompareAndDelete(id, e)
+		if ended && maxAgeExpired {
+			s.recycled.Store(id, struct{}{})
+		}
+		e.mu.Unlock()
+		lifecycle.Unlock()
+		if ended {
+			s.callOnEnd(id)
+			if maxAgeExpired {
+				if fn := s.onReuse.Load(); fn != nil {
+					(*fn)(id)
+				}
+			}
+		}
+		return Subject{}, false
+	}
+	if e.sub.Status == StatusRevoked {
+		e.mu.Unlock()
+		lifecycle.Unlock()
+		return Subject{}, false
+	}
+	e.lastUsed.Store(now.UnixNano())
+	snapshot := Subject{
+		AgentID:     e.sub.AgentID,
+		SubjectKind: e.sub.SubjectKind,
+		UserID:      e.sub.UserID,
+		Email:       e.sub.Email,
+		Source:      e.sub.Source,
+		ExternalID:  e.sub.ExternalID,
+		Groups:      append([]string(nil), e.sub.Groups...),
+		Status:      e.sub.Status,
+	}
+	e.mu.Unlock()
+	lifecycle.Unlock()
+	return snapshot, true
+}
+
 func (s *Sessions) getWithReason(id string) (Subject, bool, ReasonCode) {
 	e, reason := s.sessionWithReason(id)
 	if e == nil {
