@@ -111,6 +111,9 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	if firstPartyDiagnostics != nil {
 		defer firstPartyDiagnostics.Shutdown(context.Background())
 	}
+	if !cfg.usesPlaceholder() {
+		local.SetPiRunLifecycleRecorder(diagnostics.NewPiRunSpanExporter(local.FirstPartyDiagnosticsEnabled, os.Getenv(diagnostics.FirstPartyDisabledEnv), cfg.RuntimeToken))
+	}
 	// features are the catalog's advertised contract features, from whoami
 	// and every heartbeat; new audit fields are sent only when advertised.
 	var features keiruntime.CatalogFeatures
