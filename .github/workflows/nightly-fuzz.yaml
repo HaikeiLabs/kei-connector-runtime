@@ -3,8 +3,8 @@ name: Nightly fuzz
 # The formal property tests for longer than a pull request can wait: fuzzing of
 # the arguments digest and of the canonical form of arguments, the argument
 # canary with many random seeds, and long random plans for the recipient cache,
-# the audit spool and the transcript chunks. Pull requests run the committed
-# seeds and short plans of the same tests in ci.yaml.
+# the audit spool, the transcript chunks and the session map. Pull requests run
+# the committed seeds and short plans of the same tests in ci.yaml.
 #
 # There is no pull_request trigger, so code from a fork never reaches this
 # self-hosted runner through this workflow. The runner has no cloud or cluster
@@ -28,7 +28,7 @@ jobs:
     # A fork inherits the schedule but not the runner.
     if: github.repository == 'HaikeiLabs/kei-connector-runtime'
     runs-on: kei-docker-ci
-    timeout-minutes: 90 # more than the limits of all steps together
+    timeout-minutes: 120 # more than the limits of all steps together
     steps:
       - uses: actions/checkout@v7
         with:
@@ -83,11 +83,30 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test ./internal/transcript -run '^(TestEveryRecordIsInOneChunk|TestSealedChunksDoNotDependOnLaterRecords|TestRecordBoundCoversTheEncodedRecord|TestChunkLimitsHoldAtTheEdge|TestSourcesLoseNoRecord)$' -count 1 -timeout 10m -rapid.checks 500
 
+      - name: An executable is never an assignment
+        if: ${{ !cancelled() }}
+        run: go test ./internal/shellword -run '^$' -fuzz '^FuzzExecutableNeverReturnsAnAssignment$' -fuzztime 3m
+
+      - name: Any state file and any session keys keep harness sessions apart
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          for target in FuzzStateFile FuzzSessionKeys; do
+            go test ./internal/sessionid -run '^$' -fuzz "^$target\$" -fuzztime 4m || status=1
+          done
+          exit "$status"
+
+      - name: Harness sessions stay apart in every order
+        if: ${{ !cancelled() }}
+        env:
+          KEI_SESSION_PLANS: all
+        run: go test -race ./internal/sessionid -run '^(TestEveryOrderKeepsHarnessSessionsApart|TestSessionMapFollowsTheModel)$' -count 1 -timeout 10m -rapid.checks 100000
+
       - name: Show the failing inputs
         if: failure()
         # Add each one to the committed corpus with the fix.
         run: |
-          git ls-files --others --exclude-standard -- 'internal/hooks/testdata/fuzz' 'internal/canonicaljson/testdata/fuzz' | while read -r file; do
+          git ls-files --others --exclude-standard -- 'internal/hooks/testdata/fuzz' 'internal/canonicaljson/testdata/fuzz' 'internal/sessionid/testdata/fuzz' 'internal/shellword/testdata/fuzz' | while read -r file; do
             echo "== $file"
             cat "$file"
           done
