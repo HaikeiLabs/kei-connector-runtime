@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-contracts/policybundlehealth"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statedir"
 )
 
 type State string
@@ -321,10 +322,10 @@ func (s *Store) archive(now time.Time) error {
 			return err
 		}
 	}
-	if err := syncDirectory(dst); err != nil {
+	if err := statedir.Sync(dst); err != nil {
 		return err
 	}
-	return syncDirectory(s.dir)
+	return statedir.Sync(s.dir)
 }
 
 func (s *Store) Check(installationID, orgID, workspaceID string, now time.Time) (*Verified, State, error) {
@@ -527,7 +528,7 @@ func (s *Store) persist() error {
 	if err := writeAtomic(s.statePath, s.state); err != nil {
 		return err
 	}
-	return syncDirectory(s.dir)
+	return statedir.Sync(s.dir)
 }
 func writeAtomic(path string, value any) error {
 	b, err := json.Marshal(value)
@@ -560,12 +561,4 @@ func writeAtomicBytes(path string, b []byte) error {
 		return err
 	}
 	return os.Rename(name, path)
-}
-func syncDirectory(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

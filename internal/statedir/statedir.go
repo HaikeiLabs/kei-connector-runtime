@@ -1,4 +1,5 @@
-// Package statedir resolves the default runtime state directory per platform.
+// Package statedir resolves the default runtime state directory per platform,
+// and syncs such a directory to disk.
 //
 // The default varies by OS so that kei-proxy works out of the box on both
 // Linux (server deployments) and macOS (developer workstations). An explicit
@@ -49,4 +50,15 @@ func DefaultPathOS() string {
 		return "/var/lib/kei-proxy"
 	}
 	return DefaultPath(runtime.GOOS, homeDir, os.Getenv("XDG_STATE_HOME"), os.Geteuid() == 0)
+}
+
+// Sync writes the directory dir itself to disk. Call it after a rename into
+// dir: until then, a power cut can bring the replaced file back.
+func Sync(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
