@@ -75,10 +75,6 @@ type Sessions struct {
 	onEnd     atomic.Pointer[func(id string)]
 	onReuse   atomic.Pointer[func(id string)] // recycle (max age) only
 	recycled  sync.Map                        // id -> struct{}; one-shot, consumed by the next caller for that id
-
-	// selectSnapshotLocked is a package-test seam for deterministic lifecycle
-	// interleavings. Production instances leave it nil.
-	selectSnapshotLocked func()
 }
 
 type idSession struct {
@@ -242,9 +238,6 @@ func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 	}
 	e := v.(*idSession)
 	e.mu.Lock()
-	if s.selectSnapshotLocked != nil {
-		s.selectSnapshotLocked()
-	}
 	now := s.now()
 	maxAgeExpired := s.maxAgeExpired(e, now)
 	idleExpired := !maxAgeExpired && s.expired(e, now)

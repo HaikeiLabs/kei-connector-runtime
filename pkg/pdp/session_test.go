@@ -156,22 +156,36 @@ func TestSelectSnapshotExpiryPreservesRecycleMarker(t *testing.T) {
 	}
 }
 
-// pauseNextSelection installs a one-shot barrier reached after selectSnapshot
-// owns the lifecycle and entry locks. The test must close release to continue.
+// pauseNextSelection uses the supported clock injection point, which
+// selectSnapshot calls after acquiring both lifecycle and entry locks.
 func pauseNextSelection(s *Sessions) (<-chan struct{}, chan<- struct{}) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	clock := s.now
 	var once sync.Once
-	s.selectSnapshotLocked = func() {
+	s.SetNow(func() time.Time {
 		once.Do(func() {
 			close(entered)
 			<-release
 		})
-	}
+		return clock()
+	})
 	return entered, release
 }
 
+func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
+	// In selector-first cases, the barrier proves selectSnapshot owns both
+	// locks; competitor goroutine start is not independently proven. Reverse
+	// order cases below are deliberately sequential, not concurrent races.
 	t.Run("selection precedes EndID", func(t *testing.T) {
 		s := NewSessions()
 		id, _ := s.Create(Subject{UserID: "selected-generation", Status: StatusLinked})
@@ -182,7 +196,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		}
 		selected := make(chan result, 1)
 		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
-		<-entered
+		waitForSignal(t, entered, "selector barrier")
 		ended := make(chan bool, 1)
 		go func() { ended <- s.EndID(id) }()
 		close(release)
@@ -215,9 +229,10 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		}
 		selected := make(chan result, 1)
 		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
-		<-entered
-		replacement := &idSession{sub: Subject{UserID: "new-generation", Status: StatusLinked}, startedAt: s.now().UnixNano()}
-		replacement.lastUsed.Store(s.now().UnixNano())
+		waitForSignal(t, entered, "selector barrier")
+		replacementNow := time.Now().UnixNano()
+		replacement := &idSession{sub: Subject{UserID: "new-generation", Status: StatusLinked}, startedAt: replacementNow}
+		replacement.lastUsed.Store(replacementNow)
 		replaced := make(chan struct{})
 		go func() { s.insert(id, replacement); close(replaced) }()
 		close(release)
@@ -251,7 +266,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		}
 		selected := make(chan result, 1)
 		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
-		<-entered
+		waitForSignal(t, entered, "selector barrier")
 		revoked := make(chan struct{})
 		go func() { s.revokeIf(func(Subject) bool { return true }); close(revoked) }()
 		close(release)
@@ -278,8 +293,9 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
 	t.Run("expiry while selector owns locks publishes exact marker", func(t *testing.T) {
 		s := NewSessions()
-		now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
-		s.SetNow(func() time.Time { return now })
+		var now atomic.Int64
+		now.Store(time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC).UnixNano())
+		s.SetNow(func() time.Time { return time.Unix(0, now.Load()) })
 		id, _ := s.Create(Subject{UserID: "expired-generation", Status: StatusLinked})
 		entryValue, _ := s.byID.Load(id)
 		entry := entryValue.(*idSession)
@@ -299,8 +315,8 @@ func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
 		})
 		result := make(chan bool, 1)
 		go func() { _, ok := s.selectSnapshot(id); result <- ok }()
-		<-entered
-		now = now.Add(SessionMaxAge)
+		waitForSignal(t, entered, "selector barrier")
+		now.Add(int64(SessionMaxAge))
 		recycleResult := make(chan bool, 1)
 		go func() { recycleResult <- s.recycle(id, entry) }()
 		close(release)
@@ -310,8 +326,8 @@ func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
 		if <-recycleResult {
 			t.Fatal("losing recycle removed an already recycled generation")
 		}
-		<-endedHook
-		<-recycledHook
+		waitForSignal(t, endedHook, "end hook")
+		waitForSignal(t, recycledHook, "recycle hook")
 		if !s.ConsumeRecycled(id) || s.ConsumeRecycled(id) {
 			t.Fatal("expected one exact recycle marker")
 		}
