@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -31,6 +32,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
+	transcriptupload "github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -100,6 +102,17 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		return 1
 	}
 	defer local.Close()
+	transcriptBacklog, err := transcriptupload.NewDurableBacklog(filepath.Join(cfg.RuntimeStateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
+	if err != nil {
+		logFatal("transcript_backlog_unavailable", "error", err)
+		return 1
+	}
+	pushSource, err := transcriptupload.NewPushSource(transcriptBacklog)
+	if err != nil {
+		logFatal("transcript_push_source_unavailable", "error", err)
+		return 1
+	}
+	local.SetTranscriptPushSource(pushSource)
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
 	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)

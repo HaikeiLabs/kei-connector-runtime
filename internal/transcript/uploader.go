@@ -322,6 +322,11 @@ func (b *DurableBacklog) enforceCapLocked() error {
 	if err != nil {
 		return err
 	}
+	spoolBytes, err := b.sdkSpoolBytesLocked()
+	if err != nil {
+		return err
+	}
+	total += spoolBytes
 	for _, e := range entries {
 		if total <= b.capBytes {
 			break
@@ -334,6 +339,28 @@ func (b *DurableBacklog) enforceCapLocked() error {
 	}
 	return nil
 }
+func (b *DurableBacklog) sdkSpoolBytesLocked() (int64, error) {
+	files, err := os.ReadDir(filepath.Join(b.dir, "sdk"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+			continue
+		}
+		info, err := file.Info()
+		if err != nil {
+			return 0, err
+		}
+		total += info.Size()
+	}
+	return total, nil
+}
+
 func (b *DurableBacklog) Oldest() (UploadItem, string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -424,7 +451,11 @@ func (b *DurableBacklog) Bytes() (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	_, n, err := b.entriesLocked()
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	spoolBytes, err := b.sdkSpoolBytesLocked()
+	return n + spoolBytes, err
 }
 
 // EffectiveSettings are refreshed solely by successful heartbeat snapshots.
