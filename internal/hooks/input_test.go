@@ -85,6 +85,7 @@ func TestEveryCallLeavesARecord(t *testing.T) {
 		{name: "duplicate key, first beyond float64", input: call(`{"n":1e309,"n":1}`, ""), tool: "Write", digestOf: `{"n":1}`},
 		{name: "exponent over the limit", input: call(`{"b":1, "a":1e`+strings.Repeat("9", 101)+`}`, ""), tool: "Write", digestOf: `{"b":1, "a":1e` + strings.Repeat("9", 101) + `}`},
 		{name: "not UTF-8", input: call("{\"b\":1, \"a\":\"\x80\"}", ""), tool: "Write", digestOf: "{\"b\":1, \"a\":\"\x80\"}"},
+		{name: "not UTF-8, white space around it", input: call(" \"\xea\" \n", ""), tool: "Write", digestOf: "\"\xea\""},
 		// Arguments that are not readable JSON.
 		{name: "nested too deeply", input: call(deep, ""), status: "input_unreadable", tool: "Write", digestOf: deep},
 		{name: "NaN", input: call(`{"n":NaN}`, ""), status: "input_unreadable", tool: "Write", digestOf: `{"n":NaN}`},
@@ -365,6 +366,7 @@ func FuzzCallLeavesARecord(f *testing.F) {
 		f.Add([]byte(s), []byte(`"r"`), uint8(i))
 		f.Add([]byte(`{}`), []byte(s), uint8(i))
 	}
+	f.Add([]byte("\"\xea\" "), []byte(`""`), uint8(2)) // found by the nightly run
 	f.Fuzz(func(t *testing.T, args, result []byte, pick uint8) {
 		kind, phase := hookKinds[int(pick)%len(hookKinds)], []string{"pre", "post"}[int(pick)/len(hookKinds)%2]
 		input := callInput(kind, phase, string(args), `"tool_response":`+string(result)+`,`)
@@ -388,7 +390,10 @@ func FuzzCallLeavesARecord(f *testing.F) {
 		if len(same) != 1 || same[0].Tool != "Write" || same[0].ToolUseID != "tu-1" {
 			t.Fatalf("records %+v for %q", records, input)
 		}
-		if canonical := CanonicalJSON(args); canonical == nil {
+		// White space around a value is not part of it. That matters for
+		// arguments that are digested as sent.
+		value := bytes.Trim(args, " \t\r\n")
+		if canonical := CanonicalJSON(value); canonical == nil {
 			if same[0].ArgsStatus != argsUnreadable {
 				t.Fatalf("status %q for %q", same[0].ArgsStatus, input)
 			}
