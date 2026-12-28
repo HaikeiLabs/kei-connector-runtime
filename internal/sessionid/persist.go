@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/statedir"
 	"github.com/google/uuid"
 )
 
@@ -36,6 +37,11 @@ type fileSession struct {
 	// KSKeys are hex sha256 digests of ks_ tokens, never raw tokens.
 	KSKeys []string             `json:"ks_keys,omitempty"`
 	Runs   map[string]uuid.UUID `json:"runs,omitempty"`
+	// MintedHere is set on an SDK session whose ID this directory's runtime
+	// minted, until a harness session takes it over or the catalog answers
+	// with it. Without it, as in a file from an earlier release, the ID is not
+	// taken over. Earlier releases ignore the field and drop it.
+	MintedHere bool `json:"minted_here,omitempty"`
 }
 
 // MaxSessions is the most sessions a persisted Resolver keeps. Every write
@@ -59,9 +65,9 @@ func (r *Resolver) Trimmed() Trim { return r.trimmed }
 // last-use times (time.Now in production).
 //
 // The map is written by atomic rename, mode 0600, by one background writer.
-// A mint of a session or run, or a ks remap, signals it; Resolve and RunID
-// never wait for the write, and a burst of changes coalesces into one write
-// of the latest snapshot. Hits only refresh the last-use time in memory.
+// A mint of a session or run, or a ks remap, signals it; RunID never waits for
+// the write, Resolve only to take over an SDK session, and a burst of changes
+// coalesces into one write of the latest snapshot. Hits only refresh the last-use time in memory.
 // Save writes synchronously (the daemon calls it periodically for last-use
 // times), and Close stops the writer and saves, at shutdown.
 func Open(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error) {
@@ -92,12 +98,16 @@ func openWith(dir string, ttl time.Duration, now func() time.Time, write func(pa
 }
 
 // Load returns a Resolver that starts with the map in dir and never writes it,
-// for a process beside the one that opened it.
+// for a process beside the one that opened it. Its harness sessions take over
+// no session of the file, because the owner of the file would not know.
 func Load(dir string, ttl time.Duration, now func() time.Time) (*Resolver, error) {
 	r := New()
 	r.ttl, r.now = ttl, now
 	if err := r.readFile(filepath.Join(dir, FileName)); err != nil {
 		return nil, err
+	}
+	for _, e := range r.sessions {
+		e.minted = notMinted
 	}
 	return r, nil
 }
@@ -110,11 +120,38 @@ func (r *Resolver) readFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("sessionid: read %s: %w", path, err)
 	}
+	r.readMap(raw)
+	return nil
+}
+
+// readMap loads the contents of a session map file. Contents that are damaged
+// or have another version load nothing.
+func (r *Resolver) readMap(raw []byte) {
 	var m fileMap
-	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion {
+	if json.Unmarshal(raw, &m) == nil && m.Version == fileVersion && !m.repeatsID() {
 		r.load(m, r.now())
 	}
-	return nil
+}
+
+// repeatsID reports whether two entries have the same trace session ID. No
+// release writes that, so such a file is damaged: loading it could put two
+// harness sessions in one trace.
+func (m fileMap) repeatsID() bool {
+	seen := make(map[uuid.UUID]bool, len(m.Sessions))
+	for _, fs := range m.Sessions {
+		if seen[fs.TraceSessionID] {
+			return true
+		}
+		seen[fs.TraceSessionID] = true
+	}
+	return false
+}
+
+// mintedHereFor reports whether fs is marked as minted here and is what mint
+// writes for an SDK session: known by one token, and named after it.
+func (fs *fileSession) mintedHereFor(k ksKey) bool {
+	return fs.MintedHere && fs.Source == SourceKS && fs.Kind == kindCustom &&
+		len(fs.KSKeys) == 1 && fs.HarnessSessionID == ksRef(k)
 }
 
 func (r *Resolver) load(m fileMap, now time.Time) {
@@ -148,6 +185,9 @@ func (r *Resolver) load(m fileMap, now time.Time) {
 			if b, err := hex.DecodeString(h); err == nil && len(b) == len(k) {
 				copy(k[:], b)
 				r.ks[k] = fs.TraceSessionID
+				if fs.mintedHereFor(k) {
+					e.minted = mintedHere
+				}
 			}
 		}
 	}
@@ -269,14 +309,19 @@ func (r *Resolver) snapshotLocked() fileMap {
 				runs[k] = v
 			}
 		}
+		sess := e.session
+		if e.minted == mintTaking {
+			sess = e.takenOver()
+		}
 		index[id] = len(m.Sessions)
 		m.Sessions = append(m.Sessions, fileSession{
 			TraceSessionID:   id,
-			Kind:             e.session.Kind,
-			HarnessSessionID: e.session.HarnessSessionID,
-			Source:           e.session.Source,
+			Kind:             sess.Kind,
+			HarnessSessionID: sess.HarnessSessionID,
+			Source:           sess.Source,
 			LastUsed:         e.lastUsed,
 			Runs:             runs,
+			MintedHere:       e.minted == mintedHere,
 		})
 	}
 	for k, id := range r.ks {
@@ -336,7 +381,9 @@ func (r *Resolver) prune(now time.Time) {
 }
 
 // writeAtomic writes data to a 0600 temp file beside path, syncs it and
-// renames it over path, so a reader never sees a partial file.
+// renames it over path, so a reader never sees a partial file. It then syncs
+// the directory, so that a power cut does not bring the earlier file back. An
+// error of that sync is an error of the write, although the new file is there.
 func writeAtomic(path string, data []byte) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+FileName+".*")
 	if err != nil {
@@ -363,6 +410,9 @@ func writeAtomic(path string, data []byte) (err error) {
 	}
 	if err = os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("sessionid: rename into %s: %w", path, err)
+	}
+	if err = statedir.Sync(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("sessionid: sync the directory of %s: %w", path, err)
 	}
 	return nil
 }

@@ -9,8 +9,9 @@ import (
 )
 
 // An SDK session and two harness sessions started from one shell share one
-// token. The first harness session takes the token from the SDK session, and
-// the catalog then answers that both are the SDK session's trace. The first
+// token. The first harness session has an ID of its own before it brings the
+// token, takes the token from the SDK session, and the catalog then answers
+// that both are the SDK session's trace. The first
 // harness session must keep the token and its trace ID, whatever order the
 // second session and the catalog's answers arrive in, and after a restart.
 func TestAdoptIntoSDKSessionKeepsTokenOnFirstHarness(t *testing.T) {
@@ -44,9 +45,16 @@ func TestAdoptIntoSDKSessionKeepsTokenOnFirstHarness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, c := t.TempDir(), newClock()
 			r := mustOpen(t, dir, c)
+			mustResolve(t, r, Request{HarnessKind: first.HarnessKind, HarnessSessionID: first.HarnessSessionID})
 			sdk := mustResolve(t, r, Request{KSToken: token})
 			h1 := mustResolve(t, r, first)
-			tc.steps(t, r, func() { r.AdoptSession(h1.TraceSessionID, sdk.TraceSessionID) })
+			answers := 0
+			tc.steps(t, r, func() {
+				answers++
+				if used := r.AdoptSession(h1.TraceSessionID, sdk.TraceSessionID); used != (answers == 1) {
+					t.Errorf("answer %d was used: %v", answers, used)
+				}
+			})
 			h2 := mustResolve(t, r, second)
 
 			check := func(when string, r *Resolver) {
