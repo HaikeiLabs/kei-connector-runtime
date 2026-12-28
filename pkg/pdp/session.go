@@ -224,8 +224,9 @@ func (s *Sessions) Get(id string) (Subject, bool) {
 // orders selection against EndID, replacement, and expiry; the entry lock
 // orders it against in-place revocation. The bool reports active lifecycle
 // only, not human eligibility, authentication, policy, or provenance. The
-// returned snapshot omits Token and Enrollment. Lifecycle hooks always run
-// after both locks are released.
+// returned snapshot omits Token and Enrollment. Its explicit field list is a
+// data-minimization boundary, not an approved final typed contract. Lifecycle
+// hooks always run after both locks are released.
 func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 	if id == DefaultSession {
 		return Subject{}, false
@@ -266,9 +267,16 @@ func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 		return Subject{}, false
 	}
 	e.lastUsed.Store(now.UnixNano())
-	snapshot := copySubject(e.sub)
-	snapshot.Token = ""
-	snapshot.Enrollment = nil
+	snapshot := Subject{
+		AgentID:     e.sub.AgentID,
+		SubjectKind: e.sub.SubjectKind,
+		UserID:      e.sub.UserID,
+		Email:       e.sub.Email,
+		Source:      e.sub.Source,
+		ExternalID:  e.sub.ExternalID,
+		Groups:      append([]string(nil), e.sub.Groups...),
+		Status:      e.sub.Status,
+	}
 	e.mu.Unlock()
 	lifecycle.Unlock()
 	return snapshot, true

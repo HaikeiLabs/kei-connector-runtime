@@ -82,7 +82,9 @@ func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
 func TestSelectSnapshotMinimizesActiveSubjectBeforeEnd(t *testing.T) {
 	s := NewSessions()
 	id, err := s.Create(Subject{
-		UserID: "u-snapshot", Status: StatusUnlinked, Token: "private-token",
+		AgentID: "agent-snapshot", SubjectKind: "user", UserID: "u-snapshot",
+		Email: "snapshot@example.test", Source: "discord", ExternalID: "external-snapshot",
+		Status: StatusUnlinked, Token: "private-token",
 		Groups: []string{"original"}, Enrollment: []byte(`{"code":"original"}`),
 	})
 	if err != nil {
@@ -90,8 +92,10 @@ func TestSelectSnapshotMinimizesActiveSubjectBeforeEnd(t *testing.T) {
 	}
 
 	snapshot, ok := s.selectSnapshot(id)
-	if !ok || snapshot.UserID != "u-snapshot" || snapshot.Status != StatusUnlinked {
-		t.Fatalf("selectSnapshot = %+v, %t", snapshot, ok)
+	if !ok || snapshot.AgentID != "agent-snapshot" || snapshot.SubjectKind != "user" || snapshot.UserID != "u-snapshot" ||
+		snapshot.Email != "snapshot@example.test" || snapshot.Source != "discord" || snapshot.ExternalID != "external-snapshot" ||
+		snapshot.Status != StatusUnlinked || len(snapshot.Groups) != 1 || snapshot.Groups[0] != "original" {
+		t.Fatalf("selectSnapshot omitted included fields: %+v, %t", snapshot, ok)
 	}
 	if snapshot.Token != "" || snapshot.Enrollment != nil {
 		t.Fatalf("selector returned private fields: token=%q enrollment=%q", snapshot.Token, snapshot.Enrollment)
