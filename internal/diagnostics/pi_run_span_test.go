@@ -1,13 +1,18 @@
 package diagnostics
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	collecttrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 const testPiSession = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
@@ -59,9 +64,47 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	if !strings.Contains(payload, `"name":"agent.run"`) || !strings.Contains(payload, `"name":"kei-connector-runtime/traces"`) || !strings.Contains(payload, `"key":"kei.trace_session.id"`) || !strings.Contains(payload, `"key":"kei.agent_run.id"`) || strings.Contains(payload, "daemon-secret") || strings.Contains(payload, "operation.outcome") {
 		t.Fatalf("unsafe/invalid span payload: %s", payload)
 	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+	var exported collecttrace.ExportTraceServiceRequest
+	if err := protojson.Unmarshal([]byte(payload), &exported); err != nil {
 		t.Fatal(err)
+	}
+	span := exported.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	start, _ := time.Parse(time.RFC3339Nano, "2026-12-17T12:00:00Z")
+	end, _ := time.Parse(time.RFC3339Nano, "2026-12-17T12:00:03Z")
+	if span.StartTimeUnixNano != uint64(start.UnixNano()) || span.EndTimeUnixNano != uint64(end.UnixNano()) {
+		t.Fatalf("span timestamps = %d..%d, want %d..%d", span.StartTimeUnixNano, span.EndTimeUnixNano, start.UnixNano(), end.UnixNano())
+	}
+	if allZero(span.TraceId) || allZero(span.SpanId) {
+		t.Fatal("OTel trace/span ID is zero")
+	}
+	keisession, _ := hex.DecodeString(strings.ReplaceAll(testPiSession, "-", ""))
+	keirun, _ := hex.DecodeString(strings.ReplaceAll(testPiRun, "-", ""))
+	if bytes.Equal(span.TraceId, keisession) || bytes.Equal(span.SpanId, keirun[:8]) || bytes.Equal(span.SpanId, keirun[8:]) {
+		t.Fatal("OTel IDs reused Kei IDs")
+	}
+}
+
+func allZero(id []byte) bool {
+	for _, b := range id {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestPiRunSpanExporterConstructorDisablement(t *testing.T) {
+	if NewPiRunSpanExporter(nil, "", "token") != nil {
+		t.Fatal("nil eligibility enabled exporter")
+	}
+	if NewPiRunSpanExporter(func() bool { return true }, "true", "token") != nil {
+		t.Fatal("local opt-out did not disable exporter")
+	}
+	if NewPiRunSpanExporter(func() bool { return true }, "", "") != nil {
+		t.Fatal("missing token enabled exporter")
+	}
+	if NewPiRunSpanExporter(func() bool { return true }, "", "bad\ntoken") != nil {
+		t.Fatal("multiline token enabled exporter")
 	}
 }
 
