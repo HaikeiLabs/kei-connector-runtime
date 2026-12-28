@@ -20,6 +20,13 @@ const (
 	// failureLogInterval suppresses repeated failure logs: at most one log
 	// per N polls while the store state does not change.
 	failureLogInterval = 10
+	// seedRetryBase is the first wait after a start without the control
+	// plane, before the identity request is tried again. seedRetryMax caps
+	// the exponential backoff so a long outage settles at the normal poll
+	// cadence instead of hammering (a 429 included). The backoff starts here
+	// so the runtime recovers in a second or two, not after a full minute.
+	seedRetryBase = 2 * time.Second
+	seedRetryMax  = defaultPolicyPollInterval
 )
 
 // PolicyRefresher keeps the persisted bundle current inside `kei-proxy serve`
@@ -64,6 +71,13 @@ type PolicyRefresher struct {
 	// stateDirClaimed means the caller already holds the refresher lock
 	// through ClaimStateDir, so Run must not take it again.
 	stateDirClaimed bool
+	// whoamiConfirmed is set once whoami has resolved the identity in this
+	// run. Until then, after a start without the control plane, the loop
+	// retries on seedRetry rather than the full poll interval.
+	whoamiConfirmed bool
+	// seedRetry is the current fast-retry backoff while whoami has not yet
+	// confirmed the identity this run; zero outside that window.
+	seedRetry time.Duration
 }
 
 // NewPolicyRefresher creates a PolicyRefresher bound to the given config
@@ -129,6 +143,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		switch {
 		case err == nil && refreshed != nil:
 			identity = refreshed
+			r.whoamiConfirmed = true
 			if r.OnIdentity != nil {
 				r.OnIdentity(identity)
 			}
@@ -157,6 +172,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 				// state indicates a failure (e.g. 409 on cold start).
 				r.failureLogTick = 0
 				r.lastFailureState = ""
+				r.saveDefaultAgent(store, identity)
 				if r.HarnessResync != nil {
 					r.HarnessResync.BundleRefreshed(bundleKey(store))
 				}
@@ -166,8 +182,42 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.After(r.Jitter(PollInterval(store, identity))):
+		case <-r.After(r.Jitter(r.nextPollWait(store, identity))):
 		}
+	}
+}
+
+// nextPollWait is how long the loop waits before the next identity attempt.
+// After a start without the control plane it retries quickly with exponential
+// backoff (seedRetryBase, doubling, capped at seedRetryMax) so the runtime
+// recovers in a second or two rather than after the full poll interval, while
+// never retrying fast enough to hammer a rate limit. Once whoami has confirmed
+// the identity, or when there is no seeded identity to fall back on, the loop
+// returns to the bundle's advised poll interval.
+func (r *PolicyRefresher) nextPollWait(store *policybundle.Store, identity *Identity) time.Duration {
+	if r.whoamiConfirmed || identity == nil {
+		r.seedRetry = 0
+		return PollInterval(store, identity)
+	}
+	if r.seedRetry == 0 {
+		r.seedRetry = seedRetryBase
+	} else {
+		r.seedRetry = min(r.seedRetry*2, seedRetryMax)
+	}
+	return r.seedRetry
+}
+
+// saveDefaultAgent persists the installation's default agent next to the
+// bundle after a successful sync, so a later start without the control plane
+// seeds an identity that policy decisions accept. It is bound to the bundle's
+// own audience; a mismatch or an absent agent is simply not saved.
+func (r *PolicyRefresher) saveDefaultAgent(store *policybundle.Store, identity *Identity) {
+	if identity == nil || identity.AgentID == "" || identity.WorkspaceID == nil {
+		return
+	}
+	aud := policybundle.Audience{InstallationID: identity.ID, OrgID: identity.OrgID, WorkspaceID: *identity.WorkspaceID}
+	if err := store.SaveDefaultAgent(aud, identity.AgentID, identity.AgentIDs); err != nil {
+		slog.Warn("could not save the default agent for offline seeding", "error", err)
 	}
 }
 
@@ -192,13 +242,22 @@ func seedIdentityFromStore(store *policybundle.Store, now time.Time) *Identity {
 	if status.State == policybundle.Revoked {
 		return nil
 	}
-	return &Identity{
+	identity := &Identity{
 		ID:          status.Audience.InstallationID,
 		OrgID:       status.Audience.OrgID,
 		WorkspaceID: &status.Audience.WorkspaceID,
-		// AgentID is unknown without whoami; it is not needed for
-		// evaluator construction or for policy decisions.
 	}
+	// The default agent is needed for decisions: without it the evaluator
+	// denies every tool as agent_not_assigned. Seed it from the agent saved
+	// next to this bundle, honoured only for the bundle's own audience. When
+	// none is saved (a file from an older runtime, or no successful whoami
+	// yet) the identity stays agentless and decisions remain denied until
+	// whoami resolves — which the loop now retries quickly.
+	if agentID, agentIDs, ok := store.SavedAgentForBundle(*status.Audience); ok {
+		identity.AgentID = agentID
+		identity.AgentIDs = agentIDs
+	}
+	return identity
 }
 
 // recordFirstPartyBundleStale ships one bundle_stale first-party record when

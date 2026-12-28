@@ -44,7 +44,7 @@ type diskState struct {
 	V3Active       bool            `json:"v3_active,omitempty"`
 }
 type Store struct {
-	dir, statePath, bundlePath, v3BundlePath string
+	dir, statePath, bundlePath, v3BundlePath, agentPath string
 	// mu orders this process's goroutines around the state file lock: flock
 	// excludes other processes but is not synchronization in the Go memory
 	// model, and the daemon checks the bundle from concurrent requests. It is
@@ -77,7 +77,7 @@ func OpenStore(dir string) (*Store, error) {
 	if err := os.Chmod(pdir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: pdir, statePath: filepath.Join(pdir, "state.json"), bundlePath: filepath.Join(pdir, "bundle.json"), v3BundlePath: filepath.Join(pdir, "bundle_v3.json"), state: diskState{State: Cold}}
+	s := &Store{dir: pdir, statePath: filepath.Join(pdir, "state.json"), bundlePath: filepath.Join(pdir, "bundle.json"), v3BundlePath: filepath.Join(pdir, "bundle_v3.json"), agentPath: filepath.Join(pdir, "agent.json"), state: diskState{State: Cold}}
 	if err := s.withLock(func() error {
 		if s.state.State == Invalid {
 			return s.persist()
