@@ -20,6 +20,13 @@ const (
 	// failureLogInterval suppresses repeated failure logs: at most one log
 	// per N polls while the store state does not change.
 	failureLogInterval = 10
+	// seedRetryBase is the first wait after a start without the control
+	// plane, before the identity request is tried again. seedRetryMax caps
+	// the exponential backoff so a long outage settles at the normal poll
+	// cadence instead of hammering (a 429 included). The backoff starts here
+	// so the runtime recovers in a second or two, not after a full minute.
+	seedRetryBase = 2 * time.Second
+	seedRetryMax  = defaultPolicyPollInterval
 )
 
 // PolicyRefresher keeps the persisted bundle current inside `kei-proxy serve`
@@ -64,6 +71,13 @@ type PolicyRefresher struct {
 	// stateDirClaimed means the caller already holds the refresher lock
 	// through ClaimStateDir, so Run must not take it again.
 	stateDirClaimed bool
+	// whoamiConfirmed is set once whoami has resolved the identity in this
+	// run. Until then, after a start without the control plane, the loop
+	// retries on seedRetry rather than the full poll interval.
+	whoamiConfirmed bool
+	// seedRetry is the current fast-retry backoff while whoami has not yet
+	// confirmed the identity this run; zero outside that window.
+	seedRetry time.Duration
 }
 
 // NewPolicyRefresher creates a PolicyRefresher bound to the given config
@@ -129,10 +143,20 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		switch {
 		case err == nil && refreshed != nil:
 			identity = refreshed
+			r.whoamiConfirmed = true
+			// The saved agent must say exactly what the control plane just
+			// said, before this identity is used — otherwise a later start
+			// without the control plane could seed a stale agent and permit a
+			// call the control plane would now deny.
+			r.reconcileSavedAgent(store, identity)
 			if r.OnIdentity != nil {
 				r.OnIdentity(identity)
 			}
 		case r.CheckRevocation != nil && r.CheckRevocation(err):
+			// A revoked installation must not leave a usable saved agent.
+			if cerr := store.ClearSavedAgent(); cerr != nil {
+				slog.Error("could not clear the saved agent on revocation; it must not be trusted on the next offline start", "error", cerr)
+			}
 			r.RevokeState()
 			r.notify(ErrInstallationRevoked)
 			identity = nil
@@ -166,7 +190,59 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.After(r.Jitter(PollInterval(store, identity))):
+		case <-r.After(r.Jitter(r.nextPollWait(store, identity))):
+		}
+	}
+}
+
+// nextPollWait is how long the loop waits before the next identity attempt.
+// After a start without the control plane it retries quickly with exponential
+// backoff (seedRetryBase, doubling, capped at seedRetryMax) so the runtime
+// recovers in a second or two rather than after the full poll interval, while
+// never retrying fast enough to hammer a rate limit. Once whoami has confirmed
+// the identity, or when there is no seeded identity to fall back on, the loop
+// returns to the bundle's advised poll interval.
+func (r *PolicyRefresher) nextPollWait(store *policybundle.Store, identity *Identity) time.Duration {
+	if r.whoamiConfirmed || identity == nil {
+		r.seedRetry = 0
+		return PollInterval(store, identity)
+	}
+	if r.seedRetry == 0 {
+		r.seedRetry = seedRetryBase
+	} else {
+		r.seedRetry = min(r.seedRetry*2, seedRetryMax)
+	}
+	return r.seedRetry
+}
+
+// reconcileSavedAgent makes the saved default agent match exactly what the
+// control plane just answered, so a later start without the control plane
+// seeds only an agent the control plane still assigns. A present agent is
+// saved (bound to the identity's audience); no agent — the default was
+// unassigned — clears the file, so the stale agent cannot be seeded and permit
+// a call the control plane would now deny. If the save fails, the saved agent
+// is cleared instead of left stale; if clearing also fails, the file is not to
+// be trusted and the error says so.
+//
+// Two cases cannot be reconciled and fail closed by other means, stated in the
+// PR: a removal while kei-proxy is stopped (learned only on the next reach of
+// the control plane) and the life of the saved bundle (it expires on its own
+// deadline regardless of the agent).
+func (r *PolicyRefresher) reconcileSavedAgent(store *policybundle.Store, identity *Identity) {
+	if identity == nil || identity.WorkspaceID == nil {
+		return
+	}
+	if identity.AgentID == "" {
+		if err := store.ClearSavedAgent(); err != nil {
+			slog.Error("could not clear the unassigned default agent; it must not be trusted on the next offline start", "error", err)
+		}
+		return
+	}
+	aud := policybundle.Audience{InstallationID: identity.ID, OrgID: identity.OrgID, WorkspaceID: *identity.WorkspaceID}
+	if err := store.SaveDefaultAgent(aud, identity.AgentID, identity.AgentIDs); err != nil {
+		slog.Warn("could not save the default agent; clearing it so a stale one is not seeded", "error", err)
+		if cerr := store.ClearSavedAgent(); cerr != nil {
+			slog.Error("could not clear the saved agent after a failed save; it must not be trusted on the next offline start", "error", cerr)
 		}
 	}
 }
@@ -192,13 +268,22 @@ func seedIdentityFromStore(store *policybundle.Store, now time.Time) *Identity {
 	if status.State == policybundle.Revoked {
 		return nil
 	}
-	return &Identity{
+	identity := &Identity{
 		ID:          status.Audience.InstallationID,
 		OrgID:       status.Audience.OrgID,
 		WorkspaceID: &status.Audience.WorkspaceID,
-		// AgentID is unknown without whoami; it is not needed for
-		// evaluator construction or for policy decisions.
 	}
+	// The default agent is needed for decisions: without it the evaluator
+	// denies every tool as agent_not_assigned. Seed it from the agent saved
+	// next to this bundle, honoured only for the bundle's own audience. When
+	// none is saved (a file from an older runtime, or no successful whoami
+	// yet) the identity stays agentless and decisions remain denied until
+	// whoami resolves — which the loop now retries quickly.
+	if agentID, agentIDs, ok := store.SavedAgentForBundle(*status.Audience); ok {
+		identity.AgentID = agentID
+		identity.AgentIDs = agentIDs
+	}
+	return identity
 }
 
 // recordFirstPartyBundleStale ships one bundle_stale first-party record when
