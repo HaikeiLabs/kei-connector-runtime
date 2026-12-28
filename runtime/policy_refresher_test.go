@@ -58,6 +58,84 @@ func TestLocalPDPRefreshesIdentityForSameInstallationWorkspaceMove(t *testing.T)
 	}
 }
 
+// At start the refresher passes on the identity of the stored bundle, before or
+// after another request has its answer. That identity names no features, and
+// must not look like a control plane that has none.
+func TestStoredIdentityLeavesTheFeaturesAlone(t *testing.T) {
+	for name, storedFirst := range map[string]bool{"before the first answer": true, "after the first answer": false} {
+		t.Run(name, func(t *testing.T) {
+			dir, workspace := withBundle(t), "ws-fixture-0001"
+			var features keiruntime.CatalogFeatures
+			answer := &keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: &workspace, ContractFeatures: []string{keiruntime.FeatureTraceRefV1}}
+			var refused error
+			ask := features.LearnFrom(func(context.Context) (*keiruntime.Identity, error) { return answer, refused })
+			learn := func() {
+				if _, err := ask(t.Context()); err != nil {
+					t.Error(err)
+				}
+				answer, refused = nil, errUnreachable
+			}
+			local := keiruntime.NewLocalPDP(policyTestConfig("http://control-plane.example", dir), nil)
+			defer local.Close()
+			local.SetCatalogFeatures(&features)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			r := keiruntime.NewPolicyRefresher(policyTestConfig("http://control-plane.example", dir),
+				func() (*keiruntime.Identity, error) { return ask(ctx) },
+				func(*keiruntime.Identity) error { return nil }, func(error) bool { return false }, func() {})
+			stored := 0
+			r.OnIdentity = func(id *keiruntime.Identity) {
+				stored++
+				local.SetIdentity(id)
+				if storedFirst {
+					learn()
+				}
+			}
+			r.After = func(time.Duration) <-chan time.Time { cancel(); return nil }
+			if !storedFirst {
+				learn()
+			}
+			r.Run(ctx)
+			if stored != 1 || !features.Has(keiruntime.FeatureTraceRefV1) {
+				t.Errorf("%d identities passed on, feature kept: %v; want the stored one only, and the feature", stored, features.Has(keiruntime.FeatureTraceRefV1))
+			}
+		})
+	}
+}
+
+// A bundle that moved to another workspace makes the PDP ask for the identity.
+// The features of that answer replace the old workspace's.
+func TestWorkspaceMoveTakesTheFeaturesOfItsAnswer(t *testing.T) {
+	traceRef := []string{keiruntime.FeatureTraceRefV1}
+	for name, tc := range map[string]struct{ before, after []string }{
+		"without the feature": {traceRef, nil},
+		"with the feature":    {nil, traceRef},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, oldWorkspace, newWorkspace := withBundle(t), "ws-fixture-0000", "ws-fixture-0001"
+			var features keiruntime.CatalogFeatures
+			features.Set(tc.before)
+			local := keiruntime.NewLocalPDP(policyTestConfig("http://control-plane.example", dir), nil)
+			defer local.Close()
+			local.SetIdentity(&keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: &oldWorkspace})
+			local.SetIdentityResolver(features.LearnFrom(func(context.Context) (*keiruntime.Identity, error) {
+				return &keiruntime.Identity{ID: "inst-fixture-0001", OrgID: "org-fixture-0001", WorkspaceID: &newWorkspace, ContractFeatures: tc.after}, nil
+			}))
+			sessionID, err := local.Sessions.Create(pdp.Subject{UserID: "user-1", Status: pdp.StatusLinked})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := local.AuthorizeConnector(t.Context(), pdp.Request{Session: sessionID, Connector: &pdp.ConnectorTarget{ConnectorID: "connector-1", Capability: "read"}}); err != nil {
+				t.Fatal(err)
+			}
+			_, workspace, _ := local.AuditScope()
+			if got := features.Has(keiruntime.FeatureTraceRefV1); workspace != newWorkspace || got != (tc.after != nil) {
+				t.Errorf("workspace %s, feature %v; want %s, %v", workspace, got, newWorkspace, tc.after != nil)
+			}
+		})
+	}
+}
+
 func TestLocalPDPDoesNotFollowDifferentInstallationBundle(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
