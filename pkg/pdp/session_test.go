@@ -158,19 +158,23 @@ func TestSelectSnapshotExpiryPreservesRecycleMarker(t *testing.T) {
 
 // pauseNextSelection uses the supported clock injection point, which
 // selectSnapshot calls after acquiring both lifecycle and entry locks.
-func pauseNextSelection(s *Sessions) (<-chan struct{}, chan<- struct{}) {
+func pauseNextSelection(t *testing.T, s *Sessions) (<-chan struct{}, func()) {
+	t.Helper()
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	clock := s.now
 	var once sync.Once
+	releaseSelection := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseSelection)
+	var selectionOnce sync.Once
 	s.SetNow(func() time.Time {
-		once.Do(func() {
+		selectionOnce.Do(func() {
 			close(entered)
 			<-release
 		})
 		return clock()
 	})
-	return entered, release
+	return entered, releaseSelection
 }
 
 func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
@@ -189,7 +193,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 	t.Run("selection precedes EndID", func(t *testing.T) {
 		s := NewSessions()
 		id, _ := s.Create(Subject{UserID: "selected-generation", Status: StatusLinked})
-		entered, release := pauseNextSelection(s)
+		entered, release := pauseNextSelection(t, s)
 		type result struct {
 			sub Subject
 			ok  bool
@@ -199,7 +203,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		waitForSignal(t, entered, "selector barrier")
 		ended := make(chan bool, 1)
 		go func() { ended <- s.EndID(id) }()
-		close(release)
+		release()
 		got := <-selected
 		if !got.ok || got.sub.UserID != "selected-generation" || !<-ended {
 			t.Fatalf("selection-first results = %+v, end=%v", got, s.Exists(id))
@@ -222,7 +226,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		id, _ := s.Create(Subject{UserID: "old-generation", Status: StatusLinked})
 		oldValue, _ := s.byID.Load(id)
 		old := oldValue.(*idSession)
-		entered, release := pauseNextSelection(s)
+		entered, release := pauseNextSelection(t, s)
 		type result struct {
 			sub Subject
 			ok  bool
@@ -235,7 +239,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		replacement.lastUsed.Store(replacementNow)
 		replaced := make(chan struct{})
 		go func() { s.insert(id, replacement); close(replaced) }()
-		close(release)
+		release()
 		got := <-selected
 		<-replaced
 		current, exists := s.byID.Load(id)
@@ -259,7 +263,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 	t.Run("selection precedes revoke", func(t *testing.T) {
 		s := NewSessions()
 		id, _ := s.Create(Subject{UserID: "u-race", Status: StatusLinked})
-		entered, release := pauseNextSelection(s)
+		entered, release := pauseNextSelection(t, s)
 		type result struct {
 			sub Subject
 			ok  bool
@@ -269,7 +273,7 @@ func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
 		waitForSignal(t, entered, "selector barrier")
 		revoked := make(chan struct{})
 		go func() { s.revokeIf(func(Subject) bool { return true }); close(revoked) }()
-		close(release)
+		release()
 		got := <-selected
 		<-revoked
 		if !got.ok || got.sub.Status != StatusLinked {
@@ -299,7 +303,7 @@ func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
 		id, _ := s.Create(Subject{UserID: "expired-generation", Status: StatusLinked})
 		entryValue, _ := s.byID.Load(id)
 		entry := entryValue.(*idSession)
-		entered, release := pauseNextSelection(s)
+		entered, release := pauseNextSelection(t, s)
 		endedHook, recycledHook := make(chan struct{}), make(chan struct{})
 		s.OnEnd(func(got string) {
 			if got != id {
@@ -319,7 +323,7 @@ func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
 		now.Add(int64(SessionMaxAge))
 		recycleResult := make(chan bool, 1)
 		go func() { recycleResult <- s.recycle(id, entry) }()
-		close(release)
+		release()
 		if <-result {
 			t.Fatal("selected max-age-expired generation")
 		}
