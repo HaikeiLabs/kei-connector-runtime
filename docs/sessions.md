@@ -54,6 +54,7 @@ When kei-proxy ships audit records, it looks up the conversation each record cam
 | `last_used` | When kei-proxy last looked the session up |
 | `ks_keys` | SHA-256 hashes of the `KEI_SESSION_ID` tokens that belong to this session |
 | `runs` | The ID of the main agent's run (`root`) and of each subagent's run |
+| `minted_here` | `true` while a harness session may still take over this SDK session's ID; see [Which session keeps a shared token](#which-session-keeps-a-shared-token). Otherwise the field is not there |
 
 The raw token is never written to the file. Neither are prompts, tool arguments or tool results.
 
@@ -70,7 +71,7 @@ When a hook gets no session ID from its harness, kei-proxy uses the parent proce
 | Linux as root, including the container image | `/var/lib/kei-proxy/sessions.json` |
 
 - **Permissions:** the file has mode `0600`. kei-proxy creates the state directory with mode `0700`.
-- **Writes:** kei-proxy writes a temporary file beside it and renames it into place, so a reader never sees half a file. It writes soon after a session or run is added, every five minutes to save `last_used`, and at shutdown.
+- **Writes:** kei-proxy writes a temporary file beside it and renames it into place, so a reader never sees half a file. It writes soon after a session or run is added, every five minutes to save `last_used`, and at shutdown. When a harness session takes over an SDK session's ID, it writes the file first and uses the ID after that.
 - **One writer:** only the process that owns the state directory uses the file. That is `kei-proxy serve`, or `kei-proxy runtime heartbeat` where no `serve` runs. A second one on the same directory refuses to start.
 - **Expiry:** an entry expires when it has not been used for 24 hours (30 days in earlier releases). `KEI_SESSION_MAP_TTL` changes that; see [Keep sessions longer](#keep-sessions-longer).
 - **Size:** the file holds at most 5,000 sessions, whatever `KEI_SESSION_MAP_TTL` says. Above that, kei-proxy drops the ones unused the longest. Sessions known only by a process ID are never saved and do not count toward it: kei-proxy keeps the 100 used most recently in memory. No setting changes these limits.
@@ -112,7 +113,8 @@ docker run -e KEI_SESSION_MAP_TTL=168h -v kei-proxy-state:/var/lib/kei-proxy ...
 | kei-proxy was killed | The same, but up to five minutes of `last_used` times can be lost, and so can a session added just before the kill |
 | A conversation is resumed after its entry expired or was dropped | It gets a new trace session ID. If Kei kept the old one, its first answer gives it back, as described below. The trace splits in two if the control plane is too old to answer |
 | First start after an upgrade from a release that kept entries for 30 days | The file is loaded, and older or extra entries are dropped once. To keep 30 days, set `KEI_SESSION_MAP_TTL=720h` before the upgrade, as shown under [Keep sessions longer](#keep-sessions-longer) |
-| Return to an earlier release | It reads the file. Entries already dropped do not come back |
+| First start after an upgrade from a release without `minted_here` | Every entry is loaded and keeps its ID. The SDK sessions in the file have no `minted_here`, so a harness session that starts later with the same token gets an ID of its own |
+| Return to an earlier release | It reads the file, ignores `minted_here` and removes it at its next write. Entries already dropped do not come back |
 | File missing | kei-proxy starts with an empty map |
 | File corrupt, or in a version it does not know | kei-proxy starts with an empty map, logs nothing, and replaces the file at its next write. Copy the file first if you want to look into it |
 | File deleted while kei-proxy runs | Nothing is lost. The next write puts it back from memory |
@@ -133,21 +135,26 @@ docker run -v kei-proxy-state:/var/lib/kei-proxy ... kei-connector-runtime serve
 
 - Mount the **directory**, not `sessions.json` alone: a rename cannot replace a file that is itself a mount.
 - The image from this repository's `Dockerfile` runs as root, so its state directory is `/var/lib/kei-proxy`. If you run it as another user, set `KEI_RUNTIME_STATE_DIR` to a mounted directory that user can write to.
-- Give each running kei-proxy its own volume.
+- Give each running kei-proxy its own volume, and start a new one with an empty volume instead of a copy. A copy, or a backup of `sessions.json` put back later, can offer an ID that a harness session already took over.
 - The same directory holds the policy bundle and the audit spool, which can include credentials and records not yet sent. Keep the volume as private as you would a secret.
 - Without a volume, records not yet sent are lost with the container. See [Before a machine or container goes away](architecture.md#before-a-machine-or-container-goes-away).
 
 ### Which session keeps a shared token
 
-Programs started from the same shell can share one `KEI_SESSION_ID`. kei-proxy looks up a harness session by its own session ID, never by the token, so it gives two harness sessions that share a token two trace session IDs. The token matters for records that carry nothing else, such as an SDK program's calls. Those go to whichever session holds the token.
+Programs started from the same shell can share one `KEI_SESSION_ID`. kei-proxy never gives two harness sessions that share a token the same trace session ID. The token matters for records that carry nothing else, such as an SDK program's calls. Those go to whichever session holds the token.
+
+An SDK program often runs before the first harness session's records ship, for example when it starts the harness. That harness session then takes over the SDK session with its trace session ID, so both stay in one trace. It does so only if this kei-proxy made the ID itself (`minted_here`) and Kei has not answered with another one. An ID from Kei can already belong to a harness session that this kei-proxy does not know, for example one that uses another state directory. In that case the new harness session gets its own ID.
 
 | Sessions that share the token, in order | Trace session IDs kei-proxy gives | Who holds the token |
 | --- | --- | --- |
 | SDK only | One | The SDK session |
-| SDK, then harness A | Two | Harness A takes it from the SDK session |
+| SDK, then harness A | One: A takes over the SDK session | Harness A |
+| SDK, whose ID came from Kei or has no `minted_here`, then harness A | Two | Harness A takes it from the SDK session |
 | Harness A, then SDK | One: the SDK's calls join A | Harness A |
 | Harness A, then harness B | Two | Harness A. B does not take it |
-| SDK, then harness A, then harness B | Three | Harness A. B does not take it, also after a restart |
+| SDK, then harness A, then harness B | Two: A takes over the SDK session, B gets its own | Harness A. B does not take it, also after a restart |
+
+A harness session also gets its own ID if `sessions.json` cannot be written at that moment, or if it is known only by a process ID.
 
 These are the IDs kei-proxy gives before Kei answers. Kei has the final say: it can answer that a session belongs to a trace it already has, and kei-proxy then uses that ID for the session the answer is about. Sessions that share a token can end up in one trace that way.
 
