@@ -79,10 +79,10 @@ func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
 	}
 }
 
-func TestSelectSnapshotCopiesActiveSubjectBeforeEnd(t *testing.T) {
+func TestSelectSnapshotMinimizesActiveSubjectBeforeEnd(t *testing.T) {
 	s := NewSessions()
 	id, err := s.Create(Subject{
-		UserID: "u-snapshot", Status: StatusUnlinked,
+		UserID: "u-snapshot", Status: StatusUnlinked, Token: "private-token",
 		Groups: []string{"original"}, Enrollment: []byte(`{"code":"original"}`),
 	})
 	if err != nil {
@@ -90,14 +90,20 @@ func TestSelectSnapshotCopiesActiveSubjectBeforeEnd(t *testing.T) {
 	}
 
 	snapshot, ok := s.selectSnapshot(id)
-	if !ok || snapshot.UserID != "u-snapshot" {
+	if !ok || snapshot.UserID != "u-snapshot" || snapshot.Status != StatusUnlinked {
 		t.Fatalf("selectSnapshot = %+v, %t", snapshot, ok)
 	}
+	if snapshot.Token != "" || snapshot.Enrollment != nil {
+		t.Fatalf("selector returned private fields: token=%q enrollment=%q", snapshot.Token, snapshot.Enrollment)
+	}
 	snapshot.Groups[0] = "mutated"
-	snapshot.Enrollment[9] = 'X'
 	second, ok := s.selectSnapshot(id)
-	if !ok || second.Groups[0] != "original" || string(second.Enrollment) != `{"code":"original"}` {
-		t.Fatalf("snapshot mutation changed stored subject: %+v, live=%t", second, ok)
+	if !ok || second.Status != StatusUnlinked || second.Token != "" || second.Enrollment != nil || second.Groups[0] != "original" {
+		t.Fatalf("snapshot mutation changed stored subject or fields leaked: %+v, live=%t", second, ok)
+	}
+	stored, ok := s.Get(id)
+	if !ok || stored.Token != "private-token" || string(stored.Enrollment) != `{"code":"original"}` || stored.Groups[0] != "original" {
+		t.Fatalf("selector changed stored subject: %+v, live=%t", stored, ok)
 	}
 	if !s.EndID(id) {
 		t.Fatal("EndID did not end selected entry")

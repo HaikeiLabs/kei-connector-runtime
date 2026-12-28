@@ -222,8 +222,10 @@ func (s *Sessions) Get(id string) (Subject, bool) {
 // selectSnapshot returns a detached copy only when this exact session entry is
 // active at the selection linearization point. The per-ID lifecycle lock
 // orders selection against EndID, replacement, and expiry; the entry lock
-// orders it against in-place revocation. It conveys no provenance or authority.
-// Lifecycle hooks always run after both locks are released.
+// orders it against in-place revocation. The bool reports active lifecycle
+// only, not human eligibility, authentication, policy, or provenance. The
+// returned snapshot omits Token and Enrollment. Lifecycle hooks always run
+// after both locks are released.
 func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 	if id == DefaultSession {
 		return Subject{}, false
@@ -265,6 +267,8 @@ func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 	}
 	e.lastUsed.Store(now.UnixNano())
 	snapshot := copySubject(e.sub)
+	snapshot.Token = ""
+	snapshot.Enrollment = nil
 	e.mu.Unlock()
 	lifecycle.Unlock()
 	return snapshot, true
