@@ -4,7 +4,7 @@
 
 ## Source and limits
 
-Merged design discussion: [PR #1479](https://github.com/HaikeiLabs/kei-connector-runtime/pull/1479). This worktree starts at local commit `120cff3557419c5207c635a7c99bb64d6323c82e`, tree `83bbab6cf520b57b308c159d5c0487c4f6b7d342`. Coordinator verification reports remote `main` at `c1d726af` with that same tree. These are distinct commit IDs and histories; this worktree does **not** claim `120cff3` is a descendant of or identical in history to `c1d726af`.
+Merged design discussion: [PR #1479](https://github.com/HaikeiLabs/kei/pull/1479). This worktree starts at local commit `120cff3557419c5207c635a7c99bb64d6323c82e`, tree `83bbab6cf520b57b308c159d5c0487c4f6b7d342`. Coordinator verification reports remote `main` at `c1d726af` with that same tree. These are distinct commit IDs and histories; this worktree does **not** claim `120cff3` is a descendant of or identical in history to `c1d726af`.
 
 At this tree, `pkg/pdp/session.go` has a private `selectSnapshot` that copies selected fields while holding lifecycle and entry locks. It excludes `Token` and `Enrollment`, and the selection is active-lifecycle-only. It can return `StatusUnlinked` or other non-revoked status. Its result does not prove human eligibility, sender provenance, or authorization. The current `Subject`/`idSession` have no trusted root/delegated provenance, parent, or authority deadline. `Create`/`CreatePinned` accept ordinary `Subject` values and do not distinguish trusted session origins. Service principals are represented by `SubjectKind == "service_principal"`; this is not a human identity and must never be relabeled as one.
 
