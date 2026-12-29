@@ -78,11 +78,60 @@ type Sessions struct {
 }
 
 type idSession struct {
-	mu        sync.RWMutex
-	sub       Subject
-	pinned    bool
-	startedAt int64        // unix nanoseconds, set at creation
-	lastUsed  atomic.Int64 // unix nanoseconds
+	mu           sync.RWMutex
+	sub          Subject
+	provenance   sessionProvenance
+	rootEvidence RootHumanSessionEvidence
+	pinned       bool
+	startedAt    int64        // unix nanoseconds, set at creation
+	lastUsed     atomic.Int64 // unix nanoseconds
+}
+
+// sessionProvenance is immutable for one idSession generation. Unknown is the
+// only provenance assigned by the existing public creation paths.
+type sessionProvenance uint8
+
+const (
+	sessionProvenanceUnknown sessionProvenance = iota
+	sessionProvenanceRootHuman
+)
+
+// RootHumanSessionEvidence is a minimized assertion from an explicitly
+// injected trusted-human evidence boundary. It is not proof by itself: this
+// package does not define or verify the boundary's authentication contract.
+// Caller-provided source/external_id are deliberately absent.
+type RootHumanSessionEvidence struct {
+	HumanID        string
+	WorkspaceID    string
+	AgentID        string
+	InstallationID string
+}
+
+// TrustedHumanSessionCandidate is the identity material passed to a future
+// trusted boundary. Source, ExternalID, Token, Enrollment and Groups are
+// intentionally excluded, so they cannot be presented as proof by this seam.
+type TrustedHumanSessionCandidate struct {
+	UserID      string
+	AgentID     string
+	SubjectKind string
+	Status      Status
+}
+
+// TrustedHumanEvidenceResolver is an injection seam for a future trusted
+// identity boundary. No production route installs a resolver, and this type
+// does not define the boundary's authentication/security contract.
+type TrustedHumanEvidenceResolver interface {
+	ResolveTrustedHumanSession(candidate TrustedHumanSessionCandidate) (RootHumanSessionEvidence, bool)
+}
+
+// SessionProvenanceSnapshot is a data-minimized copy tied to one active
+// session entry generation. Unknown snapshots never carry identity evidence.
+type SessionProvenanceSnapshot struct {
+	Known          bool
+	HumanID        string
+	WorkspaceID    string
+	AgentID        string
+	InstallationID string
 }
 
 // DefaultIdleTTL is how long an id session lives without use.
@@ -168,6 +217,13 @@ func (s *Sessions) Create(sub Subject) (string, error) { return s.create(sub, fa
 func (s *Sessions) CreatePinned(sub Subject) (string, error) { return s.create(sub, true) }
 
 func (s *Sessions) create(sub Subject, pinned bool) (string, error) {
+	return s.createWithEvidence(sub, pinned, nil)
+}
+
+// createWithEvidence is deliberately private and currently has no production
+// caller. A successful resolver assertion is captured once and stored on the
+// new entry, never looked up later by session ID or mutable subject fields.
+func (s *Sessions) createWithEvidence(sub Subject, pinned bool, resolver TrustedHumanEvidenceResolver) (string, error) {
 	sub, err := validSubject(sub)
 	if err != nil {
 		return "", err
@@ -179,9 +235,33 @@ func (s *Sessions) create(sub Subject, pinned bool) (string, error) {
 	now := s.now()
 	id := "ks_" + base64.RawURLEncoding.EncodeToString(b)
 	e := &idSession{sub: sub, pinned: pinned, startedAt: now.UnixNano()}
+	if resolver != nil && eligibleForRootHumanEvidence(sub, pinned) {
+		candidate := TrustedHumanSessionCandidate{UserID: sub.UserID, AgentID: sub.AgentID, SubjectKind: sub.SubjectKind, Status: sub.Status}
+		if evidence, ok := resolver.ResolveTrustedHumanSession(candidate); ok &&
+			evidence.HumanID == sub.UserID && evidence.AgentID == sub.AgentID &&
+			evidence.WorkspaceID != "" && evidence.InstallationID != "" {
+			e.provenance = sessionProvenanceRootHuman
+			e.rootEvidence = evidence
+		}
+	}
 	e.lastUsed.Store(now.UnixNano())
 	s.insert(id, e)
 	return id, nil
+}
+
+// eligibleForRootHumanEvidence is a local fail-closed shape check, not proof of
+// identity. Nonempty source/external_id are shape gates for linked identities;
+// they do not establish identity or evidence and are not passed to the
+// resolver. Owner and CLI categories are excluded, and pinned sessions (the
+// owner-session lifecycle) are always Unknown.
+func eligibleForRootHumanEvidence(sub Subject, pinned bool) bool {
+	if pinned || sub.Status != StatusLinked || sub.UserID == "" || sub.AgentID == "" || sub.SubjectKind == "service_principal" {
+		return false
+	}
+	if sub.SubjectKind != "" && sub.SubjectKind != "user" {
+		return false
+	}
+	return sub.Source != "" && sub.Source != "cli" && sub.Source != "installation_owner" && sub.ExternalID != ""
 }
 
 // recycleShard selects the lifecycle lock shared by all operations for id.
@@ -277,6 +357,58 @@ func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 		Groups:      append([]string(nil), e.sub.Groups...),
 		Status:      e.sub.Status,
 	}
+	e.mu.Unlock()
+	lifecycle.Unlock()
+	return snapshot, true
+}
+
+// selectProvenanceSnapshot selects lifecycle and provenance atomically for the
+// same exact entry generation. It returns ok=false for both absent and active
+// Unknown sessions, so callers cannot mistake ordinary session existence for
+// provenance. End/recycle/replacement cannot reuse another generation's proof.
+func (s *Sessions) selectProvenanceSnapshot(id string) (SessionProvenanceSnapshot, bool) {
+	if id == DefaultSession {
+		return SessionProvenanceSnapshot{}, false
+	}
+	lifecycle := &s.recycleMu[recycleShard(id)]
+	lifecycle.Lock()
+	v, ok := s.byID.Load(id)
+	if !ok {
+		lifecycle.Unlock()
+		return SessionProvenanceSnapshot{}, false
+	}
+	e := v.(*idSession)
+	e.mu.Lock()
+	now := s.now()
+	maxAgeExpired := s.maxAgeExpired(e, now)
+	idleExpired := !maxAgeExpired && s.expired(e, now)
+	if maxAgeExpired || idleExpired || e.sub.Status == StatusRevoked {
+		ended := false
+		if maxAgeExpired || idleExpired {
+			ended = s.byID.CompareAndDelete(id, e)
+			if ended && maxAgeExpired {
+				s.recycled.Store(id, struct{}{})
+			}
+		}
+		e.mu.Unlock()
+		lifecycle.Unlock()
+		if ended {
+			s.callOnEnd(id)
+			if maxAgeExpired {
+				if fn := s.onReuse.Load(); fn != nil {
+					(*fn)(id)
+				}
+			}
+		}
+		return SessionProvenanceSnapshot{}, false
+	}
+	if e.provenance != sessionProvenanceRootHuman {
+		e.mu.Unlock()
+		lifecycle.Unlock()
+		return SessionProvenanceSnapshot{}, false
+	}
+	e.lastUsed.Store(now.UnixNano())
+	snapshot := SessionProvenanceSnapshot{Known: true, HumanID: e.rootEvidence.HumanID, WorkspaceID: e.rootEvidence.WorkspaceID, AgentID: e.rootEvidence.AgentID, InstallationID: e.rootEvidence.InstallationID}
 	e.mu.Unlock()
 	lifecycle.Unlock()
 	return snapshot, true
@@ -448,6 +580,8 @@ func (s *Sessions) revokeIf(match func(Subject) bool) []string {
 		e.mu.Lock()
 		if match(e.sub) {
 			e.sub = Subject{SubjectKind: e.sub.SubjectKind, UserID: e.sub.UserID, Status: StatusRevoked}
+			e.provenance = sessionProvenanceUnknown
+			e.rootEvidence = RootHumanSessionEvidence{}
 			revoked = append(revoked, k.(string))
 		}
 		e.mu.Unlock()
