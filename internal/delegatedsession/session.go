@@ -245,8 +245,8 @@ func (s *Session) PublishCredential(credential []byte) error {
 // WithCredential evaluates policy before atomic admission. If policy evaluation
 // crosses a lease deadline or status refresh, it reevaluates under the new status
 // generation. Admission linearizes under mu: retirement before it denies;
-// retirement after it waits for the in-flight callback. Copies and external
-// effects cannot be recalled.
+// already-admitted callbacks may finish, and retirement does not wait for them.
+// Copies and external effects cannot be recalled.
 func (s *Session) WithCredential(ctx context.Context, action string, use func([]byte) error) error {
 	if action == "" || use == nil {
 		return ErrUnavailable
