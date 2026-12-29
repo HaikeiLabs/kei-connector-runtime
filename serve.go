@@ -111,13 +111,17 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	if firstPartyDiagnostics != nil {
 		defer firstPartyDiagnostics.Shutdown(context.Background())
 	}
-	local.SetIdentityResolver(func(ctx context.Context) (*keiruntime.Identity, error) {
+	// features are the catalog's advertised contract features, from whoami
+	// and every heartbeat; new audit fields are sent only when advertised.
+	var features keiruntime.CatalogFeatures
+	whoami := features.UpdateFrom(func(ctx context.Context) (*keiruntime.Identity, error) {
 		root, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {
 			return nil, err
 		}
 		return identityFromRoot(root), nil
 	})
+	local.SetIdentityResolver(whoami)
 	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
 	if err != nil {
 		logFatal("runtime_unix_listener_failed", "path", socketPath, "error", err)
@@ -151,9 +155,6 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// signal or any child's fatal error stops all of them, and the collector
 	// makes its final flush on the way out.
 	var identity atomic.Pointer[keiruntime.Identity]
-	// features are the catalog's advertised contract features, from whoami
-	// and every heartbeat; new audit fields are sent only when advertised.
-	var features keiruntime.CatalogFeatures
 	sessions := openSessionMap(cfg)
 	// First-party diagnostics read the trace session map; the collector keeps
 	// sole write access to it.
@@ -172,7 +173,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
 	// Before the first policy sync. Its answer can come before the refresher's.
-	queueOwner := newQueueOwner(cfg, auditPath, func(id *RuntimeIdentity) { features.Set(id.ContractFeatures) })
+	queueOwner := keiruntime.NewQueueOwner(auditPath, cfg.RuntimeStateDir, whoami)
 	children := keiruntime.NewSupervisor(ctx)
 	children.Go("http listener", func(ctx context.Context) error {
 		return keiruntime.ServeHTTP(ctx, newServer(tcpHandler), tcpListener, shutdownTimeout)
@@ -188,13 +189,12 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	children.GoService(func(ctx context.Context) func() {
 		return keiruntime.StartPolicyRefresher(ctx, cfg,
 			func() (*keiruntime.Identity, error) {
-				id, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
+				id, err := whoami(ctx) // sets the features before Confirm lets the queue go
 				if err != nil {
 					return nil, err
 				}
-				features.Set(id.ContractFeatures) // before Confirm lets the queue go
 				queueOwner.Confirm(id.ID)
-				return identityFromRoot(id), nil
+				return id, nil
 			},
 			func(identity *keiruntime.Identity) error {
 				return SyncPolicyBundle(ctx, cfg, &RuntimeIdentity{
@@ -206,7 +206,6 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			func(id *keiruntime.Identity) {
 				identity.Store(id)
 				local.SetIdentity(id)
-				features.Set(id.ContractFeatures)
 			},
 			func(err error) {
 				local.AfterSync(err)
