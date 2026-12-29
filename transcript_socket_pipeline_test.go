@@ -1,0 +1,167 @@
+package connectorruntime
+
+import (
+	"context"
+	"crypto/mldsa"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
+	"github.com/HaikeiLabs/kei-connector-runtime/runtime"
+	"github.com/HaikeiLabs/kei-connector-runtime/seal"
+	"github.com/google/uuid"
+)
+
+const (
+	pipelineRunID     = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"
+	pipelineSessionID = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
+)
+
+type pushPipelineSocketSource struct {
+	source *transcript.PushSource
+	config transcript.PushPipeline
+}
+
+func (s pushPipelineSocketSource) AppendTranscriptRecords(ctx context.Context, run string, records []json.RawMessage) error {
+	if err := s.source.AppendTranscriptRecords(ctx, run, records); err != nil {
+		return err
+	}
+	return s.source.ProcessPushSource(ctx, run, s.config)
+}
+
+type sealedOnlyUpload struct {
+	t     *testing.T
+	calls int
+	items []transcript.UploadItem
+}
+
+func (u *sealedOnlyUpload) BatchCreate(_ context.Context, items []transcript.UploadItem) (transcript.BatchResponse, error) {
+	u.calls++
+	for _, item := range items {
+		if err := transcript.ValidateSealedUpload(item); err != nil {
+			u.t.Errorf("uploader received non-sealed item: %v", err)
+		}
+		if strings.Contains(string(item.Ciphertext), "eyJhbGciOiJIUzI1NiJ9") {
+			u.t.Error("plaintext transcript reached uploader")
+		}
+		u.items = append(u.items, item)
+	}
+	results := make([]transcript.BatchResult, len(items))
+	for i := range results {
+		results[i] = transcript.BatchResult{Index: i, Status: "created"}
+	}
+	return transcript.BatchResponse{Results: results}, nil
+}
+
+func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t *testing.T) {
+	backlog, err := transcript.NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 1<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := transcript.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pubBytes, privateRecipient, err := seal.GenerateRecipientKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedRecipient, err := seal.EncodeRecipientPublicKey(pubBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := seal.ParseRecipientPublicKey("recipient_test", encodedRecipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	signer, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline := transcript.PushPipeline{
+		Settings:   func() transcript.EffectiveSettings { return transcript.EffectiveSettings{Known: true, Enabled: true} },
+		Canonical:  canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
+		Sealer:     transcript.Sealer{PipelineVersion: transcript.PipelineVersion, DigestKeyID: "digest_test", DigestKey: []byte("digest-key-material"), SignerKeyID: "signer_test", Signer: signer},
+		Binding:    seal.Binding{InstallationID: "installation_test", OrgID: "org_test", WorkspaceID: "workspace_test"},
+		Recipients: []seal.RecipientPublicKey{recipient},
+	}
+	local := runtime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	local.SetTranscriptPushSource(pushPipelineSocketSource{source: source, config: pipeline})
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer runtime-test" })
+	body := `{"agent_run_id":"` + pipelineRunID + `","records":[{"v":1,"trace":{"trace_session_id":"` + pipelineSessionID + `","agent_run_id":"` + pipelineRunID + `","parent_agent_run_id":null,"linkage":"none"},"source_id":"sdk:` + pipelineRunID + `","record_seq":1,"observed_at":null,"harness_kind":"codex","role":"agent","kind":"message","native":{"text":"eyJhbGciOiJIUzI1NiJ9.payload.signature"}}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body))
+	request.Header.Set("Authorization", "Bearer runtime-test")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("socket status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	upload := &sealedOnlyUpload{t: t}
+	uploader := transcript.Uploader{
+		Backlog: backlog, Transport: upload,
+		Settings: func() transcript.EffectiveSettings {
+			return transcript.EffectiveSettings{Known: true, Enabled: true, BytesPerMinute: transcript.DefaultTranscriptBudget, BurstBytes: transcript.DefaultTranscriptBurst}
+		},
+		Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
+		Audit:     auditFunc(func(context.Context) (bool, error) { return true, nil }),
+	}
+	if err := uploader.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if upload.calls != 1 || len(upload.items) != 1 {
+		t.Fatalf("upload calls=%d items=%d", upload.calls, len(upload.items))
+	}
+	item1 := upload.items[0]
+	envelope, err := seal.Parse(item1.Ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := seal.Open(envelope, "recipient_test", privateRecipient, signer.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "eyJhbGciOiJIUzI1NiJ9") || !strings.Contains(string(plain), "[REDACTED:jwt]") {
+		t.Fatalf("redaction not preserved in sealed plaintext: %s", plain)
+	}
+
+	// Simulate a process restart and lost source cursor: reread the same file,
+	// re-run the C8b/C8c path, and compare stable source/chunk identity/digest.
+	restarted, err := transcript.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ProcessPushSource(context.Background(), pipelineRunID, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	item2, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item1.Metadata.Trace.AgentRunID != uuid.MustParse(pipelineRunID) || item1.Metadata.Trace.TraceSessionID != uuid.MustParse(pipelineSessionID) {
+		t.Fatalf("trace identity=%+v", item1.Metadata.Trace)
+	}
+	if item1.Metadata.SourceID != item2.Metadata.SourceID || item1.Metadata.ChunkSeq != item2.Metadata.ChunkSeq || item1.Metadata.ContentDigest != item2.Metadata.ContentDigest {
+		t.Fatal("restart replay changed chunk identity or digest")
+	}
+}
+
+type canonicalFunc func(context.Context, string) (bool, error)
+
+func (f canonicalFunc) IsCanonicalSession(ctx context.Context, session string) (bool, error) {
+	return f(ctx, session)
+}
+
+type auditFunc func(context.Context) (bool, error)
+
+func (f auditFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }

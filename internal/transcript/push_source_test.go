@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -65,6 +66,76 @@ func TestPushSourceReplayAfterRestartAndBacklogCap(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("spool mode=%o", info.Mode().Perm())
+	}
+}
+
+func TestPushSourceRedactsCredentialsBeforeDurableSpool(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "eyJhbGciOiJIUzI1NiJ9.payload.signature"
+	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"` + secret + `"}}`)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	spooled, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(spooled), secret) || !strings.Contains(string(spooled), "[REDACTED:jwt]") {
+		t.Fatalf("durable spool did not redact secret: %s", spooled)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Redactions["jwt"] != 1 {
+		t.Fatalf("spool redaction metadata = %+v", entries)
+	}
+}
+
+func TestPushSourceRejectsRuntimeTokenLeakBeforeSpool(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":"KEI_RUNTIME_TOKEN=example-runtime-token-123"}}`)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err == nil {
+		t.Fatal("runtime-token leak was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("runtime-token leak created a spool file: %v", err)
+	}
+}
+
+func TestPushSourceProcessingFailsClosedWithoutPipelineDependencies(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"test"}}`)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, PushPipeline{}); err == nil {
+		t.Fatal("missing pipeline dependencies were accepted")
+	}
+	if n, err := backlog.Bytes(); err != nil || n == 0 {
+		t.Fatalf("unsealed source bytes=%d err=%v", n, err)
 	}
 }
 

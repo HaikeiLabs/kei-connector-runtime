@@ -11,12 +11,21 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	"github.com/HaikeiLabs/kei-connector-runtime/seal"
+	"github.com/HaikeiLabs/kei-connector-runtime/transcripts"
 )
 
 // PushSource stores SDK records as a replayable JSONL file source. Files are
 // deliberately retained until the ordinary source cursor/sealer owns cleanup.
 type PushSource struct {
 	backlog *DurableBacklog
+}
+
+type pushSourceEntry struct {
+	Record     json.RawMessage `json:"record"`
+	Redactions map[string]int  `json:"redactions,omitempty"`
 }
 
 func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
@@ -44,13 +53,24 @@ func (s *PushSource) AppendTranscriptRecords(ctx context.Context, runID string, 
 				AgentRunID string `json:"agent_run_id"`
 			} `json:"trace"`
 		}
-		if !json.Valid(record) || json.Unmarshal(record, &envelope) != nil {
-			return errors.New("invalid transcript record")
+		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil {
+			return errors.New("invalid or oversized transcript record")
 		}
 		if envelope.Trace.AgentRunID != runID {
 			return errors.New("transcript record run ID mismatch")
 		}
-		encoded.Write(record)
+		redacted := transcripts.RedactTranscript(record)
+		if redacted.RuntimeTokenLeak {
+			return errors.New("transcript redaction detected a runtime-token leak")
+		}
+		if !json.Valid(redacted.Content) {
+			return errors.New("transcript redaction produced invalid JSON")
+		}
+		entry, err := json.Marshal(pushSourceEntry{Record: redacted.Content, Redactions: redacted.Counts})
+		if err != nil {
+			return errors.New("could not encode redacted transcript record")
+		}
+		encoded.Write(entry)
 		encoded.WriteByte('\n')
 	}
 	b := s.backlog
@@ -98,24 +118,140 @@ func (s *PushSource) AppendTranscriptRecords(ctx context.Context, runID string, 
 	return nil
 }
 
+// PushPipeline supplies the existing identity, policy and C8b dependencies.
+// Missing or stale dependencies fail closed before any plaintext is chunked.
+type PushPipeline struct {
+	Settings   func() EffectiveSettings
+	Canonical  CanonicalSession
+	Sealer     Sealer
+	Binding    seal.Binding
+	Recipients []seal.RecipientPublicKey
+}
+
+// ProcessPushSource scans the durable SDK file source through the ordinary
+// redactor/chunker, sealer and sealed-only backlog handoff.
+func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeline PushPipeline) error {
+	if pipeline.Settings == nil || pipeline.Canonical == nil || pipeline.Sealer.Signer == nil || pipeline.Sealer.SignerKeyID == "" || pipeline.Sealer.DigestKeyID == "" || len(pipeline.Sealer.DigestKey) == 0 || len(pipeline.Recipients) == 0 {
+		return errors.New("transcript source, settings, canonical identity, signing key, digest key and recipients are required")
+	}
+	settings := pipeline.Settings()
+	if !settings.Known || !settings.Enabled {
+		return errors.New("transcript capture settings unavailable or disabled")
+	}
+	entries, err := s.ReadPushSourceEntries(runID)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	records := make([]Record, len(entries))
+	redactionsBySeq := make(map[uint64]map[string]int, len(entries))
+	for i, entry := range entries {
+		if err := json.Unmarshal(entry.Record, &records[i]); err != nil {
+			return fmt.Errorf("decode SDK transcript source record: %w", err)
+		}
+		for reason, count := range entry.Redactions {
+			if reason == "" || count < 0 {
+				return errors.New("SDK transcript source redaction metadata is invalid")
+			}
+		}
+		counts := make(map[string]int, len(entry.Redactions))
+		for reason, count := range entry.Redactions {
+			counts[reason] = count
+		}
+		redactionsBySeq[records[i].RecordSeq] = counts
+		trace, err := recordTrace(records[i])
+		if err != nil || trace.AgentRunID != runID {
+			return errors.New("SDK transcript source run identity mismatch")
+		}
+		records[i].SourceID = "sdk:" + runID
+	}
+	trace, err := recordTrace(records[0])
+	if err != nil {
+		return err
+	}
+	canonical, err := pipeline.Canonical.IsCanonicalSession(ctx, trace.TraceSessionID)
+	if err != nil {
+		return fmt.Errorf("canonical-session gate unavailable: %w", err)
+	}
+	if !canonical {
+		return errors.New("SDK transcript session is not canonical")
+	}
+	chunks, err := ChunkRecords(records, pipeline.Sealer.DigestKey, pipeline.Sealer.DigestKeyID)
+	if err != nil {
+		return fmt.Errorf("redact and chunk SDK transcript source: %w", err)
+	}
+	binding := pipeline.Binding
+	binding.SourceID, binding.TraceSessionID, binding.AgentRunID = "sdk:"+runID, trace.TraceSessionID, runID
+	sealed, err := pipeline.Sealer.Seal(chunks, binding, pipeline.Recipients)
+	if err != nil {
+		return fmt.Errorf("seal SDK transcript source: %w", err)
+	}
+	for i, chunk := range chunks {
+		ref := traceref.TraceRef{}
+		if err := json.Unmarshal(chunk.Records[0].Trace, &ref); err != nil {
+			return fmt.Errorf("decode SDK transcript trace: %w", err)
+		}
+		ids := make([]string, 0, len(sealed[i].Envelope.Header.Wraps))
+		for _, wrap := range sealed[i].Envelope.Header.Wraps {
+			ids = append(ids, wrap.KeyID)
+		}
+		chunkRedactions := make(map[string]int)
+		for _, record := range chunk.Records {
+			for reason, count := range redactionsBySeq[record.RecordSeq] {
+				chunkRedactions[reason] += count
+			}
+		}
+		metadata := UploadMetadata{
+			Trace: ref, SourceID: chunk.SourceID, ChunkSeq: binding.ChunkSeq + uint64(i), Tail: chunk.Tail,
+			FirstRecordSeq: chunk.FirstRecordSeq, LastRecordSeq: chunk.LastRecordSeq,
+			RecordCount: sealed[i].RecordCount, PlainBytes: sealed[i].PlainBytes,
+			ContentDigest: sealed[i].Envelope.Header.Binding.ContentDigest, RecipientKeyIDs: ids, Redactions: chunkRedactions,
+			HarnessKind: chunk.Records[0].HarnessKind, PipelineVersion: sealed[i].PipelineVersion,
+		}
+		if err := s.backlog.AddSealedChunk(sealed[i], metadata); err != nil {
+			return fmt.Errorf("persist sealed SDK transcript chunk: %w", err)
+		}
+	}
+	return nil
+}
+
 // ReadPushSource replays records from the durable file source without changing
 // its bytes, so a restart with a lost cursor produces the same input chunks.
 func (s *PushSource) ReadPushSource(runID string) ([]json.RawMessage, error) {
+	entries, err := s.ReadPushSourceEntries(runID)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]json.RawMessage, len(entries))
+	for i := range entries {
+		records[i] = append(json.RawMessage(nil), entries[i].Record...)
+	}
+	return records, nil
+}
+
+func (s *PushSource) ReadPushSourceEntries(runID string) ([]pushSourceEntry, error) {
+	parsedRunID, err := uuid.Parse(runID)
+	if err != nil || parsedRunID.String() != runID {
+		return nil, errors.New("canonical SDK run ID is required")
+	}
 	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	var records []json.RawMessage
+	var entries []pushSourceEntry
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64<<10), 2<<20)
 	for scanner.Scan() {
 		line := append(json.RawMessage(nil), scanner.Bytes()...)
-		if !json.Valid(line) {
-			return nil, errors.New("invalid record in transcript push source")
+		var entry pushSourceEntry
+		if !json.Valid(line) || json.Unmarshal(line, &entry) != nil || len(entry.Record) == 0 || !json.Valid(entry.Record) {
+			return nil, errors.New("invalid entry in transcript push source")
 		}
-		records = append(records, line)
+		entries = append(entries, entry)
 	}
-	return records, scanner.Err()
+	return entries, scanner.Err()
 }
