@@ -11,10 +11,11 @@ Pi's bounded tool-completion projection.
 It constructs a customer log-only exporter only when
 `KEI_DIAGNOSTICS_OTLP_ENDPOINT` is set. First-party delivery is handled by the
 runtime daemon and requires fresh daemon-cached control-plane eligibility; it
-is off by default. Other harnesses and runtime commands remain unwired. This
-hook path never creates spans or trace IDs. Customer export shuts down with a
-100 ms caller deadline; export may be dropped when that deadline or the bounded
-queue is exhausted.
+is off by default. Pi agent lifecycle start/end records use a separate strict
+Unix-socket route; only the daemon creates and exports a completed root span.
+Hooks do not create OTel IDs. Customer export shuts down with a 100 ms caller
+deadline; export may be dropped when that deadline or the bounded queue is
+exhausted.
 
 ## First-party harness diagnostics (admin-controlled eligibility)
 
@@ -29,9 +30,12 @@ preserves explicit agent and installation opt-ins. Hooks make no control-plane
 request; an absent daemon, missing snapshot, or snapshot older than ten minutes
 fails closed. `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` unconditionally
 vetoes first-party delivery in the daemon, even when admin settings enable it.
-Hooks submit only a strict `kei.first-party-tool-outcome/v1` event over the
-owner-only mode-0600 Unix socket. They do not read runtime configuration or
-`KEI_RUNTIME_TOKEN`, and do not contact the first-party HTTPS endpoint. The
+Hooks submit strict content-free events over the owner-only mode-0600 Unix
+socket. Tool outcomes use `kei.first-party-tool-outcome/v1`; Pi lifecycle uses
+`kei.first-party-run-lifecycle/v1` with exact fields `harness=pi`, `event=start|end`,
+UUIDv7 `trace_session_id` and `agent_run_id`, UTC `observed_at`, and optional
+bounded `outcome` on end only. Pi does not receive runtime configuration or
+`KEI_RUNTIME_TOKEN`, and does not contact the first-party HTTPS endpoint. The
 daemon checks cached eligibility on receipt and again before delivery; missing
 or stale policy and local opt-out drop events. For this sink, the runtime token is
 used only by the daemon's first-party exporter. Missing tokens and OpenShell placeholder
@@ -66,17 +70,21 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   derived `execution_outcome=success|error` is sent to the runtime hook parser;
   legacy V1 callbacks or unrecognized/missing statuses remain unknown. Raw
   result and error payloads are never read or forwarded.
-- Pi: observed `tool_execution_end` maps its explicit `isError` boolean to
-  success or error; absent/unknown `isError` maps to unknown. Error outcomes
-  use only `error.category=tool_execution` and
-  `error.code=execution_failed`. The Pi relay accepts no start events, policy
-  events, duration, session identifiers, result-derived fields, or arbitrary
-  attributes.
+- Pi tool completion: observed `tool_execution_end` maps its explicit
+  `isError` boolean to success or error; absent/unknown `isError` maps to
+  unknown. This log relay accepts no policy events, duration, session
+  identifiers, result-derived fields, or arbitrary attributes.
 - Unsupported/missing events and permission callbacks emit nothing. No
-  synthetic policy decisions, prompts, args, results, paths, raw errors, spans,
-  or OTel trace IDs are sent. Duration and hook session identity are omitted
-  because these callbacks do not establish a trusted measurement or runtime
-  identity.
+  synthetic policy decisions, prompts, args, results, paths, or raw errors are
+  sent. Tool-outcome records contain no spans or OTel trace IDs. Pi lifecycle
+  spans are separate: they are root `agent.run` spans, use runtime-generated
+  OTel IDs, and carry only the two UUIDv7 correlation attributes. No parentage,
+  duration inference, or synthetic ends are added. Pending starts are retained
+  for a bounded seven-day pairing window, aligned with the maximum diagnostics
+  window; longer unmatched starts are discarded without exporting a span. The
+  exporter exposes `ExpiredUnmatchedStarts()` as a content-free, process-local
+  cumulative drop count for tests and local diagnostics; it resets on process
+  restart and is not shipped as telemetry.
 
 The daemon's separate in-memory queue holds 64 records and drops new records
 when full. Batches contain at most 16 records, with a 500 ms total request/retry

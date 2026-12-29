@@ -281,7 +281,7 @@ type LocalPDP struct {
 	sessionCredentialEntries  sync.Map
 	sessionCredentialStatuses sync.Map
 	// secrets holds shared opaque_ref connector credentials in memory
-	// (see connector_secrets.go).
+	// (HAI-1071); see connector_secrets.go.
 	secretsMu                      sync.Mutex
 	secrets                        *invoke.SecretCache
 	stopSecrets                    context.CancelFunc
@@ -293,6 +293,7 @@ type LocalPDP struct {
 	modelConfigHandler             http.Handler
 	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
 	firstPartyDecisions            diagnostics.FirstPartyDecisionRecorder
+	piRunLifecycle                 diagnostics.PiRunLifecycleRecorder
 	firstPartyTrace                *sessionid.Resolver
 	firstPartyStatusMu             sync.Mutex
 	firstPartyStartedAt            time.Time
@@ -1024,6 +1025,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		// Owner-only Unix socket only; this content-free reporter is tokenless
 		// because the mode-0600 socket is the local caller boundary.
 		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.PiRunLifecyclePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only, never a TCP listener, and always
 		// token-authenticated (not a tokenless owner route).
 		case r.URL.Path == subjectTokenPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -1042,7 +1044,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		l.ownerMu.RUnlock()
 		unauthenticatedOwner := allowUnauthenticatedAuthorize && routeAllowsOwner && ownerEnabled && ownerID != "" && !authenticated && session.FromRequest(r) == pdp.DefaultSession
 		localManifestSync := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == mcpManifestSyncPath && !authenticated
-		localDiagnostics := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && r.URL.Path == diagnostics.FirstPartyToolOutcomePath && !authenticated
+		localDiagnostics := allowUnauthenticatedAuthorize && r.Method == http.MethodPost && (r.URL.Path == diagnostics.FirstPartyToolOutcomePath || r.URL.Path == diagnostics.PiRunLifecyclePath) && !authenticated
 		localTelemetryStatus := allowUnauthenticatedAuthorize && r.Method == http.MethodGet && r.URL.Path == diagnostics.FirstPartyTelemetryStatusPath && !authenticated
 		if !authenticated && !unauthenticatedOwner && !localManifestSync && !localDiagnostics && !localTelemetryStatus && !(allowUnauthenticatedAuthorize && ownerEnabled && routeAllowsOwner && !authenticated && ownerUnavailable) {
 			writeRuntimeError(w, http.StatusUnauthorized, "invalid_runtime_token", "runtime authentication failed")
@@ -1083,6 +1085,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.handleTelemetryStatus(w)
 		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath:
 			l.handleFirstPartyToolOutcome(w, r)
+		case r.URL.Path == diagnostics.PiRunLifecyclePath:
+			l.handlePiRunLifecycle(w, r)
 		case r.URL.Path == subjectTokenPath:
 			l.handleSubjectToken(w, r)
 		case r.Method == http.MethodPut:
@@ -1116,6 +1120,31 @@ func (l *LocalPDP) handleFirstPartyToolOutcome(w http.ResponseWriter, r *http.Re
 		l.firstPartyDiagnostics.RecordToolOutcomeLog(event, l.firstPartyTraceRef(session.FromRequest(r)))
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (l *LocalPDP) handlePiRunLifecycle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512))
+	if err != nil {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	event, ok := diagnostics.DecodePiRunEvent(body)
+	if !ok {
+		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
+		return
+	}
+	if l.FirstPartyDiagnosticsEnabled() && l.piRunLifecycle != nil {
+		l.piRunLifecycle.RecordPiRunLifecycle(event)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (l *LocalPDP) SetPiRunLifecycleRecorder(recorder diagnostics.PiRunLifecycleRecorder) {
+	l.piRunLifecycle = recorder
 }
 
 func (l *LocalPDP) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
