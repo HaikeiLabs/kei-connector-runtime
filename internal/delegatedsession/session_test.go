@@ -35,15 +35,19 @@ func (r testReceiver) LocalReceiver(context.Context) (ReceiverIdentity, error) {
 }
 
 type testActivation struct {
-	mu    sync.Mutex
-	calls int
-	err   error
+	mu     sync.Mutex
+	calls  int
+	err    error
+	cancel context.CancelFunc
 }
 
 func (a *testActivation) ClaimReceiver(context.Context, Claims) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
+	if a.cancel != nil {
+		a.cancel()
+	}
 	return a.err
 }
 
@@ -52,12 +56,16 @@ type testAuthority struct {
 	result StatusResult
 	err    error
 	calls  int
+	cancel context.CancelFunc
 }
 
 func (a *testAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
+	if a.cancel != nil {
+		a.cancel()
+	}
 	return a.result, a.err
 }
 
@@ -173,6 +181,39 @@ func TestOpenRechecksAuthorityDeadlineAfterReceiverLookup(t *testing.T) {
 	}
 	if activation.calls != 0 {
 		t.Fatalf("activation calls=%d, want no claim after local deadline", activation.calls)
+	}
+}
+
+func TestOpenDoesNotPublishAfterCancellationIgnoringActivationOrStatus(t *testing.T) {
+	for _, phase := range []string{"activation", "status"} {
+		t.Run(phase, func(t *testing.T) {
+			manager, activation, authority, _, _ := setup(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if phase == "activation" {
+				activation.cancel = cancel
+			} else {
+				authority.cancel = cancel
+			}
+
+			s, err := manager.Open(ctx, []byte("opaque"))
+			if s != nil {
+				t.Fatal("Open published a session after cancellation")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Open error = %v, want context.Canceled", err)
+			}
+			if activation.calls != 1 {
+				t.Fatalf("activation calls=%d, want exactly one claim", activation.calls)
+			}
+			wantStatusCalls := 0
+			if phase == "status" {
+				wantStatusCalls = 1
+			}
+			if authority.calls != wantStatusCalls {
+				t.Fatalf("status calls=%d, want %d", authority.calls, wantStatusCalls)
+			}
+		})
 	}
 }
 

@@ -136,7 +136,15 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if err := m.opts.Activation.ClaimReceiver(ctx, claims); err != nil {
 		return nil, ErrUnavailable
 	}
+	// Activation may have committed even if cancellation raced with a
+	// cancellation-ignoring adapter. Never retry the claim or publish a session.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	status, err := m.opts.Authority.ReceiverStatus(ctx, claims)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil || !status.Active {
 		return nil, ErrUnavailable
 	}
