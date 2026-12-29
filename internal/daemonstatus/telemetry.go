@@ -93,6 +93,12 @@ func sanitizeTelemetryStatus(status *diagnostics.FirstPartyTelemetryStatus) {
 	if status.Delivery.LastHTTPStatus < 100 || status.Delivery.LastHTTPStatus > 599 {
 		status.Delivery.LastHTTPStatus = 0
 	}
+	if !oneOf(status.RunSpans.LastResult, "none", "invalid_event", "ineligible", "duplicate_event", "run_scope_conflict", "start_rejected", "start_accepted", "unpaired_or_invalid_end", "paired", "attempting", "id_generation_error", "encode_error", "request_error", "transport_error", "http_error", "accepted", "unavailable") {
+		status.RunSpans.LastResult = "unknown"
+	}
+	if status.RunSpans.LastHTTPStatus < 100 || status.RunSpans.LastHTTPStatus > 599 {
+		status.RunSpans.LastHTTPStatus = 0
+	}
 }
 
 func oneOf(value string, allowed ...string) bool {
@@ -127,6 +133,18 @@ func writeTelemetryStatus(w io.Writer, status diagnostics.FirstPartyTelemetrySta
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "last attempt: %s\n", formatTelemetryTime(status.Delivery.LastAttemptAt))
 	fmt.Fprintf(w, "last accepted: %s\n", formatTelemetryTime(status.Delivery.LastSuccessAt))
+	fmt.Fprintf(w, "run spans configured: %t\n", status.RunSpans.Configured)
+	fmt.Fprintf(w, "run span lifecycle events: %d received, %d rejected; starts: %d accepted, %d paired ends, %d pending\n",
+		status.RunSpans.EventsReceived, status.RunSpans.EventsRejected, status.RunSpans.StartsAccepted, status.RunSpans.EndsPaired, status.RunSpans.PendingStarts)
+	fmt.Fprintf(w, "run span exports: %d attempted, %d accepted, %d failed; %d expired unmatched starts\n",
+		status.RunSpans.ExportAttempts, status.RunSpans.ExportsAccepted, status.RunSpans.ExportsFailed, status.RunSpans.ExpiredUnmatchedRuns)
+	fmt.Fprintf(w, "last run span result: %s", status.RunSpans.LastResult)
+	if status.RunSpans.LastHTTPStatus != 0 {
+		fmt.Fprintf(w, " (HTTP %d)", status.RunSpans.LastHTTPStatus)
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "last run span event: %s; last export attempt: %s; last accepted: %s\n",
+		formatTelemetryTime(status.RunSpans.LastEventAt), formatTelemetryTime(status.RunSpans.LastAttemptAt), formatTelemetryTime(status.RunSpans.LastSuccessAt))
 	fmt.Fprintf(w, "tracking since: %s\n", formatTelemetryTime(&status.StartedAt))
 }
 

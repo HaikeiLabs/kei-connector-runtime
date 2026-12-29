@@ -76,6 +76,13 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	if parsed.traceID == keisession || parsed.spanID == keirun[:16] || parsed.spanID == keirun[16:] {
 		t.Fatal("OTel IDs reused Kei IDs")
 	}
+	status := e.PiRunSpanStatus()
+	if !status.Configured || status.EventsReceived != 4 || status.EventsRejected != 2 || status.StartsAccepted != 1 || status.EndsPaired != 1 || status.ExportAttempts != 1 || status.ExportsAccepted != 1 || status.ExportsFailed != 0 || status.PendingStarts != 0 || status.LastResult != "duplicate_event" || status.LastHTTPStatus != 0 {
+		t.Fatalf("run span status = %+v", status)
+	}
+	if status.LastEventAt == nil || status.LastAttemptAt == nil || status.LastSuccessAt == nil {
+		t.Fatalf("run span timestamps missing: %+v", status)
+	}
 }
 
 type parsedOTLPSpan struct{ traceID, spanID, start, end string }
@@ -224,6 +231,29 @@ func TestPiRunLifecycleExpiresUnmatchedStartsWithoutSyntheticEnds(t *testing.T) 
 	}
 }
 
+func TestPiRunSpanStatusReportsHTTPFailureWithoutResponseBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "sensitive backend detail")
+	}))
+	defer server.Close()
+	e := NewPiRunSpanExporter(func() bool { return true }, "", "token")
+	e.endpoint = server.URL + "/v1/traces"
+	if !e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:00Z")) {
+		t.Fatal("start rejected")
+	}
+	if e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:01Z")) {
+		t.Fatal("HTTP failure reported success")
+	}
+	status := e.PiRunSpanStatus()
+	if status.EventsReceived != 2 || status.EventsRejected != 0 || status.StartsAccepted != 1 || status.EndsPaired != 1 || status.ExportAttempts != 1 || status.ExportsAccepted != 0 || status.ExportsFailed != 1 || status.PendingStarts != 0 || status.LastResult != "http_error" || status.LastHTTPStatus != http.StatusForbidden {
+		t.Fatalf("run span status = %+v", status)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", status), "sensitive backend detail") {
+		t.Fatalf("response body leaked in status: %+v", status)
+	}
+}
+
 func TestPiRunLifecycleTransportFailureIsIsolated(t *testing.T) {
 	e := NewPiRunSpanExporter(func() bool { return true }, "", "token")
 	e.endpoint = "http://127.0.0.1:1/v1/traces"
@@ -233,7 +263,14 @@ func TestPiRunLifecycleTransportFailureIsIsolated(t *testing.T) {
 	if e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:01Z")) {
 		t.Fatal("failed export reported success")
 	}
+	status := e.PiRunSpanStatus()
+	if status.ExportAttempts != 1 || status.ExportsFailed != 1 || status.LastResult != "transport_error" || status.LastHTTPStatus != 0 {
+		t.Fatalf("transport failure status = %+v", status)
+	}
 	if e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:02Z")) {
 		t.Fatal("duplicate end retried")
+	}
+	if got := e.PiRunSpanStatus().ExportAttempts; got != 1 {
+		t.Fatalf("duplicate end increased export attempts to %d", got)
 	}
 }

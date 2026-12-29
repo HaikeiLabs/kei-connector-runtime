@@ -104,6 +104,7 @@ type PiRunSpanExporter struct {
 	seen                   map[string]time.Time
 	runScopes              map[string]string
 	expiredUnmatchedStarts uint64
+	delivery               PiRunSpanDeliveryStatus
 	client                 *http.Client
 	endpoint               string
 	token                  string
@@ -114,17 +115,30 @@ func NewPiRunSpanExporter(eligible func() bool, localOptOut, token string) *PiRu
 	if eligible == nil || strings.EqualFold(strings.TrimSpace(localOptOut), "true") || strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n") {
 		return nil
 	}
-	return &PiRunSpanExporter{pairs: map[string]piRunPair{}, seen: map[string]time.Time{}, runScopes: map[string]string{}, client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, endpoint: piRunExportURL, token: token, eligible: eligible}
+	return &PiRunSpanExporter{pairs: map[string]piRunPair{}, seen: map[string]time.Time{}, runScopes: map[string]string{}, delivery: PiRunSpanDeliveryStatus{Configured: true, LastResult: "none"}, client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, endpoint: piRunExportURL, token: token, eligible: eligible}
 }
 
 func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
-	if e == nil || !event.Valid() || !e.eligible() {
+	if e == nil {
+		return false
+	}
+	now := time.Now().UTC()
+	e.mu.Lock()
+	e.delivery.EventsReceived++
+	e.delivery.LastEventAt = &now
+	e.mu.Unlock()
+	if !event.Valid() {
+		e.rejectEvent("invalid_event")
+		return false
+	}
+	if !e.eligible() {
+		e.rejectEvent("ineligible")
 		return false
 	}
 	t, _ := time.Parse(time.RFC3339Nano, event.ObservedAt)
 	key := event.TraceSessionID + "/" + event.AgentRunID
 	e.mu.Lock()
-	now := time.Now()
+	now = time.Now().UTC()
 	for k, at := range e.seen {
 		if now.Sub(at) > piRunPairTTL {
 			delete(e.seen, k)
@@ -144,28 +158,44 @@ func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
 			}
 		}
 	}
+	e.delivery.ExpiredUnmatchedRuns = e.expiredUnmatchedStarts
 	if _, ok := e.seen[key]; ok {
+		e.delivery.EventsRejected++
+		e.delivery.LastResult = "duplicate_event"
+		e.delivery.LastHTTPStatus = 0
 		e.mu.Unlock()
 		return false
 	}
 	// An agent_run_id may belong to only one trace session during the retention window.
 	if scope, ok := e.runScopes[event.AgentRunID]; ok && scope != key {
+		e.delivery.EventsRejected++
+		e.delivery.LastResult = "run_scope_conflict"
+		e.delivery.LastHTTPStatus = 0
 		e.mu.Unlock()
 		return false
 	}
 	p, exists := e.pairs[key]
 	if event.Event == "start" {
 		if exists || len(e.pairs) >= piRunPairLimit || len(e.runScopes) >= piRunPairLimit {
+			e.delivery.EventsRejected++
+			e.delivery.LastResult = "start_rejected"
+			e.delivery.LastHTTPStatus = 0
 			e.mu.Unlock()
 			return false
 		}
 		p = piRunPair{session: event.TraceSessionID, run: event.AgentRunID, start: t, receivedAt: now}
 		e.pairs[key] = p
 		e.runScopes[event.AgentRunID] = key
+		e.delivery.StartsAccepted++
+		e.delivery.LastResult = "start_accepted"
+		e.delivery.LastHTTPStatus = 0
 		e.mu.Unlock()
 		return true
 	}
 	if !exists || !p.start.Before(t) || !e.eligible() {
+		e.delivery.EventsRejected++
+		e.delivery.LastResult = "unpaired_or_invalid_end"
+		e.delivery.LastHTTPStatus = 0
 		e.mu.Unlock()
 		return false
 	}
@@ -173,8 +203,41 @@ func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
 	p.outcome = event.Outcome
 	delete(e.pairs, key)
 	e.seen[key] = now
+	e.delivery.EndsPaired++
+	e.delivery.LastResult = "paired"
+	e.delivery.LastHTTPStatus = 0
 	e.mu.Unlock()
 	return e.export(p)
+}
+
+func (e *PiRunSpanExporter) rejectEvent(result string) {
+	e.mu.Lock()
+	e.delivery.EventsRejected++
+	e.delivery.LastResult = result
+	e.delivery.LastHTTPStatus = 0
+	e.mu.Unlock()
+}
+
+// PiRunSpanStatus returns aggregate lifecycle and export metadata only.
+func (e *PiRunSpanExporter) PiRunSpanStatus() PiRunSpanDeliveryStatus {
+	if e == nil {
+		return PiRunSpanDeliveryStatus{LastResult: "unavailable"}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	status := e.delivery
+	status.PendingStarts = len(e.pairs)
+	status.ExpiredUnmatchedRuns = e.expiredUnmatchedStarts
+	return status
+}
+
+func (e *PiRunSpanExporter) exportFailure(result string, status int) bool {
+	e.mu.Lock()
+	e.delivery.ExportsFailed++
+	e.delivery.LastResult = result
+	e.delivery.LastHTTPStatus = status
+	e.mu.Unlock()
+	return false
 }
 
 // ExpiredUnmatchedStarts reports the process-local cumulative number of pending
@@ -190,16 +253,23 @@ func (e *PiRunSpanExporter) ExpiredUnmatchedStarts() uint64 {
 }
 
 func (e *PiRunSpanExporter) export(p piRunPair) bool {
+	e.mu.Lock()
+	e.delivery.ExportAttempts++
+	now := time.Now().UTC()
+	e.delivery.LastAttemptAt = &now
+	e.delivery.LastResult = "attempting"
+	e.delivery.LastHTTPStatus = 0
+	e.mu.Unlock()
 	if !e.eligible() {
-		return false
+		return e.exportFailure("ineligible", 0)
 	}
 	var traceID [16]byte
 	var spanID [8]byte
 	if err := randomNonZero(traceID[:]); err != nil {
-		return false
+		return e.exportFailure("id_generation_error", 0)
 	}
 	if err := randomNonZero(spanID[:]); err != nil {
-		return false
+		return e.exportFailure("id_generation_error", 0)
 	}
 	statusCode := 0 // UNSET; unknown or missing outcome is not success.
 	if p.outcome == "success" {
@@ -219,23 +289,33 @@ func (e *PiRunSpanExporter) export(p piRunPair) bool {
 	rs.ScopeSpans[0].Spans = []otlpTraceSpan{span}
 	body, err := json.Marshal(request)
 	if err != nil {
-		return false
+		return e.exportFailure("encode_error", 0)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), firstPartyTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return false
+		return e.exportFailure("request_error", 0)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+e.token)
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return false
+		return e.exportFailure("transport_error", 0)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return e.exportFailure("http_error", resp.StatusCode)
+	}
+	e.mu.Lock()
+	e.delivery.ExportsAccepted++
+	e.delivery.LastResult = "accepted"
+	e.delivery.LastHTTPStatus = resp.StatusCode
+	acceptedAt := time.Now().UTC()
+	e.delivery.LastSuccessAt = &acceptedAt
+	e.mu.Unlock()
+	return true
 }
 
 func randomNonZero(dst []byte) error {

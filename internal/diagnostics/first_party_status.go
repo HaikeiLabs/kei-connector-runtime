@@ -23,6 +23,28 @@ type FirstPartyTelemetryStatus struct {
 	RecordsReceived      uint64                   `json:"records_received"`
 	LastRecordReceivedAt *time.Time               `json:"last_record_received_at,omitempty"`
 	Delivery             FirstPartyDeliveryStatus `json:"delivery"`
+	RunSpans             PiRunSpanDeliveryStatus  `json:"run_spans"`
+}
+
+// PiRunSpanDeliveryStatus is a content-free, process-local snapshot of the Pi
+// run-span lifecycle and exporter. It never includes IDs, payloads, tokens, or
+// raw errors.
+type PiRunSpanDeliveryStatus struct {
+	Configured           bool       `json:"configured"`
+	EventsReceived       uint64     `json:"events_received"`
+	EventsRejected       uint64     `json:"events_rejected"`
+	StartsAccepted       uint64     `json:"starts_accepted"`
+	EndsPaired           uint64     `json:"ends_paired"`
+	ExportAttempts       uint64     `json:"export_attempts"`
+	ExportsAccepted      uint64     `json:"exports_accepted"`
+	ExportsFailed        uint64     `json:"exports_failed"`
+	ExpiredUnmatchedRuns uint64     `json:"expired_unmatched_runs"`
+	PendingStarts        int        `json:"pending_starts"`
+	LastEventAt          *time.Time `json:"last_event_at,omitempty"`
+	LastAttemptAt        *time.Time `json:"last_attempt_at,omitempty"`
+	LastSuccessAt        *time.Time `json:"last_success_at,omitempty"`
+	LastResult           string     `json:"last_result"`
+	LastHTTPStatus       int        `json:"last_http_status,omitempty"`
 }
 
 // FirstPartyDeliveryStatus is a content-free, process-local snapshot of the
