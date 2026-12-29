@@ -409,17 +409,17 @@ like any other.
 
 #### Records that cannot be sent
 
-This applies to `harness_tool` records on their way to `audit:flush`, and to the
-`credential` records of `kei-proxy run`. Requests stay within the catalog's
-limits. A `413` answer, for example from a proxy with a lower limit, splits the
-batch until the large record stands alone. A record that cannot be sent as it is
-is kept in `<path>.unsent`, one JSON object per line with `kept_at`, `reason`,
-`catalog_error` and the `record`:
+This applies to `harness_tool` records on their way to `audit:flush`, to the
+`credential` records of `kei-proxy run`, and to decisions that are too large.
+Requests stay within the catalog's limits. A `413` answer, for example from a
+proxy with a lower limit, splits the batch until the large record stands alone.
+A record that cannot be sent as it is is kept in `<path>.unsent`, one JSON object
+per line with `kept_at`, `reason`, `catalog_error` and the `record`:
 
 | `reason` | What happened |
 |---|---|
 | `ciphertext_not_sent` | The ciphertext is not base64, or over the limit: 1 MiB for a whole request, 64 KiB in a `credential` record. The record was sent without `args_ciphertext`, and the full record is in the file |
-| `too_large` | The record is too large even without ciphertext. It was not sent |
+| `too_large` | The record is too large even without ciphertext, or it is a decision that is too large. It was not sent. A decision is kept in the form in which it would have been sent |
 | `malformed` | The record does not follow the audit event contract, for example because `observed_at` is not an RFC 3339 time. It was not sent |
 | `catalog_rejected` | The catalog refused this one `credential` record. It was not stored |
 | `unreadable` | The line is not JSON, for example because the disk was full while it was written. It was not sent, and `record` holds its text |
@@ -431,7 +431,8 @@ after it. Up to 0.22, kei-proxy only logs the number of `unknown_class` records
 and does not keep them. When several processes share a queue, upgrade the one
 that sends it first.
 
-A `400` or `422` for a whole request never counts against a record: the catalog
+For `harness_tool` and `credential` records, a `400` or `422` for a whole request
+never counts against a record: the catalog
 gives the same answer for one bad record and for a request it cannot read at
 all, for example after a catalog rollback. The queue keeps its position, logs
 the answer, and is retried with backoff. So a record that the catalog refuses for
