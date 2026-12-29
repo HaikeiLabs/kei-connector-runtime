@@ -517,6 +517,15 @@ func (e *Evaluator) ReconcileSessions() []string {
 		if sub.Source == "installation_owner" {
 			return v.Payload.Subject == nil || v.Payload.Subject.UserID != sub.UserID
 		}
+		// A cli login session belongs to the user kei login signed in, not to a
+		// bundle identity, so it carries no external id and the external-id rule
+		// below does not apply. It survives a refresh while that user is still a
+		// linked member, and is ended on the refresh once the user is no longer
+		// listed as linked (logout and token expiry end it elsewhere).
+		if sub.Source == "cli" {
+			_, linked := v.LookupLinkedUser(sub.UserID, now)
+			return !linked
+		}
 		if v.Payload.SubjectResolution.Mode == "bundle" {
 			id, found := v.LookupIdentity(sub.Source, sub.ExternalID, now)
 			if sub.Source == "" || sub.ExternalID == "" || !found || id.UserID != sub.UserID || id.Status != policybundle.SubjectLinked {

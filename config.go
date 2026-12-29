@@ -51,6 +51,21 @@ type Config struct {
 	SessionMapTTL time.Duration
 	// TokenlessOwnerSession enables omitted-session calls on the local owner socket.
 	TokenlessOwnerSession bool
+	// LoginSessions is KEI_LOGIN_SESSIONS: when on, `kei-proxy serve` runs a
+	// tool call as the user that `kei login` signed in, reading and verifying
+	// the stored login token. It is off by default; with it off every
+	// decision, session and audit record is exactly as before.
+	LoginSessions bool
+	// LoginIssuer is KEI_LOGIN_ISSUER: the identity service that issues login
+	// tokens. Its published keys (<issuer>/jwks) verify a login token's
+	// signature, and its value must equal the token's iss. Used only when
+	// LoginSessions is on.
+	LoginIssuer string
+	// LoginServerURL is KEI_LOGIN_SERVER_URL: the address `kei login` signed in
+	// to, whose host names the keychain entry the runtime reads. It is the API
+	// address, which differs from the control plane, so it is its own value.
+	// Used only when LoginSessions is on.
+	LoginServerURL string
 	// OmitModelCredentialInListings drops the model API key from
 	// GET /v1/model-config and `kei-proxy model profile` before the
 	// compatibility window ends (KEI_PROXY_MODEL_CREDENTIAL_IN_LISTINGS=false).
@@ -175,6 +190,18 @@ func omitModelCredentialInListingsFromEnv() bool {
 	}
 }
 
+// loginSessionsFromEnv reads KEI_LOGIN_SESSIONS. It is off unless explicitly
+// set to 1/true/on, so the connected-login behaviour never turns on by
+// accident and the default matches today's runtime exactly.
+func loginSessionsFromEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEI_LOGIN_SESSIONS"))) {
+	case "1", "true", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func tokenlessOwnerSessionFromEnv() bool {
 	value := strings.ToLower(strings.TrimSpace(os.Getenv("KEI_TOKENLESS_OWNER_SESSION")))
 	switch value {
@@ -240,6 +267,9 @@ func configFromEnv() Config {
 		SessionMapTTL:                 sessionMapTTLFromEnv(),
 		FinalFlushTimeout:             finalFlushTimeout,
 		TokenlessOwnerSession:         tokenlessOwnerSessionFromEnv(),
+		LoginSessions:                 loginSessionsFromEnv(),
+		LoginIssuer:                   strings.TrimSpace(os.Getenv("KEI_LOGIN_ISSUER")),
+		LoginServerURL:                strings.TrimSpace(os.Getenv("KEI_LOGIN_SERVER_URL")),
 		OmitModelCredentialInListings: omitModelCredentialInListingsFromEnv(),
 		RuntimeHeartbeatInterval:      runtimeHeartbeatIntervalFromEnv(),
 		ExportableServicePrincipals:   exportableServicePrincipalsFromEnv(),
@@ -322,6 +352,25 @@ func (c Config) Validate() error {
 		strings.TrimRight(c.CredentialReleaseURL, "/") != strings.TrimRight(c.RuntimeControlPlaneURL, "/") {
 		return errors.New("KEI_CREDENTIAL_RELEASE_URL must be unset or the control plane when " +
 			runtimetoken.SourceEnv + "=" + runtimetoken.SourceOpenShell + ": the placeholder goes to no other host")
+	}
+	if c.LoginSessions {
+		// The issuer decides whose keys are trusted and the login address names
+		// the keychain entry, so both must be set and reachable only over a safe
+		// scheme (HTTPS, or loopback HTTP outside production), as the control
+		// plane is.
+		allowLoopbackHTTP := !c.IsProduction()
+		if c.LoginIssuer == "" {
+			return errors.New("KEI_LOGIN_ISSUER is required when KEI_LOGIN_SESSIONS is on")
+		}
+		if err := keiruntime.ValidatePolicyControlPlaneURL(c.LoginIssuer, allowLoopbackHTTP); err != nil {
+			return fmt.Errorf("KEI_LOGIN_ISSUER is invalid: %w", err)
+		}
+		if c.LoginServerURL == "" {
+			return errors.New("KEI_LOGIN_SERVER_URL is required when KEI_LOGIN_SESSIONS is on")
+		}
+		if err := keiruntime.ValidatePolicyControlPlaneURL(c.LoginServerURL, allowLoopbackHTTP); err != nil {
+			return fmt.Errorf("KEI_LOGIN_SERVER_URL is invalid: %w", err)
+		}
 	}
 	return nil
 }

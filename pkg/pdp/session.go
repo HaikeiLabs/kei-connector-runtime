@@ -464,3 +464,8 @@ func (s *Sessions) revoke() []string {
 // RevokeAll revokes every session (installation revoked) and returns their
 // ids.
 func (s *Sessions) RevokeAll() []string { return s.revoke() }
+
+// RevokeIf revokes the named sessions for which pred returns true and returns
+// their ids, so a caller that needs runtime state the bundle does not carry
+// (such as a login token) can end sessions on its own schedule.
+func (s *Sessions) RevokeIf(pred func(Subject) bool) []string { return s.revokeIf(pred) }
