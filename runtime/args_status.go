@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"net/http"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -53,8 +52,7 @@ func sendableArgsStatus(status, ciphertext string) string {
 // has another cause and is returned.
 func sendWithoutRefusedStatus(items []harnessAuditItem, send func([]harnessAuditItem) error) error {
 	err := send(items)
-	var answer *decisionFlushHTTPError
-	if !errors.As(err, &answer) || answer.statusCode != http.StatusBadRequest {
+	if !errors.Is(err, errInvalidRequest) {
 		return err
 	}
 	removed := 0
