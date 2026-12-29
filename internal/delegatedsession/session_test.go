@@ -69,6 +69,19 @@ func (a *testAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, e
 	return a.result, a.err
 }
 
+type gatedAuthority struct {
+	entered chan<- struct{}
+	release <-chan struct{}
+	result  StatusResult
+	err     error
+}
+
+func (a gatedAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
+	a.entered <- struct{}{}
+	<-a.release
+	return a.result, a.err
+}
+
 type testPolicy struct {
 	mu      sync.Mutex
 	err     error
@@ -251,6 +264,102 @@ func TestStatusLeaseClampsToAuthorityAndNeverRevives(t *testing.T) {
 	}
 	if err := s.Check(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed session revived: %v", err)
+	}
+}
+
+func TestInitialStatusLeaseStartsAtRequestTimeNotResponseTime(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	requestStartedAt := *now
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: requestStartedAt.Add(30 * time.Minute)},
+	}
+	opened := make(chan struct {
+		s   *Session
+		err error
+	}, 1)
+	go func() {
+		s, err := manager.Open(context.Background(), []byte("opaque"))
+		opened <- struct {
+			s   *Session
+			err error
+		}{s: s, err: err}
+	}()
+	<-entered
+	*now = requestStartedAt.Add(4 * time.Minute)
+	close(release)
+	result := <-opened
+	if result.err != nil {
+		t.Fatalf("Open after delayed status: %v", result.err)
+	}
+	wantLeaseEnd := requestStartedAt.Add(MaxStatusLease)
+	result.s.mu.Lock()
+	gotLeaseEnd := result.s.leaseEnd
+	result.s.mu.Unlock()
+	if !gotLeaseEnd.Equal(wantLeaseEnd) {
+		t.Fatalf("initial lease end = %s, want request-start cap %s", gotLeaseEnd, wantLeaseEnd)
+	}
+
+	refreshed := &testAuthority{result: StatusResult{Active: true, ValidUntil: requestStartedAt.Add(30 * time.Minute)}}
+	manager.opts.Authority = refreshed
+	*now = wantLeaseEnd
+	if err := result.s.Check(context.Background()); err != nil {
+		t.Fatalf("check at request-start cap: %v", err)
+	}
+	if refreshed.calls != 1 {
+		t.Fatalf("status calls at initial request-start cap = %d, want 1", refreshed.calls)
+	}
+}
+
+func TestInitialStatusArrivingAfterRequestLeaseCapIsRejected(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	requestStartedAt := *now
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: requestStartedAt.Add(30 * time.Minute)},
+	}
+	opened := make(chan error, 1)
+	go func() {
+		_, err := manager.Open(context.Background(), []byte("opaque"))
+		opened <- err
+	}()
+	<-entered
+	*now = requestStartedAt.Add(MaxStatusLease + time.Nanosecond)
+	close(release)
+	if err := <-opened; !errors.Is(err, ErrExpired) {
+		t.Fatalf("Open after lease cap = %v, want ErrExpired", err)
+	}
+}
+
+func TestStatusRefreshArrivingAfterRequestLeaseCapRetiresSession(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialStartedAt := *now
+	*now = initialStartedAt.Add(MaxStatusLease)
+	refreshStartedAt := *now
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: refreshStartedAt.Add(30 * time.Minute)},
+	}
+	checked := make(chan error, 1)
+	go func() { checked <- s.Check(context.Background()) }()
+	<-entered
+	*now = refreshStartedAt.Add(MaxStatusLease + time.Nanosecond)
+	close(release)
+	if err := <-checked; !errors.Is(err, ErrExpired) {
+		t.Fatalf("late refresh = %v, want ErrExpired", err)
+	}
+	if err := s.Check(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("session after late refresh = %v, want ErrClosed", err)
 	}
 }
 
