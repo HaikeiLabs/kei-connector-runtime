@@ -235,10 +235,11 @@ func (s *Sessions) createWithEvidence(sub Subject, pinned bool, resolver Trusted
 	now := s.now()
 	id := "ks_" + base64.RawURLEncoding.EncodeToString(b)
 	e := &idSession{sub: sub, pinned: pinned, startedAt: now.UnixNano()}
-	if resolver != nil {
+	if resolver != nil && eligibleForRootHumanEvidence(sub, pinned) {
 		candidate := TrustedHumanSessionCandidate{UserID: sub.UserID, AgentID: sub.AgentID, SubjectKind: sub.SubjectKind, Status: sub.Status}
 		if evidence, ok := resolver.ResolveTrustedHumanSession(candidate); ok &&
-			evidence.HumanID != "" && evidence.WorkspaceID != "" && evidence.AgentID != "" && evidence.InstallationID != "" {
+			evidence.HumanID == sub.UserID && evidence.AgentID == sub.AgentID &&
+			evidence.WorkspaceID != "" && evidence.InstallationID != "" {
 			e.provenance = sessionProvenanceRootHuman
 			e.rootEvidence = evidence
 		}
@@ -246,6 +247,20 @@ func (s *Sessions) createWithEvidence(sub Subject, pinned bool, resolver Trusted
 	e.lastUsed.Store(now.UnixNano())
 	s.insert(id, e)
 	return id, nil
+}
+
+// eligibleForRootHumanEvidence is a local fail-closed shape check, not proof of
+// identity. In particular, source/external_id never establish eligibility or
+// evidence. Owner and CLI categories are excluded, and pinned sessions (the
+// owner-session lifecycle) are always Unknown.
+func eligibleForRootHumanEvidence(sub Subject, pinned bool) bool {
+	if pinned || sub.Status != StatusLinked || sub.UserID == "" || sub.AgentID == "" || sub.SubjectKind == "service_principal" {
+		return false
+	}
+	if sub.SubjectKind != "" && sub.SubjectKind != "user" {
+		return false
+	}
+	return sub.Source != "" && sub.Source != "cli" && sub.Source != "installation_owner" && sub.ExternalID != ""
 }
 
 // recycleShard selects the lifecycle lock shared by all operations for id.
@@ -561,6 +576,8 @@ func (s *Sessions) revokeIf(match func(Subject) bool) []string {
 		e.mu.Lock()
 		if match(e.sub) {
 			e.sub = Subject{SubjectKind: e.sub.SubjectKind, UserID: e.sub.UserID, Status: StatusRevoked}
+			e.provenance = sessionProvenanceUnknown
+			e.rootEvidence = RootHumanSessionEvidence{}
 			revoked = append(revoked, k.(string))
 		}
 		e.mu.Unlock()

@@ -39,22 +39,62 @@ func TestSessionProvenanceUnknownByDefaultAndResolverFailClosed(t *testing.T) {
 	if got, ok := s.selectProvenanceSnapshot(id); !ok || got.Known || got.HumanID != "" {
 		t.Fatalf("refused resolver provenance = (%+v, %t), want active Unknown", got, ok)
 	}
-	if sp.calls != 1 {
-		t.Fatalf("resolver called %d times, want exactly once at creation", sp.calls)
+	if sp.calls != 0 {
+		t.Fatalf("resolver called %d times for an ineligible service-principal/pending subject, want zero", sp.calls)
 	}
-	if sp.candidate.UserID != "" || sp.candidate.SubjectKind != "service_principal" || sp.candidate.Status != StatusPending {
-		t.Fatalf("unexpected resolver candidate: %+v", sp.candidate)
+	if sp.candidate != (TrustedHumanSessionCandidate{}) {
+		t.Fatalf("resolver received ineligible candidate: %+v", sp.candidate)
 	}
 
 	// Even an affirmative resolver response without all minimized bindings is
 	// Unknown; malformed/partial evidence cannot become a usable snapshot.
-	partial := &fixedTrustedHumanEvidence{ok: true, evidence: RootHumanSessionEvidence{HumanID: "human-1"}}
-	partialID, err := s.createWithEvidence(Subject{UserID: "human-1", Status: StatusLinked}, false, partial)
+	partial := &fixedTrustedHumanEvidence{ok: true, evidence: RootHumanSessionEvidence{HumanID: "human-1", AgentID: "agent-1"}}
+	partialID, err := s.createWithEvidence(Subject{UserID: "human-1", AgentID: "agent-1", Source: "discord", ExternalID: "chat-1", Status: StatusLinked}, false, partial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := s.selectProvenanceSnapshot(partialID); !ok || got.Known {
 		t.Fatalf("partial evidence provenance = (%+v, %t), want active Unknown", got, ok)
+	}
+	if partial.calls != 1 {
+		t.Fatalf("partial-evidence resolver calls = %d, want one", partial.calls)
+	}
+}
+
+func TestSessionProvenanceRejectsMaliciousOrIneligibleResolverEvidence(t *testing.T) {
+	goodEvidence := RootHumanSessionEvidence{HumanID: "human-1", WorkspaceID: "workspace-1", AgentID: "agent-1", InstallationID: "installation-1"}
+	tests := []struct {
+		name     string
+		subject  Subject
+		pinned   bool
+		evidence RootHumanSessionEvidence
+		calls    int
+	}{
+		{name: "pending", subject: Subject{UserID: "human-1", AgentID: "agent-1", Status: StatusPending}, evidence: goodEvidence},
+		{name: "service principal", subject: Subject{UserID: "human-1", AgentID: "agent-1", SubjectKind: "service_principal", Status: StatusLinked}, evidence: goodEvidence},
+		{name: "empty agent", subject: Subject{UserID: "human-1", Source: "discord", ExternalID: "chat-1", Status: StatusLinked}, evidence: goodEvidence},
+		{name: "generic legacy", subject: Subject{UserID: "human-1", AgentID: "agent-1", Status: StatusLinked}, evidence: goodEvidence},
+		{name: "owner pinned", subject: Subject{UserID: "human-1", AgentID: "agent-1", Source: "installation_owner", Status: StatusLinked}, pinned: true, evidence: goodEvidence},
+		{name: "owner marker", subject: Subject{UserID: "human-1", AgentID: "agent-1", Source: "installation_owner", Status: StatusLinked}, evidence: goodEvidence},
+		{name: "CLI", subject: Subject{UserID: "human-1", AgentID: "agent-1", Source: "cli", Status: StatusLinked}, evidence: goodEvidence},
+		{name: "mismatched human", subject: Subject{UserID: "human-1", AgentID: "agent-1", Source: "discord", ExternalID: "chat-1", Status: StatusLinked}, evidence: RootHumanSessionEvidence{HumanID: "other-human", WorkspaceID: "workspace-1", AgentID: "agent-1", InstallationID: "installation-1"}, calls: 1},
+		{name: "mismatched agent", subject: Subject{UserID: "human-1", AgentID: "agent-1", Source: "discord", ExternalID: "chat-1", Status: StatusLinked}, evidence: RootHumanSessionEvidence{HumanID: "human-1", WorkspaceID: "workspace-1", AgentID: "other-agent", InstallationID: "installation-1"}, calls: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSessions()
+			resolver := &fixedTrustedHumanEvidence{ok: true, evidence: tc.evidence}
+			id, err := s.createWithEvidence(tc.subject, tc.pinned, resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := s.selectProvenanceSnapshot(id); !ok || got.Known {
+				t.Fatalf("untrusted/ineligible evidence produced provenance (%+v, %t)", got, ok)
+			}
+			if resolver.calls != tc.calls {
+				t.Fatalf("resolver calls = %d, want %d", resolver.calls, tc.calls)
+			}
+		})
 	}
 }
 
@@ -63,7 +103,7 @@ func TestSessionProvenanceSnapshotWinsForExactGeneration(t *testing.T) {
 	resolver := &fixedTrustedHumanEvidence{ok: true, evidence: RootHumanSessionEvidence{
 		HumanID: "human-1", WorkspaceID: "workspace-1", AgentID: "agent-1", InstallationID: "installation-1",
 	}}
-	id, err := s.createWithEvidence(Subject{UserID: "human-1", Status: StatusLinked, Source: "caller-source", ExternalID: "caller-id", Token: "must-not-escape", Enrollment: []byte(`{"secret":"must-not-escape"}`)}, false, resolver)
+	id, err := s.createWithEvidence(Subject{UserID: "human-1", AgentID: "agent-1", Status: StatusLinked, Source: "caller-source", ExternalID: "caller-id", Token: "must-not-escape", Enrollment: []byte(`{"secret":"must-not-escape"}`)}, false, resolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +114,20 @@ func TestSessionProvenanceSnapshotWinsForExactGeneration(t *testing.T) {
 	}
 	if resolver.calls != 1 {
 		t.Fatalf("resolver called %d times after repeated selection; want one creation-time call", resolver.calls)
+	}
+	if got := s.revokeIf(func(sub Subject) bool { return sub.UserID == "human-1" }); len(got) != 1 || got[0] != id {
+		t.Fatalf("revokeIf = %v, want session %q", got, id)
+	}
+	entryValue, found := s.byID.Load(id)
+	if !found {
+		t.Fatal("revoked session unexpectedly removed")
+	}
+	entry := entryValue.(*idSession)
+	entry.mu.RLock()
+	cleared := entry.provenance == sessionProvenanceUnknown && entry.rootEvidence == (RootHumanSessionEvidence{})
+	entry.mu.RUnlock()
+	if !cleared {
+		t.Fatal("revocation retained session provenance evidence")
 	}
 	if !s.EndID(id) {
 		t.Fatal("EndID did not end evidence-bearing session")
@@ -88,7 +142,7 @@ func TestSessionProvenanceEndSelectionRaceDoesNotResurrectEvidence(t *testing.T)
 	resolver := &fixedTrustedHumanEvidence{ok: true, evidence: RootHumanSessionEvidence{
 		HumanID: "human-1", WorkspaceID: "workspace-1", AgentID: "agent-1", InstallationID: "installation-1",
 	}}
-	id, err := s.createWithEvidence(Subject{UserID: "human-1", Status: StatusLinked}, false, resolver)
+	id, err := s.createWithEvidence(Subject{UserID: "human-1", AgentID: "agent-1", Source: "discord", ExternalID: "chat-1", Status: StatusLinked}, false, resolver)
 	if err != nil {
 		t.Fatal(err)
 	}
