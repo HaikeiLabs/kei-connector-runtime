@@ -1,6 +1,353 @@
 # Changelog
 
-## Unreleased
+## proxy-v0.25.0
+
+### Fixed: an answer about an SDK session no longer moves a harness session
+
+When an SDK session and a harness session shared one `KEI_SESSION_ID`, the
+control plane's answer to an SDK decision could also change the harness
+session's trace session ID. If the harness session's own first record then had
+to be sent again, it was filed under another harness session. A harness session
+now changes its trace session ID and runs only on answers to its own records.
+
+### Fixed: two harness sessions with one token keep separate traces
+
+When an SDK program runs before the first harness session with the same
+`KEI_SESSION_ID`, that harness session takes over the SDK session's trace
+session ID, so both show as one trace. It now does so only if this kei-proxy
+made the ID itself. An ID that came from Kei can belong to another harness
+session, and the two could end up in one trace.
+
+`sessions.json` has a new field, `minted_here`, for this. The file version
+stays 1, and earlier releases can read the file. SDK sessions saved by an
+earlier release do not have the field: a harness session that starts after the
+upgrade with one of their tokens gets its own trace.
+
+After each write of `sessions.json`, kei-proxy now also syncs the directory to
+disk. Before, a power cut could bring the earlier file back.
+
+### Changed: the Dockerfile takes its base images from public.ecr.aws
+
+The Dockerfile now takes the same `golang` and `alpine` images from
+`public.ecr.aws/docker/library` instead of Docker Hub. If you build the image
+yourself, the build must be able to reach `public.ecr.aws`.
+
+### Fixed: the command on Claude Code deny records
+
+When a Claude Code settings rule denies a shell call, the deny record now
+names the executable and working directory in `resources_touched`, as the
+call's first record does. Before, the deny record left them empty.
+
+### Fixed: policy decisions take less time
+
+kei-proxy compiled its built-in policy bundle schema again on every check of
+the bundle, several times per decision. It now compiles the schema once per
+process. In our measurements a decision took 6 ms instead of 23 ms with a very
+small bundle, and 25 ms instead of 43 ms with one of 66 KB. Every decision
+still validates the whole bundle, and the answers are the same.
+
+### Fixed: credential release failures report their cause
+
+Unknown credential release failures no longer report that the account is not
+connected. Owner sessions without linked credentials explain how to enable
+owner connections or link an identity.
+
+### Fixed: optional diagnostic logs are no longer lost at shutdown
+
+If kei-proxy stopped while it was sending diagnostic logs to your own OTLP
+collector, or waiting to send them again, those logs were lost. The export under
+way now finishes within the same shutdown limit as before. Audit records were
+never affected.
+
+### Added: allowlist contract for first-party diagnostics
+
+First-party diagnostics now ships only the resource and record attribute keys and event names listed in docs/contracts/diagnostics_allowlist.json. Anything else — including identity-shaped attribute keys and email-shaped values — is dropped before send; a record whose event name is not allowlisted is dropped whole and counted as `not_allowlisted` in the local telemetry status.
+
+### Added: bounded policy-decision records through first-party diagnostics
+
+The runtime now ships one bounded decision record per authorize call through first-party diagnostics: `<harness>.policy_decision` (permit/deny/unmapped to permit, deny or unmatched, mirroring the audit decision exactly) and, when a policy check cannot complete, `<harness>.policy_check_error` (error.category authorization_runtime, error.code local_policy_check_failed). The event names join docs/contracts/diagnostics_allowlist.json along with event.phase and the policy.* keys; reason_code, deny_source and syntax_code ship only when they are in the shared diagnostics vocabulary — runtime-only codes are omitted, never translated, and the decision still ships. The harness name comes from the caller's harness metadata (or the MCP framework field); connector-class decisions audit as connector:<id>/<capability>, which is outside the bounded tool-name shape, so those records ship without kei.tool.name. Hooks never send decisions: only the daemon does.
+
+### Added: runtime lifecycle events through first-party diagnostics
+
+The runtime ships three bounded lifecycle events about its own health through first-party diagnostics: heartbeat_failed once per OK-to-failed transition of the heartbeat loop, bundle_stale once per non-stale-to-stale transition of the policy store, and transcript_capture_drops with one non-negative kei.transcript.dropped_count for when transcript capture lands (forward-looking; transcript capture does not exist yet, and the record shape is fixed now so the capture work cannot invent another). All three are INFO records whose body is the bare event name; the event names and the count key join docs/contracts/diagnostics_allowlist.json. Transition-only emission keeps a long outage from flooding the 64-entry queue; the audit lane keeps per-beat and per-poll detail.
+
+### Added: local opt-out for first-party diagnostics
+
+First-party eligibility now comes from the daemon's cached control-plane policy. Set `KEI_DIAGNOSTICS_FIRST_PARTY_DISABLED=true` to unconditionally disable first-party diagnostics for a runtime process, even when admin settings enable it.
+
+### Added: daemon-resolved trace IDs on first-party tool outcomes
+
+Tool outcomes sent through first-party diagnostics now carry the trace IDs the runtime has already resolved for the hook's session — `kei.trace_session.id`, `kei.agent_run.id` and (when a parent run is known) `kei.agent_run.parent_id` — added to docs/contracts/diagnostics_allowlist.json and gated like every other key. The hook never supplies trace IDs: it presents the session reference it was launched with, and the runtime resolves them read-only from its trace session map (a session the resolver has not stamped sends no trace attributes and nothing is minted). Delivery status now counts accepted, failed and encode-error records per shipped record instead of per pre-gate batch.
+
+### Changed: numbers in tool arguments are kept exactly
+
+Harness hooks digest and encrypt tool arguments with their numbers as the agent
+sent them. Before, a number that does not fit a 64-bit float, such as a large
+ID, was rounded first. Arguments with a number like `1e309` are now recorded
+in full.
+
+`args_digest` stays the same for ordinary arguments: text, whole numbers up to
+2^53 and decimals with up to 15 digits. It changes for arguments with larger or longer
+numbers that were rounded, a negative zero, or text that is not valid Unicode.
+Records of such a call from before and after the upgrade have different digests,
+so they no longer match each other. Stored records do not change.
+
+### Security: a deny on an agent's group now denies that agent
+
+Policy bundles may carry the optional `agent_group_memberships` field, the
+effective groups of each agent assigned to the installation. A deny policy
+whose source is `group:<name>` now also denies a call made by an agent in that
+group, on every local path: harness tools, connector plans, unregistered tools,
+Pi paths, shell commands and MCP tools. An agent's groups never satisfy a
+permit. Bundles without the field decide exactly as before. Requires
+kei-connector-contracts v0.24.0.
+
+### Fixed: a harness session keeps its token and trace ID beside an SDK session
+
+When an SDK session and a harness session shared one `KEI_SESSION_ID`, the
+harness session could lose the token to the next harness session started from
+the same shell, and get a new trace session ID after `kei-proxy` restarted.
+It now keeps both. An existing `sessions.json` still loads and needs no
+change; a session already affected may be stamped one new trace ID after the
+upgrade, until the catalog answers with the one it kept.
+
+### Security: environment assignments are not recorded as the executable
+
+Environment assignments before a shell command could be recorded as the
+command's executable in harness tool records. They are now skipped, and no
+part of an assignment is recorded. When the executable cannot be told apart
+from an assignment's value, it is left out of the record.
+
+### Fixed: harness hooks handle large and unreadable input
+
+Harness hooks read their input as a stream, with bounded memory. If the
+arguments are over 4 MiB or cannot be read in full, the audit record has the
+harness, the phase, the tool (or `unknown`) and a digest of the raw bytes, but
+no encrypted arguments.
+
+`args_status` says why a record's arguments are incomplete: `input_unreadable`,
+`input_too_large` or `ciphertext_too_large`. It is sent to a control plane that
+advertises `args_status_v1`. Any other one gets the record without it.
+
+Names and IDs that the control plane cannot store are changed before a record is
+sent. They keep their start and end in `[changed:<hash>]`, and so does a name
+that already ends like that.
+
+When Claude Code's session ends, an open call is recorded as `unknown` instead
+of `deny` if an event came in that may have said how the call ended, or if the
+call's own input did not say which call it is.
+
+A hook stops reading after 1.5 seconds, also when the harness stops writing
+without closing the input, and records what it has read.
+
+### Fixed: calls work again seconds after a start without the control plane
+
+When `kei-proxy serve` started while the control plane did not answer, it
+denied tool calls with `agent_not_assigned` and asked again only at the next
+poll, about a minute later. It now asks again after 2, 4, 8, 16 and 32 seconds,
+and then at the normal interval. Until the first answer, calls are still denied.
+
+### Fixed: records after a restart keep their session
+
+After a restart of `kei-proxy serve`, audit records could be sent without their
+session while the control plane refused identity requests and heartbeats, for
+example with 429. The identity read from the stored policy bundle had cleared
+the contract features the control plane had already named. Only an answer of the
+control plane changes them now, also when a bundle moves to another workspace.
+
+### Fixed: audit records of a newer release are kept
+
+After a rollback, the audit queue can hold records with an `event_class` that the
+running release does not know. The collector now keeps them in `<queue>.unsent`
+with the reason `unknown_class`, instead of only logging their number, and
+`collector --drain` reports them.
+
+### Fixed: large batches of audit records are sent in several requests
+
+Harness tool and `kei-proxy run` records are now sent in requests that stay
+within the control plane's limits. Records that are malformed or too large do
+not hold up the others: they stay on disk in `<queue>.unsent`. A warning gives
+the reason, the number of records and the file's size, and nothing deletes the
+file automatically. If the control plane refuses a whole request, the queue
+waits and is retried, as before. See "Records that cannot be sent" in
+`docs/architecture.md`.
+
+### Fixed: a decision record that is too large for a request stays on disk
+
+A decision record over the control plane's limit of 1 MiB for a request is now
+kept in `<queue>.unsent` with the reason `too_large`, as harness tool records
+are. It is counted in `<queue>.state` and logged once, and the other records are
+sent as before. See "Records that cannot be sent" in `docs/architecture.md`.
+
+### Added: send the audit queue before a container goes away
+
+`kei-proxy collector --drain` sends every audit queue and prints how many records
+are left and why. It exits `0` if everything is sent, `1` if this run left
+records or cannot tell, and `3` if only records set aside earlier remain. It
+works while `serve` runs and after it stopped, and gives up after
+`--drain-timeout` (20 seconds by default).
+
+`KEI_AUDIT_FINAL_FLUSH_TIMEOUT` sets how long `serve` and `runtime heartbeat` try
+to send the queue when they are stopped. The default stays 5 seconds, the
+maximum is 5 minutes. See "Before a machine or container goes away" in
+`docs/architecture.md`.
+
+### Changed: the last send at shutdown tries again
+
+If the control plane refused the last send, `serve` and `runtime heartbeat` gave
+up at once. They now try again until the limit, so stopping can take up to 5
+seconds when the control plane is not available.
+
+### Fixed: a held queue lock no longer keeps kei-proxy from stopping
+
+If another process held the audit queue's lock, `serve` could wait for it forever
+when it was stopped. It now stops within its limit, and the records stay in the
+queue.
+
+### Fixed: the first audit records after a start keep their trace
+
+`serve` could send records that waited in the queue before it knew that the
+control plane takes trace references. Those records arrived without a trace.
+
+### Added: kei-proxy can write and rotate its own log file
+
+Set `KEI_LOG_FILE` to an absolute path, and `kei-proxy serve`,
+`kei-proxy runtime heartbeat` and `kei-proxy collector --poll` log to that file
+instead of stderr. They keep three files of at most 5 MiB. Give each process its
+own path. If the file cannot be used, the process logs to stderr as before.
+
+Without the setting nothing changes.
+
+### Fixed: a failed model profile lookup is no longer reported as "no profile"
+
+When the control plane could not be reached or answered with an error,
+`GET /v1/model-config` answered `no_profile` and `GET /v1/models` answered
+`404 model_not_assigned`, as if no model profile were assigned. Both now answer
+`502 model_profiles_unavailable`, the error `GET /v1/model-profiles` already
+gives, so a harness can try again. The answers for an agent without a profile
+are unchanged.
+
+### Fixed: report OpenCode tool completion outcomes
+
+OpenCode V2 diagnostic logs now distinguish successful tool completions from execution errors using only the hook's bounded status. Older callbacks without that status remain `unknown`.
+
+### Added: Pi first-party diagnostics relay
+
+The first-party daemon socket now accepts Pi tool-completion outcomes only: bounded tool name and observed success, error, or unknown outcome. Pi error outcomes use a fixed execution-failed code. Eligibility, freshness, and the unconditional local opt-out remain enforced by the daemon.
+
+### Fixed: the audit queue after a crash or on a full disk
+
+- When a full queue makes room, the records it removes are counted first. After a
+  crash the count can be too high, never too low.
+- A segment number is never used twice, so the saved send position always belongs
+  to the segment it was made for.
+- A line that was cut short no longer affects the record after it. The collector
+  keeps lines it cannot read in `<queue>.unsent`, with the reason `unreadable` or
+  `malformed`, instead of only logging them. `collector --drain` reports them.
+- Hook and credential records need their `event_class`, as lifecycle records
+  already did. Every kei-proxy command sets it.
+- A very large `KEI_PROXY_AUDIT_MAX_BYTES` works.
+
+### Changed: `collector --drain` says when there is no queue
+
+For a directory where nothing was recorded yet it prints `no queue here yet`
+instead of `0 records left`. The exit code is still `0`.
+
+### Fixed: queued audit records stay with their installation
+
+When a state directory got the credential of another installation, audit
+records still queued by the old one were sent under the new one. The old queue
+is now moved to `<queue>.set-aside/`, kept, and never sent; one warning says
+where it is and how many records it holds. Nothing is sent before the control
+plane has confirmed the installation. A new key for the same installation
+changes nothing.
+
+### Fixed: reconnect errors explain why a connection needs attention
+
+Known credential reconnect failures now include a safe explanation and the
+command to reconnect, while retaining their existing error codes.
+
+### Fixed: a refused `kei-proxy run` records its command
+
+When a credential reference does not match `--connector`, the audit record now
+names the program, as it does for every other run. Its arguments stay out of
+the plain text.
+
+### Changed: the trace session map keeps 24 hours and at most 5,000 sessions
+
+`sessions.json` now keeps a session for 24 hours after its last use instead of
+30 days, and at most 5,000 sessions. Above that, the ones unused the longest
+are dropped. The first start after the upgrade trims an existing file and logs
+`runtime_session_map_trimmed` with counts.
+
+A conversation you resume after more than a day gets a new trace session ID,
+until Kei's first answer gives the old one back. With an older control plane
+that sends no such answer, the conversation is split into two traces. No audit
+record is lost.
+
+To keep sessions longer, set `KEI_SESSION_MAP_TTL` on the kei-proxy service
+before you upgrade, for example to `168h` for 7 days. The 5,000 limit still
+applies. `docs/sessions.md` shows how to set it.
+
+### Added: session responses list the socket features the runtime accepts
+
+`PUT /v1/session` and `GET /v1/session` now return `features`. `trace_v1`
+means `POST /v1/authorize` and `POST /v1/credentials:release` accept the
+optional `trace` object, so an SDK can leave it out for an older runtime, which
+refuses the request with `400`. Clients that don't read the field are
+unaffected.
+
+### Fixed: Agentware run IDs are accepted on the socket
+
+`POST /v1/authorize` and `POST /v1/credentials:release` accept the optional
+`trace` object that newer Agentware SDKs send (`agent_run_id`,
+`parent_agent_run_id`, `linkage`). Before, the runtime answered `400` and the
+SDK denied the call. The audit record now carries the SDK's run and its parent
+with `linkage` `sdk`, in the daemon's trace session, so delegated runs form a
+tree. A malformed `trace` is refused with a `400` that names the field; requests
+without `trace` work as before.
+
+### Changed: a refusal because the session is gone has its own span ID
+
+When a call names a session that is gone (`session_not_found` or
+`session_revalidation_required`), kei-proxy records the refusal under a new
+span ID. The caller's `span_id` stays with the decision on the call itself,
+also when the caller opens a new session and sends the call again. Such a call
+shows as two records, the refusal and the decision, so counts of denied calls
+include the refusal.
+
+### Changed: old state files are cleaned up
+
+`kei-proxy serve` and `kei-proxy runtime heartbeat` now clean the runtime state
+directory at start and every hour. They remove temp files that a killed process
+left more than an hour ago, and sign-in notice markers older than 24 hours.
+Unsent audit records, lock files and unknown files are never removed.
+
+`claude-decisions.json` no longer keeps finished tool calls. A call is dropped
+once the records that close it are in the audit queue, so the file stays small
+in long Claude Code sessions. No action is needed.
+
+### Added: trace session IDs on audit records
+
+`kei-proxy serve` now keeps a trace session map in `<state>/sessions.json`
+(mode 0600) and stamps decision and harness tool records with a `trace`
+object (trace session ID and root agent run ID, UUIDv7) and a hashed
+`session_ref`, so a conversation's records can be joined across resumes and
+restarts. Entries expire after `KEI_SESSION_MAP_TTL` without use (default
+`24h`). The fields are sent only to a catalog that advertises
+`trace_ref_v1`; older catalogs get the same records as before. The raw
+`KEI_SESSION_ID` token is never written to the map or sent.
+
+### Fixed: trace IDs on Claude Code records and on heartbeat-only installs
+
+`kei-proxy runtime heartbeat` now stamps `trace`, `session_ref` and the
+outcome fields on the audit records it ships, as `kei-proxy serve` does, and
+keeps the trace session map in `sessions.json` in its own state directory.
+Before, harness hook records shipped by the heartbeat service had none of
+these. Both commands also ask the catalog for its contract features on each
+heartbeat; before, the first heartbeat cleared them and turned stamping off.
+
+## Earlier changes
 
 ### Changed: shell syntax hints name the construct and one allowed rewrite
 
