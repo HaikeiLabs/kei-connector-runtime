@@ -25,8 +25,11 @@ func TestSessionProvenanceUnknownByDefaultAndResolverFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := s.selectProvenanceSnapshot(linked); !ok || got.Known {
-		t.Fatalf("default session provenance = (%+v, %t), want active Unknown", got, ok)
+	if !s.Exists(linked) {
+		t.Fatal("ordinary session Exists lost the active Unknown session")
+	}
+	if got, ok := s.selectProvenanceSnapshot(linked); ok || got != (SessionProvenanceSnapshot{}) {
+		t.Fatalf("default session provenance = (%+v, %t), want non-selectable Unknown", got, ok)
 	}
 
 	// A service-principal session is not made human evidence by resolver
@@ -36,8 +39,8 @@ func TestSessionProvenanceUnknownByDefaultAndResolverFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := s.selectProvenanceSnapshot(id); !ok || got.Known || got.HumanID != "" {
-		t.Fatalf("refused resolver provenance = (%+v, %t), want active Unknown", got, ok)
+	if got, ok := s.selectProvenanceSnapshot(id); ok || got != (SessionProvenanceSnapshot{}) {
+		t.Fatalf("refused resolver provenance = (%+v, %t), want non-selectable Unknown", got, ok)
 	}
 	if sp.calls != 0 {
 		t.Fatalf("resolver called %d times for an ineligible service-principal/pending subject, want zero", sp.calls)
@@ -53,8 +56,8 @@ func TestSessionProvenanceUnknownByDefaultAndResolverFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := s.selectProvenanceSnapshot(partialID); !ok || got.Known {
-		t.Fatalf("partial evidence provenance = (%+v, %t), want active Unknown", got, ok)
+	if got, ok := s.selectProvenanceSnapshot(partialID); ok || got != (SessionProvenanceSnapshot{}) {
+		t.Fatalf("partial evidence provenance = (%+v, %t), want non-selectable Unknown", got, ok)
 	}
 	if partial.calls != 1 {
 		t.Fatalf("partial-evidence resolver calls = %d, want one", partial.calls)
@@ -88,8 +91,8 @@ func TestSessionProvenanceRejectsMaliciousOrIneligibleResolverEvidence(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, ok := s.selectProvenanceSnapshot(id); !ok || got.Known {
-				t.Fatalf("untrusted/ineligible evidence produced provenance (%+v, %t)", got, ok)
+			if got, ok := s.selectProvenanceSnapshot(id); ok || got != (SessionProvenanceSnapshot{}) {
+				t.Fatalf("untrusted/ineligible evidence produced selectable provenance (%+v, %t)", got, ok)
 			}
 			if resolver.calls != tc.calls {
 				t.Fatalf("resolver calls = %d, want %d", resolver.calls, tc.calls)
@@ -153,8 +156,8 @@ func TestSessionProvenanceEndSelectionRaceDoesNotResurrectEvidence(t *testing.T)
 	go func() {
 		defer wg.Done()
 		<-start
-		if snap, ok := s.selectProvenanceSnapshot(id); ok && !snap.Known {
-			t.Errorf("live evidence-bearing generation selected Unknown snapshot: %+v", snap)
+		if snap, ok := s.selectProvenanceSnapshot(id); ok && (!snap.Known || snap.HumanID != "human-1") {
+			t.Errorf("live evidence-bearing generation selected invalid snapshot: %+v", snap)
 		}
 	}()
 	close(start)
@@ -169,7 +172,7 @@ func TestSessionProvenanceEndSelectionRaceDoesNotResurrectEvidence(t *testing.T)
 	fresh := &idSession{sub: Subject{UserID: "human-2", Status: StatusLinked}, startedAt: now.UnixNano()}
 	fresh.lastUsed.Store(now.UnixNano())
 	s.insert(id, fresh)
-	if got, ok := s.selectProvenanceSnapshot(id); !ok || got.Known {
-		t.Fatalf("replacement generation provenance = (%+v, %t), want active Unknown", got, ok)
+	if got, ok := s.selectProvenanceSnapshot(id); ok || got != (SessionProvenanceSnapshot{}) {
+		t.Fatalf("replacement generation provenance = (%+v, %t), want non-selectable Unknown", got, ok)
 	}
 }

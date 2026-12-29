@@ -250,8 +250,9 @@ func (s *Sessions) createWithEvidence(sub Subject, pinned bool, resolver Trusted
 }
 
 // eligibleForRootHumanEvidence is a local fail-closed shape check, not proof of
-// identity. In particular, source/external_id never establish eligibility or
-// evidence. Owner and CLI categories are excluded, and pinned sessions (the
+// identity. Nonempty source/external_id are shape gates for linked identities;
+// they do not establish identity or evidence and are not passed to the
+// resolver. Owner and CLI categories are excluded, and pinned sessions (the
 // owner-session lifecycle) are always Unknown.
 func eligibleForRootHumanEvidence(sub Subject, pinned bool) bool {
 	if pinned || sub.Status != StatusLinked || sub.UserID == "" || sub.AgentID == "" || sub.SubjectKind == "service_principal" {
@@ -362,8 +363,9 @@ func (s *Sessions) selectSnapshot(id string) (Subject, bool) {
 }
 
 // selectProvenanceSnapshot selects lifecycle and provenance atomically for the
-// same exact entry generation. End/recycle/replacement cannot turn a previous
-// generation's evidence into evidence for its successor.
+// same exact entry generation. It returns ok=false for both absent and active
+// Unknown sessions, so callers cannot mistake ordinary session existence for
+// provenance. End/recycle/replacement cannot reuse another generation's proof.
 func (s *Sessions) selectProvenanceSnapshot(id string) (SessionProvenanceSnapshot, bool) {
 	if id == DefaultSession {
 		return SessionProvenanceSnapshot{}, false
@@ -400,11 +402,13 @@ func (s *Sessions) selectProvenanceSnapshot(id string) (SessionProvenanceSnapsho
 		}
 		return SessionProvenanceSnapshot{}, false
 	}
-	e.lastUsed.Store(now.UnixNano())
-	snapshot := SessionProvenanceSnapshot{}
-	if e.provenance == sessionProvenanceRootHuman {
-		snapshot = SessionProvenanceSnapshot{Known: true, HumanID: e.rootEvidence.HumanID, WorkspaceID: e.rootEvidence.WorkspaceID, AgentID: e.rootEvidence.AgentID, InstallationID: e.rootEvidence.InstallationID}
+	if e.provenance != sessionProvenanceRootHuman {
+		e.mu.Unlock()
+		lifecycle.Unlock()
+		return SessionProvenanceSnapshot{}, false
 	}
+	e.lastUsed.Store(now.UnixNano())
+	snapshot := SessionProvenanceSnapshot{Known: true, HumanID: e.rootEvidence.HumanID, WorkspaceID: e.rootEvidence.WorkspaceID, AgentID: e.rootEvidence.AgentID, InstallationID: e.rootEvidence.InstallationID}
 	e.mu.Unlock()
 	lifecycle.Unlock()
 	return snapshot, true
