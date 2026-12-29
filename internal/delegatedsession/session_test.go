@@ -254,6 +254,30 @@ func TestStatusLeaseClampsToAuthorityAndNeverRevives(t *testing.T) {
 	}
 }
 
+func TestCanceledStatusRefreshDoesNotRenewExpiredLease(t *testing.T) {
+	manager, _, authority, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	priorLease, priorGeneration := s.leaseEnd, s.statusGeneration
+	s.mu.Unlock()
+	*now = now.Add(MaxStatusLease)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	authority.cancel = cancel // Simulate an adapter that returns success after cancellation.
+	if err := s.Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled status refresh = %v, want context.Canceled", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.leaseEnd.Equal(priorLease) || s.statusGeneration != priorGeneration {
+		t.Fatalf("canceled status changed lease/generation: lease=%s generation=%d; want %s/%d", s.leaseEnd, s.statusGeneration, priorLease, priorGeneration)
+	}
+}
+
 func TestStatusUnavailableOrInactiveRetiresCredentialScope(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
