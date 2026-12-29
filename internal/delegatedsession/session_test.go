@@ -81,7 +81,7 @@ func setup(t *testing.T) (*Manager, *testActivation, *testAuthority, *testPolicy
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	deadline := now.Add(20 * time.Minute)
 	claims := Claims{
-		ProofID: "proof", DelegationID: "delegation", ParentDelegationID: "parent-delegation",
+		ProofID: "proof", DelegationID: "root-delegation",
 		HumanSubject: "user", WorkspaceID: "workspace", ReceiverAgent: "agent-b",
 		ReceiverInstall: "install-b", AuthorityDeadline: deadline,
 	}
@@ -113,7 +113,7 @@ func TestOpenRequiresVerifierScopeToMatchIndependentReceiver(t *testing.T) {
 		t.Fatal(err)
 	}
 	provenance, err := s.VerifiedProvenance()
-	if err != nil || provenance.WorkspaceID != "workspace" || provenance.ParentDelegationID != "parent-delegation" {
+	if err != nil || provenance.WorkspaceID != "workspace" || provenance.DelegationID != "root-delegation" {
 		t.Fatalf("provenance=%+v err=%v", provenance, err)
 	}
 	if activation.calls != 1 || authority.calls != 1 {

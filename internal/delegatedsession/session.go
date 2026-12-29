@@ -23,10 +23,9 @@ const MaxStatusLease = 5 * time.Minute
 // Claims can only be returned by a configured Verifier. They are never
 // accepted as input to Open, which accepts only opaque proof bytes.
 type Claims struct {
-	ProofID            string
-	DelegationID       string
-	ParentDelegationID string
-	HumanSubject       string
+	ProofID           string
+	DelegationID      string
+	HumanSubject      string
 	WorkspaceID        string
 	ReceiverAgent      string
 	ReceiverInstall    string
@@ -140,7 +139,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 }
 
 func validClaims(c Claims, now time.Time) bool {
-	return c.ProofID != "" && c.DelegationID != "" && c.ParentDelegationID != "" && c.HumanSubject != "" &&
+	return c.ProofID != "" && c.DelegationID != "" && c.HumanSubject != "" &&
 		c.WorkspaceID != "" && c.ReceiverAgent != "" && c.ReceiverInstall != "" && !c.AuthorityDeadline.IsZero() && now.Before(c.AuthorityDeadline)
 }
 
