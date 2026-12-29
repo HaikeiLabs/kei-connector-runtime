@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,6 +22,26 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	_ = os.Setenv("KEI_RUNTIME_STATE_DIR", filepath.Join(dir, "policy-state"))
+	// The tests replace HOME (so no test ever reads the real ~/.config/kei.yaml);
+	// pin git's and go's settings first, or go builds inside the tests lose the
+	// global gitconfig (safe.directory) and the module and build caches.
+	if os.Getenv("GIT_CONFIG_GLOBAL") == "" {
+		if origHome, err := os.UserHomeDir(); err == nil {
+			gitconfig := filepath.Join(origHome, ".gitconfig")
+			if _, err := os.Stat(gitconfig); err == nil {
+				_ = os.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+			}
+		}
+	}
+	if out, err := exec.Command("go", "env", "GOPATH", "GOMODCACHE", "GOCACHE").Output(); err == nil {
+		if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) == 3 {
+			for i, key := range []string{"GOPATH", "GOMODCACHE", "GOCACHE"} {
+				if os.Getenv(key) == "" {
+					_ = os.Setenv(key, strings.TrimSpace(lines[i]))
+				}
+			}
+		}
+	}
 	// No test ever reads the real ~/.config/kei.yaml.
 	home, err := os.MkdirTemp("", "kei-connector-runtime-test-home-")
 	if err != nil {
