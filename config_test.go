@@ -68,6 +68,32 @@ func TestRuntimeValidateRequiresHTTPSExceptNonProductionLoopback(t *testing.T) {
 	}
 }
 
+func TestLoginSessionsConfigDefaultsOff(t *testing.T) {
+	t.Setenv("KEI_LOGIN_SESSIONS", "")
+	if configFromEnv().LoginSessions {
+		t.Fatal("login sessions must default to off")
+	}
+	// Default off must not depend on the deployment: unlike tokenless owner
+	// sessions, a local desktop install does not turn it on.
+	t.Setenv("ENV", "development")
+	t.Setenv("KEI_RUNTIME_DEPLOYMENT", "")
+	if configFromEnv().LoginSessions {
+		t.Fatal("login sessions must stay off even on a local install until set")
+	}
+	for _, on := range []string{"1", "true", "on"} {
+		t.Setenv("KEI_LOGIN_SESSIONS", on)
+		if !configFromEnv().LoginSessions {
+			t.Fatalf("KEI_LOGIN_SESSIONS=%q should enable login sessions", on)
+		}
+	}
+	for _, off := range []string{"0", "false", "off", "maybe"} {
+		t.Setenv("KEI_LOGIN_SESSIONS", off)
+		if configFromEnv().LoginSessions {
+			t.Fatalf("KEI_LOGIN_SESSIONS=%q should leave login sessions off", off)
+		}
+	}
+}
+
 func TestTokenlessOwnerSessionConfig(t *testing.T) {
 	t.Setenv("ENV", "development")
 	t.Setenv("KEI_RUNTIME_DEPLOYMENT", "")

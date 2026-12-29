@@ -31,6 +31,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
+	"github.com/HaikeiLabs/kei-connector-runtime/pkg/loginkeychain"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -161,6 +162,14 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	if local != nil {
 		local.SetFirstPartyTraceResolver(sessions)
 		local.SetCatalogFeatures(&features)
+		if cfg.LoginSessions {
+			local.SetKeychain(loginkeychain.ForServe(cfg.RuntimeControlPlaneURL, cfg.LoginIssuer, func() string {
+				if id := identity.Load(); id != nil {
+					return id.OrgID
+				}
+				return ""
+			}))
+		}
 	}
 	if sessions != nil {
 		// Deferred before the supervisor waits, so it runs after the
