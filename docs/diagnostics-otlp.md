@@ -105,13 +105,22 @@ or generate an event. The response contains the cached eligibility state and
 refresh time, local opt-out and credential-availability flags, valid callbacks
 received by the daemon, and bounded queue/attempt/accept/failure counters and
 timestamps since daemon startup. It never includes event attributes, event
-names, credentials, raw errors, or response bodies. A successful HTTP response
-is counted as accepted only after the ingest service's Loki write succeeds.
+names, IDs, credentials, raw errors, or response bodies. A successful HTTP
+response is counted as accepted only after the ingest service's Loki write
+succeeds.
 
-A zero `records_received` count means no valid callback reached the daemon since
-startup. It cannot distinguish no observed tool completions from a producer that
-failed to reach the socket; the CLI does not synthesize a probe event. Counters
-are process-local and reset when the daemon restarts.
+The `run_spans` section separately reports whether the Pi exporter is
+configured, aggregate lifecycle receipt/rejection and pairing counts, pending
+starts, export attempts/accepts/failures, the latest bounded result and HTTP
+status, and process-local timestamps. It has no run or trace identifiers and
+never reports raw error text or response bodies. This status is available only
+through the owner-only local socket. Counters reset when the daemon restarts.
+
+A zero `records_received` count means no valid first-party diagnostic callback
+reached the daemon since startup. A zero run-span `events_received` count means
+no Pi lifecycle event reached the exporter; it does not prove whether Pi
+observed a run or whether its local socket request succeeded. The CLI does not
+synthesize a probe event.
 
 ## Customer enablement and destination
 

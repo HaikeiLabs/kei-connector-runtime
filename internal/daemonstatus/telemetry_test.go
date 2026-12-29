@@ -23,6 +23,7 @@ func TestRunTelemetryReportsRedactedStatus(t *testing.T) {
 		State: "enabled", Eligibility: "enabled", LocalOptOut: false, CredentialConfigured: true,
 		RelayConfigured: true, RecordsReceived: 3, LastRecordReceivedAt: timePtr(time.Date(2026, 12, 18, 19, 1, 0, 0, time.UTC)),
 		Delivery: diagnostics.FirstPartyDeliveryStatus{RecordsQueued: 3, RecordsAccepted: 3, Attempts: 1, LastResult: "accepted", LastHTTPStatus: 200},
+		RunSpans: diagnostics.PiRunSpanDeliveryStatus{Configured: true, EventsReceived: 2, StartsAccepted: 1, EndsPaired: 1, ExportAttempts: 1, ExportsAccepted: 1, LastResult: "accepted", LastHTTPStatus: 200},
 	}
 	body, err := json.Marshal(status)
 	if err != nil {
@@ -36,7 +37,7 @@ func TestRunTelemetryReportsRedactedStatus(t *testing.T) {
 		t.Fatalf("RunTelemetry exit=%d stderr=%q", code, stderr.String())
 	}
 	got := stdout.String()
-	for _, expected := range []string{"telemetry: enabled", "eligibility: enabled", "records received: 3", "3 queued, 3 accepted", "last delivery result: accepted (HTTP 200)"} {
+	for _, expected := range []string{"telemetry: enabled", "eligibility: enabled", "records received: 3", "3 queued, 3 accepted", "last delivery result: accepted (HTTP 200)", "run spans configured: true", "2 received, 0 rejected; starts: 1 accepted, 1 paired ends, 0 pending", "1 attempted, 1 accepted, 0 failed", "last run span result: accepted (HTTP 200)"} {
 		if !strings.Contains(got, expected) {
 			t.Errorf("output missing %q: %s", expected, got)
 		}
@@ -54,7 +55,7 @@ func TestRunTelemetryReportsRedactedStatus(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
 		t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
 	}
-	if decoded.RecordsReceived != 3 || decoded.Delivery.RecordsAccepted != 3 {
+	if decoded.RecordsReceived != 3 || decoded.Delivery.RecordsAccepted != 3 || decoded.RunSpans.EventsReceived != 2 || decoded.RunSpans.ExportsAccepted != 1 {
 		t.Fatalf("JSON status = %+v", decoded)
 	}
 }

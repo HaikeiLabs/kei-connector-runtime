@@ -107,9 +107,9 @@ Kei.
 `,
 	"telemetry": `Usage: kei-proxy telemetry [--json]
 
-Read the daemon's first-party event eligibility and delivery status over the
-owner-only Unix socket. This command sends no event and does not read the
-runtime credential.
+Read the daemon's first-party event eligibility and delivery status, including
+content-free Pi run-span lifecycle and export counters, over the owner-only Unix
+socket. This command sends no event and does not read the runtime credential.
 `,
 }
 
