@@ -8,9 +8,26 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 const pushTestRun = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"
+
+func enabledPushSource(t *testing.T, backlog *DurableBacklog, epoch uint64) *PushSource {
+	t.Helper()
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(2)
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: epoch, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
+	return source
+}
 
 func TestPushSourceReplayAfterRestartAndBacklogCap(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "backlog")
@@ -18,10 +35,7 @@ func TestPushSourceReplayAfterRestartAndBacklogCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewPushSource(backlog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := enabledPushSource(t, backlog, 1)
 	records := []json.RawMessage{
 		json.RawMessage(`{"trace":{"trace_session_id":"session","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"one"}}`),
 		json.RawMessage(`{"trace":{"trace_session_id":"session","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":2,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"two"}}`),
@@ -74,10 +88,7 @@ func TestPushSourceRedactsCredentialsBeforeDurableSpool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewPushSource(backlog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := enabledPushSource(t, backlog, 1)
 	secret := "eyJhbGciOiJIUzI1NiJ9.payload.signature"
 	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"` + secret + `"}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
@@ -97,6 +108,41 @@ func TestPushSourceRedactsCredentialsBeforeDurableSpool(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Redactions["jwt"] != 1 {
 		t.Fatalf("spool redaction metadata = %+v", entries)
+	}
+}
+
+func TestPushSourceEpochFenceDropsStaleAndDisabledSpoolEntries(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
+	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":"old epoch"}}`)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 2, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("old-epoch SDK spool remains: %v", err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 3, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("purging did not remove SDK spool: %v", err)
 	}
 }
 
@@ -123,10 +169,7 @@ func TestPushSourceProcessingFailsClosedWithoutPipelineDependencies(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewPushSource(backlog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := enabledPushSource(t, backlog, 1)
 	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"test"}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
 		t.Fatal(err)
@@ -144,10 +187,7 @@ func TestPushSourceChargesSpoolAgainstBacklogCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := NewPushSource(backlog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := enabledPushSource(t, backlog, 1)
 	encoded, _ := json.Marshal(string(make([]byte, 100)))
 	record := json.RawMessage(`{"trace":{"agent_run_id":"` + pushTestRun + `"},"native":{"text":` + string(encoded) + `}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err == nil {

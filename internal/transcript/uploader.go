@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -397,8 +398,127 @@ func (b *DurableBacklog) DiscardStaleTranscriptCapture(ctx context.Context, cfg 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if cfg.State == keiruntime.TranscriptCaptureDisabled || cfg.State == keiruntime.TranscriptCapturePurging {
-		return b.DiscardAll("disabled")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cfg.State != keiruntime.TranscriptCaptureEnabled && cfg.State != keiruntime.TranscriptCaptureDisabled && cfg.State != keiruntime.TranscriptCapturePurging {
+		return errors.New("unknown transcript capture state cannot fence backlog")
+	}
+	if cfg.Epoch == 0 {
+		return errors.New("transcript capture epoch is required to fence backlog")
+	}
+	entries, _, err := b.entriesLocked()
+	if err != nil {
+		return err
+	}
+	if cfg.State != keiruntime.TranscriptCaptureEnabled {
+		for _, entry := range entries {
+			if err := os.Remove(filepath.Join(b.dir, entry.name)); err != nil {
+				return err
+			}
+			b.recordDropLocked("disabled", 1)
+		}
+	}
+	return b.fenceSDKSpoolLocked(ctx, cfg)
+}
+
+// fenceSDKSpoolLocked removes all pre-seal SDK records for disabled/purging
+// snapshots and retains only the exact current epoch when capture is enabled.
+func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime.TranscriptCaptureConfig) error {
+	dir := filepath.Join(b.dir, "sdk")
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+			continue
+		}
+		path := filepath.Join(dir, file.Name())
+		if cfg.State != keiruntime.TranscriptCaptureEnabled {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			b.recordDropLocked("disabled", 1)
+			continue
+		}
+		input, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		scanner := bufio.NewScanner(input)
+		scanner.Buffer(make([]byte, 64<<10), 2<<20)
+		var keep bytes.Buffer
+		var dropped int64
+		for scanner.Scan() {
+			var entry struct {
+				Epoch uint64 `json:"epoch"`
+			}
+			if !json.Valid(scanner.Bytes()) || json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.Epoch == 0 {
+				input.Close()
+				return errors.New("invalid SDK spool entry; refusing epoch cleanup")
+			}
+			if entry.Epoch == cfg.Epoch {
+				keep.Write(scanner.Bytes())
+				keep.WriteByte('\n')
+			} else {
+				dropped++
+			}
+		}
+		scanErr := scanner.Err()
+		closeErr := input.Close()
+		if scanErr != nil {
+			return scanErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if dropped == 0 {
+			continue
+		}
+		tmp, err := os.CreateTemp(dir, ".fence-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		if err := tmp.Chmod(0600); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if _, err := tmp.Write(keep.Bytes()); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+		if keep.Len() == 0 {
+			err = os.Remove(path)
+		} else {
+			err = os.Rename(tmpName, path)
+		}
+		_ = os.Remove(tmpName)
+		if err != nil {
+			return err
+		}
+		b.recordDropLocked("stale_epoch", dropped)
+	}
+	if dirHandle, err := os.Open(dir); err == nil {
+		_ = dirHandle.Sync()
+		_ = dirHandle.Close()
 	}
 	return nil
 }

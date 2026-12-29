@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 	"github.com/HaikeiLabs/kei-connector-runtime/seal"
 	"github.com/HaikeiLabs/kei-connector-runtime/transcripts"
 )
@@ -20,12 +21,69 @@ import (
 // PushSource stores SDK records as a replayable JSONL file source. Files are
 // deliberately retained until the ordinary source cursor/sealer owns cleanup.
 type PushSource struct {
-	backlog *DurableBacklog
+	backlog     *DurableBacklog
+	coordinator *keiruntime.TranscriptCaptureCoordinator
 }
 
 type pushSourceEntry struct {
+	Epoch      uint64          `json:"epoch"`
 	Record     json.RawMessage `json:"record"`
 	Redactions map[string]int  `json:"redactions,omitempty"`
+}
+
+type pushRequest struct {
+	RunID      string            `json:"run_id"`
+	Records    []json.RawMessage `json:"records"`
+	Redactions []map[string]int  `json:"redactions,omitempty"`
+}
+
+// SetCaptureCoordinator makes socket admissions share the heartbeat's epoch
+// lease. It must be set before the source is exposed to the local socket.
+func (s *PushSource) SetCaptureCoordinator(coordinator *keiruntime.TranscriptCaptureCoordinator) {
+	s.coordinator = coordinator
+}
+
+func (s *PushSource) RedactTranscript(_ context.Context, payload []byte) ([]byte, string, error) {
+	var request pushRequest
+	if err := json.Unmarshal(payload, &request); err != nil || request.RunID == "" || len(request.Records) == 0 {
+		return nil, "", errors.New("invalid SDK transcript push payload")
+	}
+	var out pushRequest
+	out.RunID = request.RunID
+	out.Records = make([]json.RawMessage, 0, len(request.Records))
+	out.Redactions = make([]map[string]int, 0, len(request.Records))
+	for _, record := range request.Records {
+		redacted := transcripts.RedactTranscript(record)
+		if redacted.RuntimeTokenLeak || !json.Valid(redacted.Content) {
+			return nil, "", errors.New("SDK transcript redaction failed closed")
+		}
+		out.Records = append(out.Records, redacted.Content)
+		out.Redactions = append(out.Redactions, redacted.Counts)
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, "", err
+	}
+	return encoded, "kei-transcript-redactor/v1", nil
+}
+
+func (s *PushSource) AppendTranscriptCapture(ctx context.Context, captured []byte) error {
+	var capture keiruntime.TranscriptCaptureRecord
+	if err := json.Unmarshal(captured, &capture); err != nil || capture.Schema != keiruntime.TranscriptCaptureRecordSchema || capture.Epoch == 0 || capture.RedactionVersion == "" || !json.Valid(capture.Payload) {
+		return errors.New("invalid epoch-fenced SDK transcript capture")
+	}
+	var request pushRequest
+	if err := json.Unmarshal(capture.Payload, &request); err != nil || len(request.Records) == 0 || len(request.Redactions) != len(request.Records) {
+		return errors.New("invalid redacted SDK transcript capture payload")
+	}
+	for _, counts := range request.Redactions {
+		for reason, count := range counts {
+			if reason == "" || count < 0 {
+				return errors.New("invalid SDK transcript redaction metadata")
+			}
+		}
+	}
+	return s.appendRedactedRecords(ctx, request.RunID, request.Records, request.Redactions, capture.Epoch)
 }
 
 func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
@@ -39,34 +97,57 @@ func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
 }
 
 func (s *PushSource) AppendTranscriptRecords(ctx context.Context, runID string, records []json.RawMessage) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if s.coordinator == nil {
+		return errors.New("transcript capture coordinator unavailable")
 	}
 	parsedRunID, err := uuid.Parse(runID)
 	if err != nil || parsedRunID.String() != runID || len(records) == 0 {
 		return errors.New("canonical run ID and records are required")
 	}
-	var encoded strings.Builder
 	for _, record := range records {
 		var envelope struct {
 			Trace struct {
 				AgentRunID string `json:"agent_run_id"`
 			} `json:"trace"`
 		}
-		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil {
-			return errors.New("invalid or oversized transcript record")
+		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID {
+			return errors.New("invalid, oversized, or mismatched transcript record")
 		}
-		if envelope.Trace.AgentRunID != runID {
-			return errors.New("transcript record run ID mismatch")
+	}
+	admission, err := s.coordinator.AdmitSession()
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(pushRequest{RunID: runID, Records: records})
+	if err != nil {
+		return err
+	}
+	return s.coordinator.Capture(ctx, admission, payload, s, s)
+}
+
+func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, records []json.RawMessage, redactions []map[string]int, epoch uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	parsedRunID, err := uuid.Parse(runID)
+	if err != nil || parsedRunID.String() != runID || len(records) == 0 || epoch == 0 {
+		return errors.New("canonical run ID, capture epoch, and records are required")
+	}
+	var encoded strings.Builder
+	for i, record := range records {
+		var envelope struct {
+			Trace struct {
+				AgentRunID string `json:"agent_run_id"`
+			} `json:"trace"`
 		}
-		redacted := transcripts.RedactTranscript(record)
-		if redacted.RuntimeTokenLeak {
-			return errors.New("transcript redaction detected a runtime-token leak")
+		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID {
+			return errors.New("invalid or mismatched redacted transcript record")
 		}
-		if !json.Valid(redacted.Content) {
-			return errors.New("transcript redaction produced invalid JSON")
+		var counts map[string]int
+		if len(redactions) == len(records) {
+			counts = redactions[i]
 		}
-		entry, err := json.Marshal(pushSourceEntry{Record: redacted.Content, Redactions: redacted.Counts})
+		entry, err := json.Marshal(pushSourceEntry{Epoch: epoch, Record: record, Redactions: counts})
 		if err != nil {
 			return errors.New("could not encode redacted transcript record")
 		}
@@ -135,7 +216,7 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		return errors.New("transcript source, settings, canonical identity, signing key, digest key and recipients are required")
 	}
 	settings := pipeline.Settings()
-	if !settings.Known || !settings.Enabled {
+	if !settings.Known || !settings.Enabled || settings.Epoch == 0 {
 		return errors.New("transcript capture settings unavailable or disabled")
 	}
 	entries, err := s.ReadPushSourceEntries(runID)
@@ -146,6 +227,11 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		return nil
 	}
 	records := make([]Record, len(entries))
+	for _, entry := range entries {
+		if entry.Epoch != settings.Epoch {
+			return errors.New("SDK transcript source capture epoch is stale")
+		}
+	}
 	redactionsBySeq := make(map[uint64]map[string]int, len(entries))
 	for i, entry := range entries {
 		if err := json.Unmarshal(entry.Record, &records[i]); err != nil {
@@ -248,7 +334,7 @@ func (s *PushSource) ReadPushSourceEntries(runID string) ([]pushSourceEntry, err
 	for scanner.Scan() {
 		line := append(json.RawMessage(nil), scanner.Bytes()...)
 		var entry pushSourceEntry
-		if !json.Valid(line) || json.Unmarshal(line, &entry) != nil || len(entry.Record) == 0 || !json.Valid(entry.Record) {
+		if !json.Valid(line) || json.Unmarshal(line, &entry) != nil || entry.Epoch == 0 || len(entry.Record) == 0 || !json.Valid(entry.Record) {
 			return nil, errors.New("invalid entry in transcript push source")
 		}
 		entries = append(entries, entry)

@@ -264,7 +264,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, transcriptBacklog, pushSource))
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -279,7 +279,11 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder) func(context.Context) error {
+type transcriptCaptureSourceLink interface {
+	SetCaptureCoordinator(*keiruntime.TranscriptCaptureCoordinator)
+}
+
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder, captureBacklog ...any) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -296,6 +300,14 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 			interval = defaultRuntimeHeartbeatInterval
 		}
 		loop := newRuntimeHeartbeatLoop(cfg, client, interval)
+		if len(captureBacklog) == 2 {
+			if backlog, ok := captureBacklog[0].(keiruntime.TranscriptCaptureBacklog); ok {
+				loop.TranscriptCaptureBacklog = backlog
+			}
+			if source, ok := captureBacklog[1].(transcriptCaptureSourceLink); ok {
+				source.SetCaptureCoordinator(loop.TranscriptCaptureCoordinator)
+			}
+		}
 		loop.Report = versionedHeartbeatReport(runID, interval, time.Now(), envelope)
 		loop.Versioned = true
 		loop.Warn = os.Stderr

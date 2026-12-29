@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 	"github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -66,6 +67,11 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	coordinator := runtime.NewTranscriptCaptureCoordinator(2)
+	if err := coordinator.ApplyConfig(context.Background(), runtime.TranscriptCaptureConfig{State: runtime.TranscriptCaptureEnabled, Epoch: 7, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
 
 	pubBytes, privateRecipient, err := seal.GenerateRecipientKey()
 	if err != nil {
@@ -88,7 +94,9 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 		t.Fatal(err)
 	}
 	pipeline := transcript.PushPipeline{
-		Settings:   func() transcript.EffectiveSettings { return transcript.EffectiveSettings{Known: true, Enabled: true} },
+		Settings: func() transcript.EffectiveSettings {
+			return transcript.EffectiveSettings{Known: true, Enabled: true, Epoch: 7}
+		},
 		Canonical:  canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
 		Sealer:     transcript.Sealer{PipelineVersion: transcript.PipelineVersion, DigestKeyID: "digest_test", DigestKey: []byte("digest-key-material"), SignerKeyID: "signer_test", Signer: signer},
 		Binding:    seal.Binding{InstallationID: "installation_test", OrgID: "org_test", WorkspaceID: "workspace_test"},
