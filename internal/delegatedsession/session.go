@@ -220,6 +220,9 @@ func (s *Session) Check(ctx context.Context) error {
 	if s.closed {
 		return ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err != nil || !status.Active {
 		s.retireLocked()
 		return ErrUnavailable
