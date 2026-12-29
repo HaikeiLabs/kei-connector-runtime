@@ -13,8 +13,17 @@ type testVerifier struct {
 	err    error
 }
 
-func (v testVerifier) VerifyReceiverProof(_ context.Context, _ []byte) (Claims, error) {
+func (v testVerifier) VerifyReceiverProof(context.Context, []byte) (Claims, error) {
 	return v.claims, v.err
+}
+
+type testReceiver struct {
+	identity ReceiverIdentity
+	err      error
+}
+
+func (r testReceiver) LocalReceiver(context.Context) (ReceiverIdentity, error) {
+	return r.identity, r.err
 }
 
 type testActivation struct {
@@ -23,7 +32,7 @@ type testActivation struct {
 	err   error
 }
 
-func (a *testActivation) ClaimReceiver(_ context.Context, _ Claims) error {
+func (a *testActivation) ClaimReceiver(context.Context, Claims) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
@@ -36,32 +45,56 @@ type testAuthority struct {
 	err    error
 	calls  int
 }
-type testPolicy struct {
-	err   error
-	calls int
-}
 
-func (p *testPolicy) AuthorizeDelegated(context.Context, Claims, string) error {
-	p.calls++
-	return p.err
-}
-
-func (a *testAuthority) ReceiverStatus(_ context.Context, _ Claims) (StatusResult, error) {
+func (a *testAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
 	return a.result, a.err
 }
 
-func setup(t *testing.T) (*Manager, *testActivation, *testAuthority, *time.Time) {
+type testPolicy struct {
+	mu      sync.Mutex
+	err     error
+	calls   int
+	gate    chan struct{}
+	entered chan struct{}
+}
+
+func (p *testPolicy) AuthorizeDelegated(context.Context, Claims, string) error {
+	p.mu.Lock()
+	p.calls++
+	gate, entered, err := p.gate, p.entered, p.err
+	p.gate = nil
+	p.mu.Unlock()
+	if gate != nil {
+		close(entered)
+		<-gate
+	}
+	return err
+}
+func (p *testPolicy) setError(err error) { p.mu.Lock(); p.err = err; p.mu.Unlock() }
+func (p *testPolicy) callCount() int     { p.mu.Lock(); defer p.mu.Unlock(); return p.calls }
+
+func setup(t *testing.T) (*Manager, *testActivation, *testAuthority, *testPolicy, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	deadline := now.Add(20 * time.Minute)
-	claims := Claims{ProofID: "proof", DelegationID: "delegation", HumanSubject: "user", ReceiverAgent: "agent-b", ReceiverInstall: "install-b", AuthorityDeadline: deadline}
+	claims := Claims{
+		ProofID: "proof", DelegationID: "delegation", ParentDelegationID: "parent-delegation",
+		HumanSubject: "user", WorkspaceID: "workspace", ReceiverAgent: "agent-b",
+		ReceiverInstall: "install-b", AuthorityDeadline: deadline,
+	}
 	activation := &testActivation{}
 	authority := &testAuthority{result: StatusResult{Active: true, ValidUntil: now.Add(30 * time.Minute)}}
-	manager := New(Options{Enabled: true, Verifier: testVerifier{claims: claims}, Activation: activation, Authority: authority, Policy: &testPolicy{}, Now: func() time.Time { return now }})
-	return manager, activation, authority, &now
+	policy := &testPolicy{}
+	manager := New(Options{
+		Enabled: true, Verifier: testVerifier{claims: claims}, Activation: activation,
+		Authority: authority, Policy: policy,
+		Receiver: testReceiver{identity: ReceiverIdentity{WorkspaceID: "workspace", AgentID: "agent-b", InstallID: "install-b"}},
+		Now:      func() time.Time { return now },
+	})
+	return manager, activation, authority, policy, &now
 }
 
 func TestOpenIsDefaultOffAndMissingTrustInterfacesDeny(t *testing.T) {
@@ -73,36 +106,73 @@ func TestOpenIsDefaultOffAndMissingTrustInterfacesDeny(t *testing.T) {
 	}
 }
 
-func TestOpenClaimsActivationAndStatusBeforePublishingSession(t *testing.T) {
-	manager, activation, authority, _ := setup(t)
-	if _, err := manager.Open(context.Background(), []byte("opaque")); err != nil {
-		t.Fatal(err)
-	}
-	if activation.calls != 1 || authority.calls != 1 {
-		t.Fatalf("activation/status calls = %d/%d", activation.calls, authority.calls)
-	}
-	activation.err = errors.New("uncertain activation")
-	if _, err := manager.Open(context.Background(), []byte("opaque")); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("uncertain activation error = %v", err)
-	}
-}
-
-func TestStatusLeaseClampsToAuthorityAndNeverRevives(t *testing.T) {
-	manager, _, authority, now := setup(t)
+func TestOpenRequiresVerifierScopeToMatchIndependentReceiver(t *testing.T) {
+	manager, activation, authority, _, _ := setup(t)
 	s, err := manager.Open(context.Background(), []byte("opaque"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity, err := s.Identity()
-	if err != nil || identity.HumanSubject != "user" || identity.ReceiverInstall != "install-b" {
-		t.Fatalf("identity=%+v err=%v", identity, err)
+	provenance, err := s.VerifiedProvenance()
+	if err != nil || provenance.WorkspaceID != "workspace" || provenance.ParentDelegationID != "parent-delegation" {
+		t.Fatalf("provenance=%+v err=%v", provenance, err)
 	}
-	*now = identity.AuthorityDeadline.Add(-time.Second)
+	if activation.calls != 1 || authority.calls != 1 {
+		t.Fatalf("activation/status calls = %d/%d", activation.calls, authority.calls)
+	}
+
+	for name, mutate := range map[string]func(*Manager){
+		"mismatched workspace": func(m *Manager) {
+			m.opts.Receiver = testReceiver{identity: ReceiverIdentity{WorkspaceID: "other", AgentID: "agent-b", InstallID: "install-b"}}
+		},
+		"mismatched agent": func(m *Manager) {
+			m.opts.Receiver = testReceiver{identity: ReceiverIdentity{WorkspaceID: "workspace", AgentID: "other", InstallID: "install-b"}}
+		},
+		"mismatched install": func(m *Manager) {
+			m.opts.Receiver = testReceiver{identity: ReceiverIdentity{WorkspaceID: "workspace", AgentID: "agent-b", InstallID: "other"}}
+		},
+		"missing local install": func(m *Manager) {
+			m.opts.Receiver = testReceiver{identity: ReceiverIdentity{WorkspaceID: "workspace", AgentID: "agent-b"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, _, _, _ := setup(t)
+			mutate(m)
+			if _, err := m.Open(context.Background(), []byte("opaque")); !errors.Is(err, ErrInvalidProof) {
+				t.Fatalf("Open error = %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenFailsClosedOnActivationAndVerifierErrors(t *testing.T) {
+	manager, activation, _, _, _ := setup(t)
+	activation.err = errors.New("uncertain activation")
+	if _, err := manager.Open(context.Background(), []byte("opaque")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("uncertain activation error = %v", err)
+	}
+	manager, _, _, _, _ = setup(t)
+	manager.opts.Verifier = testVerifier{err: errors.New("invalid proof")}
+	if _, err := manager.Open(context.Background(), []byte("opaque")); !errors.Is(err, ErrInvalidProof) {
+		t.Fatalf("verifier error = %v", err)
+	}
+}
+
+func TestStatusLeaseClampsToAuthorityAndNeverRevives(t *testing.T) {
+	manager, _, authority, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provenance, err := s.VerifiedProvenance()
+	if err != nil || provenance.HumanSubject != "user" || provenance.ReceiverInstall != "install-b" {
+		t.Fatalf("provenance=%+v err=%v", provenance, err)
+	}
+	*now = provenance.AuthorityDeadline.Add(-time.Second)
 	authority.result = StatusResult{Active: true, ValidUntil: now.Add(30 * time.Minute)}
 	if err := s.Check(context.Background()); err != nil {
 		t.Fatalf("status refresh before inherited deadline: %v", err)
 	}
-	*now = identity.AuthorityDeadline
+	*now = provenance.AuthorityDeadline
 	if err := s.Check(context.Background()); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired check = %v", err)
 	}
@@ -113,12 +183,11 @@ func TestStatusLeaseClampsToAuthorityAndNeverRevives(t *testing.T) {
 
 func TestStatusUnavailableOrInactiveRetiresCredentialScope(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		inactive    bool
-		unavailable bool
+		name                  string
+		inactive, unavailable bool
 	}{{"inactive", true, false}, {"unavailable", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			manager, _, authority, now := setup(t)
+			manager, _, authority, _, now := setup(t)
 			s, err := manager.Open(context.Background(), []byte("opaque"))
 			if err != nil {
 				t.Fatal(err)
@@ -144,8 +213,7 @@ func TestStatusUnavailableOrInactiveRetiresCredentialScope(t *testing.T) {
 }
 
 func TestEveryCredentialUseRequiresIndependentLocalPolicy(t *testing.T) {
-	manager, _, _, _ := setup(t)
-	policy := manager.opts.Policy.(*testPolicy)
+	manager, _, _, policy, _ := setup(t)
 	s, err := manager.Open(context.Background(), []byte("opaque"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,18 +221,108 @@ func TestEveryCredentialUseRequiresIndependentLocalPolicy(t *testing.T) {
 	if err := s.PublishCredential([]byte("secret")); err != nil {
 		t.Fatal(err)
 	}
-	policy.err = errors.New("local PDP denied")
+	policy.setError(errors.New("local PDP denied"))
 	called := false
 	if err := s.WithCredential(context.Background(), "connector.read", func([]byte) error { called = true; return nil }); err == nil {
 		t.Fatal("denied local policy allowed credential use")
 	}
-	if called || policy.calls != 1 {
-		t.Fatalf("callback=%t policy calls=%d", called, policy.calls)
+	if called || policy.callCount() != 1 {
+		t.Fatalf("callback=%t policy calls=%d", called, policy.callCount())
 	}
 }
 
-func TestCredentialRetirementWaitsForUseAndIsSessionScoped(t *testing.T) {
-	manager, _, _, _ := setup(t)
+func TestPolicyDelayPastLeaseRevalidatesBeforeActionAdmission(t *testing.T) {
+	manager, _, authority, policy, now := setup(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	policy.gate, policy.entered = release, entered
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	used := make(chan error, 1)
+	go func() {
+		used <- s.WithCredential(context.Background(), "connector.read", func([]byte) error { return nil })
+	}()
+	<-policy.entered
+	*now = now.Add(MaxStatusLease)
+	close(release)
+	if err := <-used; err != nil {
+		t.Fatalf("action after successful revalidation: %v", err)
+	}
+	if authority.calls != 2 || policy.callCount() != 2 {
+		t.Fatalf("status calls=%d policy calls=%d", authority.calls, policy.callCount())
+	}
+}
+
+func TestPolicyDelayPastAuthorityDeadlineDeniesBeforeAction(t *testing.T) {
+	manager, _, authority, policy, now := setup(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	policy.gate, policy.entered = release, entered
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan bool, 1)
+	used := make(chan error, 1)
+	go func() {
+		used <- s.WithCredential(context.Background(), "connector.read", func([]byte) error { called <- true; return nil })
+	}()
+	<-policy.entered
+	provenance, _ := s.VerifiedProvenance()
+	*now = provenance.AuthorityDeadline
+	close(release)
+	if err := <-used; !errors.Is(err, ErrExpired) {
+		t.Fatalf("action admission error = %v", err)
+	}
+	select {
+	case <-called:
+		t.Fatal("expired action callback ran")
+	default:
+	}
+	if authority.calls != 1 {
+		t.Fatalf("authority calls=%d, did not expect lease refresh past authority expiry", authority.calls)
+	}
+}
+
+func TestRetirementDuringBlockedPolicyPreventsActionAdmission(t *testing.T) {
+	manager, _, _, policy, _ := setup(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	policy.gate, policy.entered = release, entered
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	used := make(chan error, 1)
+	called := make(chan struct{}, 1)
+	go func() {
+		used <- s.WithCredential(context.Background(), "connector.read", func([]byte) error { called <- struct{}{}; return nil })
+	}()
+	<-policy.entered
+	retired := make(chan struct{})
+	go func() { s.Retire(); close(retired) }()
+	<-retired
+	close(release)
+	if err := <-used; !errors.Is(err, ErrClosed) {
+		t.Fatalf("action admission error = %v", err)
+	}
+	select {
+	case <-called:
+		t.Fatal("callback ran after retirement won admission race")
+	default:
+	}
+}
+
+func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T) {
+	manager, _, _, _, _ := setup(t)
 	first, err := manager.Open(context.Background(), []byte("opaque"))
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +354,7 @@ func TestCredentialRetirementWaitsForUseAndIsSessionScoped(t *testing.T) {
 	go func() { first.Retire(); close(retired) }()
 	select {
 	case <-retired:
-		t.Fatal("retirement did not wait for in-flight use")
+		t.Fatal("retirement did not wait for admitted use")
 	case <-time.After(10 * time.Millisecond):
 	}
 	close(release)
@@ -206,7 +364,7 @@ func TestCredentialRetirementWaitsForUseAndIsSessionScoped(t *testing.T) {
 	}
 	if err := second.WithCredential(context.Background(), "connector.read", func(got []byte) error {
 		if string(got) != "other-session" {
-			t.Errorf("unrelated session credential = %q", got)
+			t.Errorf("unrelated credential = %q", got)
 		}
 		return nil
 	}); err != nil {

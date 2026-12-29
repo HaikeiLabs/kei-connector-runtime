@@ -23,16 +23,30 @@ const MaxStatusLease = 5 * time.Minute
 // Claims can only be returned by a configured Verifier. They are never
 // accepted as input to Open, which accepts only opaque proof bytes.
 type Claims struct {
-	ProofID           string
-	DelegationID      string
-	HumanSubject      string
-	ReceiverAgent     string
-	ReceiverInstall   string
-	AuthorityDeadline time.Time
+	ProofID            string
+	DelegationID       string
+	ParentDelegationID string
+	HumanSubject       string
+	WorkspaceID        string
+	ReceiverAgent      string
+	ReceiverInstall    string
+	AuthorityDeadline  time.Time
 }
 
 type Verifier interface {
 	VerifyReceiverProof(context.Context, []byte) (Claims, error)
+}
+
+// ReceiverIdentitySource returns the receiver's independently established
+// local scope. It must not derive this identity from proof or request fields.
+type ReceiverIdentitySource interface {
+	LocalReceiver(context.Context) (ReceiverIdentity, error)
+}
+
+type ReceiverIdentity struct {
+	WorkspaceID string
+	AgentID     string
+	InstallID   string
 }
 
 // Activation atomically claims the initial receiver activation. Implementors
@@ -63,6 +77,7 @@ type Options struct {
 	Activation Activation
 	Authority  Authority
 	Policy     LocalPolicy
+	Receiver   ReceiverIdentitySource
 	Now        func() time.Time
 }
 
@@ -97,11 +112,15 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if m == nil || !m.opts.Enabled {
 		return nil, ErrDisabled
 	}
-	if m.opts.Verifier == nil || m.opts.Activation == nil || m.opts.Authority == nil || m.opts.Policy == nil || len(proof) == 0 {
+	if m.opts.Verifier == nil || m.opts.Activation == nil || m.opts.Authority == nil || m.opts.Policy == nil || m.opts.Receiver == nil || len(proof) == 0 {
 		return nil, ErrUnavailable
 	}
 	claims, err := m.opts.Verifier.VerifyReceiverProof(ctx, append([]byte(nil), proof...))
 	if err != nil || !validClaims(claims, m.opts.Now()) {
+		return nil, ErrInvalidProof
+	}
+	receiver, err := m.opts.Receiver.LocalReceiver(ctx)
+	if err != nil || !validReceiver(receiver) || !matchesReceiver(claims, receiver) {
 		return nil, ErrInvalidProof
 	}
 	if err := m.opts.Activation.ClaimReceiver(ctx, claims); err != nil {
@@ -121,8 +140,16 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 }
 
 func validClaims(c Claims, now time.Time) bool {
-	return c.ProofID != "" && c.DelegationID != "" && c.HumanSubject != "" &&
-		c.ReceiverAgent != "" && c.ReceiverInstall != "" && !c.AuthorityDeadline.IsZero() && now.Before(c.AuthorityDeadline)
+	return c.ProofID != "" && c.DelegationID != "" && c.ParentDelegationID != "" && c.HumanSubject != "" &&
+		c.WorkspaceID != "" && c.ReceiverAgent != "" && c.ReceiverInstall != "" && !c.AuthorityDeadline.IsZero() && now.Before(c.AuthorityDeadline)
+}
+
+func validReceiver(r ReceiverIdentity) bool {
+	return r.WorkspaceID != "" && r.AgentID != "" && r.InstallID != ""
+}
+
+func matchesReceiver(c Claims, r ReceiverIdentity) bool {
+	return c.WorkspaceID == r.WorkspaceID && c.ReceiverAgent == r.AgentID && c.ReceiverInstall == r.InstallID
 }
 
 func clampLease(now, authorityDeadline, statusDeadline time.Time) (time.Time, bool) {
@@ -204,44 +231,70 @@ func (s *Session) PublishCredential(credential []byte) error {
 	return nil
 }
 
-// WithCredential checks authority before use and runs under an in-flight
-// barrier. Retirement prevents new uses and waits for current callbacks; it
-// cannot recall bytes already copied or undo external effects.
+// WithCredential evaluates policy before atomic admission. If policy evaluation
+// crosses the lease deadline, status is refreshed and policy is evaluated again.
+// Admission linearizes under mu: retirement before it denies; retirement after it
+// waits for the in-flight callback. Copies and external effects cannot be recalled.
 func (s *Session) WithCredential(ctx context.Context, action string, use func([]byte) error) error {
 	if action == "" || use == nil {
 		return ErrUnavailable
 	}
-	if err := s.Check(ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrClosed
-	}
-	if !s.credentialSet {
-		s.mu.Unlock()
-		return ErrUnavailable
-	}
-	s.active++
-	claims := s.claims
-	copyOfCredential := append([]byte(nil), s.secret...)
-	s.mu.Unlock()
-	defer func() {
-		for i := range copyOfCredential {
-			copyOfCredential[i] = 0
+	for {
+		if err := s.Check(ctx); err != nil {
+			return err
 		}
+		claims, err := s.provenanceForPolicy()
+		if err != nil {
+			return err
+		}
+		if err := s.manager.opts.Policy.AuthorizeDelegated(ctx, claims, action); err != nil {
+			return err
+		}
+
 		s.mu.Lock()
-		s.active--
-		if s.active == 0 {
-			s.cond.Broadcast()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrClosed
 		}
+		now := s.manager.opts.Now()
+		if !now.Before(s.claims.AuthorityDeadline) {
+			s.retireLocked()
+			s.mu.Unlock()
+			return ErrExpired
+		}
+		if !now.Before(s.leaseEnd) {
+			s.mu.Unlock()
+			continue
+		}
+		if !s.credentialSet {
+			s.mu.Unlock()
+			return ErrUnavailable
+		}
+		s.active++ // atomic action-admission point against Retire
+		copyOfCredential := append([]byte(nil), s.secret...)
 		s.mu.Unlock()
-	}()
-	if err := s.manager.opts.Policy.AuthorizeDelegated(ctx, claims, action); err != nil {
-		return err
+		defer func() {
+			for i := range copyOfCredential {
+				copyOfCredential[i] = 0
+			}
+			s.mu.Lock()
+			s.active--
+			if s.active == 0 {
+				s.cond.Broadcast()
+			}
+			s.mu.Unlock()
+		}()
+		return use(copyOfCredential)
 	}
-	return use(copyOfCredential)
+}
+
+func (s *Session) provenanceForPolicy() (Claims, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Claims{}, ErrClosed
+	}
+	return s.claims, nil
 }
 
 // Retire permanently closes the local session, waits for current callbacks,
@@ -271,9 +324,10 @@ func (s *Session) retireLocked() {
 	s.secret = nil
 }
 
-// Identity returns verifier-authenticated identity and provenance, never proof
-// material. It is unavailable after retirement.
-func (s *Session) Identity() (Claims, error) {
+// VerifiedProvenance returns verifier-authenticated claims already matched to
+// the independently established local receiver. It is not a general identity
+// assertion beyond those represented bindings, and is unavailable after retirement.
+func (s *Session) VerifiedProvenance() (Claims, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
