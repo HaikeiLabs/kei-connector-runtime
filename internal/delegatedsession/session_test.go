@@ -20,9 +20,17 @@ func (v testVerifier) VerifyReceiverProof(context.Context, []byte) (Claims, erro
 type testReceiver struct {
 	identity ReceiverIdentity
 	err      error
+	gate     <-chan struct{}
+	entered  chan<- struct{}
 }
 
 func (r testReceiver) LocalReceiver(context.Context) (ReceiverIdentity, error) {
+	if r.entered != nil {
+		r.entered <- struct{}{}
+	}
+	if r.gate != nil {
+		<-r.gate
+	}
 	return r.identity, r.err
 }
 
@@ -144,6 +152,30 @@ func TestOpenRequiresVerifierScopeToMatchIndependentReceiver(t *testing.T) {
 	}
 }
 
+func TestOpenRechecksAuthorityDeadlineAfterReceiverLookup(t *testing.T) {
+	manager, activation, _, _, now := setup(t)
+	claims := manager.opts.Verifier.(testVerifier).claims
+	release, entered := make(chan struct{}), make(chan struct{}, 1)
+	manager.opts.Receiver = testReceiver{
+		identity: ReceiverIdentity{WorkspaceID: claims.WorkspaceID, AgentID: claims.ReceiverAgent, InstallID: claims.ReceiverInstall},
+		gate:     release, entered: entered,
+	}
+	opened := make(chan error, 1)
+	go func() {
+		_, err := manager.Open(context.Background(), []byte("opaque"))
+		opened <- err
+	}()
+	<-entered
+	*now = claims.AuthorityDeadline
+	close(release)
+	if err := <-opened; !errors.Is(err, ErrExpired) {
+		t.Fatalf("Open after receiver lookup crossed authority deadline = %v", err)
+	}
+	if activation.calls != 0 {
+		t.Fatalf("activation calls=%d, want no claim after local deadline", activation.calls)
+	}
+}
+
 func TestOpenFailsClosedOnActivationAndVerifierErrors(t *testing.T) {
 	manager, activation, _, _, _ := setup(t)
 	activation.err = errors.New("uncertain activation")
@@ -257,6 +289,81 @@ func TestPolicyDelayPastLeaseRevalidatesBeforeActionAdmission(t *testing.T) {
 	}
 }
 
+func TestConcurrentStatusRefreshRequiresPolicyReevaluation(t *testing.T) {
+	manager, _, _, policy, now := setup(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	policy.gate, policy.entered = release, entered
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan struct{}, 1)
+	used := make(chan error, 1)
+	go func() {
+		used <- s.WithCredential(context.Background(), "connector.read", func([]byte) error {
+			called <- struct{}{}
+			return nil
+		})
+	}()
+	<-policy.entered
+
+	*now = now.Add(MaxStatusLease)
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- s.Check(context.Background()) }()
+	if err := <-refreshed; err != nil {
+		t.Fatalf("concurrent status refresh: %v", err)
+	}
+	policy.setError(errors.New("new status epoch denied"))
+	close(release)
+	if err := <-used; err == nil || err.Error() != "new status epoch denied" {
+		t.Fatalf("use result = %v, want fresh policy denial", err)
+	}
+	if policy.callCount() != 2 {
+		t.Fatalf("policy calls=%d, want stale result discarded and policy rerun", policy.callCount())
+	}
+	select {
+	case <-called:
+		t.Fatal("callback ran under policy result from prior status generation")
+	default:
+	}
+}
+
+func TestCanceledContextAfterPolicyPreventsActionAdmission(t *testing.T) {
+	manager, _, _, policy, _ := setup(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	policy.gate, policy.entered = release, entered
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	called := make(chan struct{}, 1)
+	used := make(chan error, 1)
+	go func() {
+		used <- s.WithCredential(ctx, "connector.read", func([]byte) error {
+			called <- struct{}{}
+			return nil
+		})
+	}()
+	<-policy.entered
+	cancel() // The policy fake ignores cancellation while blocked.
+	close(release)
+	if err := <-used; !errors.Is(err, context.Canceled) {
+		t.Fatalf("use result = %v, want context.Canceled", err)
+	}
+	select {
+	case <-called:
+		t.Fatal("callback ran after context cancellation")
+	default:
+	}
+}
+
 func TestPolicyDelayPastAuthorityDeadlineDeniesBeforeAction(t *testing.T) {
 	manager, _, authority, policy, now := setup(t)
 	release, entered := make(chan struct{}), make(chan struct{})
@@ -321,7 +428,7 @@ func TestRetirementDuringBlockedPolicyPreventsActionAdmission(t *testing.T) {
 	}
 }
 
-func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T) {
+func TestCredentialRetirementDoesNotWaitForAdmittedUseAndIsSessionScoped(t *testing.T) {
 	manager, _, _, _, _ := setup(t)
 	first, err := manager.Open(context.Background(), []byte("opaque"))
 	if err != nil {
@@ -339,7 +446,7 @@ func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T)
 	if err := second.PublishCredential([]byte("other-session")); err != nil {
 		t.Fatal(err)
 	}
-	entered, release, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	entered, release, retired, used := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		_ = first.WithCredential(context.Background(), "connector.read", func(got []byte) error {
 			if string(got) != "one-session" {
@@ -347,6 +454,7 @@ func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T)
 			}
 			close(entered)
 			<-release
+			close(used)
 			return nil
 		})
 	}()
@@ -354,14 +462,14 @@ func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T)
 	go func() { first.Retire(); close(retired) }()
 	select {
 	case <-retired:
-		t.Fatal("retirement did not wait for admitted use")
-	case <-time.After(10 * time.Millisecond):
+	case <-time.After(time.Second):
+		t.Fatal("retirement blocked on an admitted use")
+	}
+	if err := first.WithCredential(context.Background(), "connector.read", func([]byte) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("new use after retirement = %v, want closed", err)
 	}
 	close(release)
-	<-retired
-	if err := first.WithCredential(context.Background(), "connector.read", func([]byte) error { return nil }); !errors.Is(err, ErrClosed) {
-		t.Fatalf("retired use error = %v", err)
-	}
+	<-used
 	if err := second.WithCredential(context.Background(), "connector.read", func(got []byte) error {
 		if string(got) != "other-session" {
 			t.Errorf("unrelated credential = %q", got)
@@ -369,5 +477,34 @@ func TestCredentialRetirementWaitsForAdmittedUseAndIsSessionScoped(t *testing.T)
 		return nil
 	}); err != nil {
 		t.Fatalf("unrelated session affected: %v", err)
+	}
+}
+
+func TestRetireFromCredentialCallbackIsReentrant(t *testing.T) {
+	manager, _, _, _, _ := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishCredential([]byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	used := make(chan error, 1)
+	go func() {
+		used <- s.WithCredential(context.Background(), "connector.read", func([]byte) error {
+			s.Retire()
+			return nil
+		})
+	}()
+	select {
+	case err := <-used:
+		if err != nil {
+			t.Fatalf("admitted callback result = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Retire deadlocked when called from its admitted callback")
+	}
+	if err := s.WithCredential(context.Background(), "connector.read", func([]byte) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("use after reentrant retirement = %v, want closed", err)
 	}
 }

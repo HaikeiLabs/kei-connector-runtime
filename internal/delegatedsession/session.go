@@ -26,10 +26,10 @@ type Claims struct {
 	ProofID           string
 	DelegationID      string
 	HumanSubject      string
-	WorkspaceID        string
-	ReceiverAgent      string
-	ReceiverInstall    string
-	AuthorityDeadline  time.Time
+	WorkspaceID       string
+	ReceiverAgent     string
+	ReceiverInstall   string
+	AuthorityDeadline time.Time
 }
 
 type Verifier interface {
@@ -49,8 +49,10 @@ type ReceiverIdentity struct {
 }
 
 // Activation atomically claims the initial receiver activation. Implementors
-// must provide cross-process single-winner semantics and report uncertainty as
-// an error; local mutexes are not a substitute.
+// must enforce the authority deadline and required activation ordering inside
+// the authoritative operation, provide cross-process single-winner semantics,
+// and report uncertainty as an error. Open's local preflight is not sufficient;
+// local mutexes are not a substitute.
 type Activation interface {
 	ClaimReceiver(context.Context, Claims) error
 }
@@ -92,16 +94,16 @@ func New(opts Options) *Manager {
 }
 
 type Session struct {
-	mu            sync.Mutex
-	cond          *sync.Cond
-	manager       *Manager
-	claims        Claims
-	leaseEnd      time.Time
-	closed        bool
-	checking      bool
-	active        int
-	secret        []byte
-	credentialSet bool
+	mu               sync.Mutex
+	cond             *sync.Cond
+	manager          *Manager
+	claims           Claims
+	leaseEnd         time.Time
+	statusGeneration uint64
+	closed           bool
+	checking         bool
+	secret           []byte
+	credentialSet    bool
 }
 
 // Open verifies opaque receiver proof, atomically activates it, and obtains an
@@ -122,6 +124,15 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if err != nil || !validReceiver(receiver) || !matchesReceiver(claims, receiver) {
 		return nil, ErrInvalidProof
 	}
+	// Avoid spending activation for a proof that expired while the independently
+	// established receiver identity was being resolved. The activation authority
+	// must still recheck deadline and ordering atomically; uncertain claims fail closed.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.opts.Now().Before(claims.AuthorityDeadline) {
+		return nil, ErrExpired
+	}
 	if err := m.opts.Activation.ClaimReceiver(ctx, claims); err != nil {
 		return nil, ErrUnavailable
 	}
@@ -133,7 +144,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if !ok {
 		return nil, ErrExpired
 	}
-	s := &Session{manager: m, claims: claims, leaseEnd: leaseEnd}
+	s := &Session{manager: m, claims: claims, leaseEnd: leaseEnd, statusGeneration: 1}
 	s.cond = sync.NewCond(&s.mu)
 	return s, nil
 }
@@ -211,6 +222,7 @@ func (s *Session) Check(ctx context.Context) error {
 		return ErrExpired
 	}
 	s.leaseEnd = leaseEnd
+	s.statusGeneration++
 	return nil
 }
 
@@ -231,9 +243,10 @@ func (s *Session) PublishCredential(credential []byte) error {
 }
 
 // WithCredential evaluates policy before atomic admission. If policy evaluation
-// crosses the lease deadline, status is refreshed and policy is evaluated again.
-// Admission linearizes under mu: retirement before it denies; retirement after it
-// waits for the in-flight callback. Copies and external effects cannot be recalled.
+// crosses a lease deadline or status refresh, it reevaluates under the new status
+// generation. Admission linearizes under mu: retirement before it denies;
+// retirement after it waits for the in-flight callback. Copies and external
+// effects cannot be recalled.
 func (s *Session) WithCredential(ctx context.Context, action string, use func([]byte) error) error {
 	if action == "" || use == nil {
 		return ErrUnavailable
@@ -242,7 +255,7 @@ func (s *Session) WithCredential(ctx context.Context, action string, use func([]
 		if err := s.Check(ctx); err != nil {
 			return err
 		}
-		claims, err := s.provenanceForPolicy()
+		claims, generation, err := s.provenanceForPolicy()
 		if err != nil {
 			return err
 		}
@@ -254,6 +267,14 @@ func (s *Session) WithCredential(ctx context.Context, action string, use func([]
 		if s.closed {
 			s.mu.Unlock()
 			return ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if s.statusGeneration != generation {
+			s.mu.Unlock()
+			continue
 		}
 		now := s.manager.opts.Now()
 		if !now.Before(s.claims.AuthorityDeadline) {
@@ -269,49 +290,37 @@ func (s *Session) WithCredential(ctx context.Context, action string, use func([]
 			s.mu.Unlock()
 			return ErrUnavailable
 		}
-		s.active++ // atomic action-admission point against Retire
-		copyOfCredential := append([]byte(nil), s.secret...)
+		copyOfCredential := append([]byte(nil), s.secret...) // admission linearizes while mu is held
 		s.mu.Unlock()
 		defer func() {
 			for i := range copyOfCredential {
 				copyOfCredential[i] = 0
 			}
-			s.mu.Lock()
-			s.active--
-			if s.active == 0 {
-				s.cond.Broadcast()
-			}
-			s.mu.Unlock()
 		}()
 		return use(copyOfCredential)
 	}
 }
 
-func (s *Session) provenanceForPolicy() (Claims, error) {
+func (s *Session) provenanceForPolicy() (Claims, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return Claims{}, ErrClosed
+		return Claims{}, 0, ErrClosed
 	}
-	return s.claims, nil
+	return s.claims, s.statusGeneration, nil
 }
 
-// Retire permanently closes the local session, waits for current callbacks,
-// and overwrites the retained credential bytes. It makes no secure-erasure or
-// in-flight-provider-effect guarantee.
+// Retire permanently closes the local session and overwrites its retained
+// credential bytes without waiting for status checks or admitted callbacks.
+// Calls admitted before closure may finish with their private credential copy;
+// that copy is overwritten when the callback returns. This makes no secure-
+// erasure or in-flight-provider-effect guarantee.
 func (s *Session) Retire() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.retireLocked()
-	for s.checking || s.active != 0 {
-		s.cond.Wait()
-	}
-	for i := range s.secret {
-		s.secret[i] = 0
-	}
-	s.secret = nil
 	s.mu.Unlock()
 }
 
