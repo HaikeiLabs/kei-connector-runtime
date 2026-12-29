@@ -20,7 +20,7 @@ const (
 	PiRunLifecyclePath     = "/v1/diagnostics/run-lifecycle"
 	piRunLifecycleMaxBytes = 512
 	piRunPairLimit         = 256
-	piRunPairTTL           = 10 * time.Minute
+	piRunPairTTL           = 7 * 24 * time.Hour
 	piRunExportURL         = "https://runtime.haikeilabs.com/v1/traces"
 )
 
@@ -99,14 +99,15 @@ func otlpKV(key, value string) otlpKeyValue {
 }
 
 type PiRunSpanExporter struct {
-	mu        sync.Mutex
-	pairs     map[string]piRunPair
-	seen      map[string]time.Time
-	runScopes map[string]string
-	client    *http.Client
-	endpoint  string
-	token     string
-	eligible  func() bool
+	mu                     sync.Mutex
+	pairs                  map[string]piRunPair
+	seen                   map[string]time.Time
+	runScopes              map[string]string
+	expiredUnmatchedStarts uint64
+	client                 *http.Client
+	endpoint               string
+	token                  string
+	eligible               func() bool
 }
 
 func NewPiRunSpanExporter(eligible func() bool, localOptOut, token string) *PiRunSpanExporter {
@@ -137,6 +138,7 @@ func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
 	for k, pair := range e.pairs {
 		if now.Sub(pair.receivedAt) > piRunPairTTL {
 			delete(e.pairs, k)
+			e.expiredUnmatchedStarts++
 			if e.runScopes[pair.run] == k {
 				delete(e.runScopes, pair.run)
 			}
@@ -173,6 +175,18 @@ func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
 	e.seen[key] = now
 	e.mu.Unlock()
 	return e.export(p)
+}
+
+// ExpiredUnmatchedStarts reports the process-local cumulative number of pending
+// Pi starts discarded after the seven-day pairing window. It exposes no event
+// identifiers or content and resets when the exporter process restarts.
+func (e *PiRunSpanExporter) ExpiredUnmatchedStarts() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.expiredUnmatchedStarts
 }
 
 func (e *PiRunSpanExporter) export(p piRunPair) bool {

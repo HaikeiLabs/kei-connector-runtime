@@ -173,6 +173,31 @@ func TestPiRunLifecycleRejectsReversedCrossScopeAndIneligible(t *testing.T) {
 	}
 }
 
+func TestPiRunLifecycleAcceptsRunLongerThanTenMinutes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	e := NewPiRunSpanExporter(func() bool { return true }, "", "token")
+	e.endpoint = server.URL + "/v1/traces"
+	if !e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:00Z")) {
+		t.Fatal("start rejected")
+	}
+	// Simulate an 11-minute-old pending start without waiting in real time.
+	key := testPiSession + "/" + testPiRun
+	e.mu.Lock()
+	pair := e.pairs[key]
+	pair.receivedAt = time.Now().Add(-11 * time.Minute)
+	e.pairs[key] = pair
+	e.mu.Unlock()
+	if !e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:11:00Z")) {
+		t.Fatal("matching end for a run longer than ten minutes was rejected")
+	}
+	if got := e.ExpiredUnmatchedStarts(); got != 0 {
+		t.Fatalf("expired unmatched starts = %d, want 0", got)
+	}
+}
+
 func TestPiRunLifecycleExpiresUnmatchedStartsWithoutSyntheticEnds(t *testing.T) {
 	e := NewPiRunSpanExporter(func() bool { return true }, "", "token")
 	for i := 0; i < piRunPairLimit; i++ {
@@ -193,6 +218,9 @@ func TestPiRunLifecycleExpiresUnmatchedStartsWithoutSyntheticEnds(t *testing.T) 
 	}
 	if len(e.pairs) != 1 || len(e.seen) != 0 {
 		t.Fatalf("expired starts left state or created ends: pairs=%d seen=%d", len(e.pairs), len(e.seen))
+	}
+	if got := e.ExpiredUnmatchedStarts(); got != piRunPairLimit {
+		t.Fatalf("expired unmatched starts = %d, want %d", got, piRunPairLimit)
 	}
 }
 

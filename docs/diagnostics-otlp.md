@@ -79,7 +79,12 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   sent. Tool-outcome records contain no spans or OTel trace IDs. Pi lifecycle
   spans are separate: they are root `agent.run` spans, use runtime-generated
   OTel IDs, and carry only the two UUIDv7 correlation attributes. No parentage,
-  duration inference, or synthetic ends are added.
+  duration inference, or synthetic ends are added. Pending starts are retained
+  for a bounded seven-day pairing window, aligned with the maximum diagnostics
+  window; longer unmatched starts are discarded without exporting a span. The
+  exporter exposes `ExpiredUnmatchedStarts()` as a content-free, process-local
+  cumulative drop count for tests and local diagnostics; it resets on process
+  restart and is not shipped as telemetry.
 
 The daemon's separate in-memory queue holds 64 records and drops new records
 when full. Batches contain at most 16 records, with a 500 ms total request/retry
