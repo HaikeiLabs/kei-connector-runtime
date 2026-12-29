@@ -21,10 +21,17 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	_ = os.Setenv("KEI_RUNTIME_STATE_DIR", filepath.Join(dir, "policy-state"))
+	// No test ever reads the real ~/.config/kei.yaml.
+	home, err := os.MkdirTemp("", "kei-connector-runtime-test-home-")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("HOME", home)
 	// Never run the real `kei harness sync` from a test.
 	_ = os.Setenv("KEI_PROXY_HARNESS_RESYNC_INTERVAL", "off")
 	code := m.Run()
 	_ = os.RemoveAll(dir)
+	_ = os.RemoveAll(home)
 	os.Exit(code)
 }
 

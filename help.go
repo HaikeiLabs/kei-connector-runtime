@@ -27,12 +27,21 @@ Connector secret locations load from the catalog at session start and refresh
 in memory. If the catalog is unavailable before the first load, connectors
 that use tenant-stored credentials are unavailable until a refresh succeeds.
 
+The runtime token and control-plane URL come from the environment, or, when
+the environment names neither and no token source is set, from the pair in
+<home>/.config/kei.yaml that kei setup writes. Only serve reads the file, and
+it takes both values from it as a pair. The file must be a regular file the
+current user owns with mode 0600, or serve exits with an error.
+
 Environment:
-  KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required)
-  KEI_RUNTIME_TOKEN              runtime installation credential (required)
+  KEI_RUNTIME_CONTROL_PLANE_URL  Kei gateway URL (required; the environment
+                                 wins over kei.yaml)
+  KEI_RUNTIME_TOKEN              runtime installation credential (required;
+                                 the environment wins over kei.yaml)
   KEI_RUNTIME_TOKEN_SOURCE       openshell: KEI_RUNTIME_TOKEN is an OpenShell
                                  provider placeholder; the socket serves only
-                                 its owner's tokenless calls
+                                 its owner's tokenless calls. With it set,
+                                 kei.yaml is not read
   KEI_RUNTIME_SOCKET_PATH        Unix socket path (default platform-dependent)
   KEI_PROXY_LISTEN_ADDR          TCP listener address (default 127.0.0.1:8085;
                                  a wider address logs a warning)

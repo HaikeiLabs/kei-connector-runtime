@@ -822,6 +822,12 @@ socket and runtime state. Find the installed binary with `command -v kei-proxy`
 and use its absolute path below; launchd does not use your interactive shell's
 `PATH`.
 
+`serve` owns its state directory: it exits non-zero when a `kei-proxy runtime
+heartbeat` already holds that directory's refresher lock, and a heartbeat
+started beside a running `serve` refuses to run, because `serve` sends the
+heartbeat and runs the policy refresher and audit collector itself. Stop a
+heartbeat before starting the agent.
+
 Create the LaunchAgents and log directories if needed:
 
 ```sh
@@ -829,10 +835,10 @@ mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 ```
 
 Create `~/Library/LaunchAgents/com.haikeilabs.kei-proxy-serve.plist` with this
-content, replacing the binary path, control-plane URL, and token locally. Use
-the same runtime installation credential and control-plane URL configured for
-your runtime. `serve` reads these values from its environment and has no
-`--config` option.
+content, replacing the binary path locally. When `~/.config/kei.yaml` exists —
+the file `kei setup` and `kei connect` write — the plist needs no token and no
+control-plane URL: `serve` reads that pair from the file, taking both values
+from it as a pair.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -856,10 +862,6 @@ your runtime. `serve` reads these values from its environment and has no
   <string>/Users/USERNAME/Library/Logs/kei-proxy-serve.log</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>KEI_RUNTIME_CONTROL_PLANE_URL</key>
-    <string>https://runtime.haikeilabs.com</string>
-    <key>KEI_RUNTIME_TOKEN</key>
-    <string>REPLACE_WITH_RUNTIME_TOKEN</string>
     <key>KEI_LOG_FILE</key>
     <string>/Users/USERNAME/Library/Logs/kei-proxy/serve.log</string>
   </dict>
@@ -874,14 +876,20 @@ reports. If you add the setting to an agent you already have, the old
 `kei-proxy-serve.log` stays as it is. To free its space, stop the agent, delete
 the file and start the agent again.
 
-This direct-environment example stores a second plaintext copy of the runtime
-token in the plist. Mode `0600` restricts access by other local accounts, but
-does not encrypt the file. Prefer a wrapper that retrieves the token from your
-secret manager at launch when available; Kei does not currently provide that
-wrapper. If you use this simpler fallback, set the plist to owner-only
-permissions (`chmod 600`) and do not put the real token in shell commands, shell
-history, or source control. When rotating the runtime token, update the plist
-and reload the agent using the commands below.
+With the file route the runtime token is stored once, in `~/.config/kei.yaml`,
+which `kei setup` keeps at mode `0600`. `serve` reads it only when its
+environment has neither `KEI_RUNTIME_TOKEN` nor `KEI_RUNTIME_CONTROL_PLANE_URL`
+and no `KEI_RUNTIME_TOKEN_SOURCE`, and it refuses to start when the file is
+readable or writable by group or others, is not owned by you, or holds only
+one of the two values; the error names the file and the fix. Keep the plist at
+owner-only permissions (`chmod 600`) as well, and do not put a token in shell
+commands, shell history, or source control. When rotating the runtime token,
+run `kei setup` again and reload the agent using the commands below.
+
+Servers and containers with no `~/.config/kei.yaml` keep the environment
+route: set `KEI_RUNTIME_CONTROL_PLANE_URL` and `KEI_RUNTIME_TOKEN` in the
+service definition, as the Docker section below does. The environment wins
+over the file, and no other `kei-proxy` command reads the file.
 
 If this label is already loaded, boot it out before reloading the definition:
 
