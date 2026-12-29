@@ -141,6 +141,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	statusRequestedAt := m.opts.Now()
 	status, err := m.opts.Authority.ReceiverStatus(ctx, claims)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
@@ -148,7 +149,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if err != nil || !status.Active {
 		return nil, ErrUnavailable
 	}
-	leaseEnd, ok := clampLease(m.opts.Now(), claims.AuthorityDeadline, status.ValidUntil)
+	leaseEnd, ok := clampLease(statusRequestedAt, m.opts.Now(), claims.AuthorityDeadline, status.ValidUntil)
 	if !ok {
 		return nil, ErrExpired
 	}
@@ -170,8 +171,10 @@ func matchesReceiver(c Claims, r ReceiverIdentity) bool {
 	return c.WorkspaceID == r.WorkspaceID && c.ReceiverAgent == r.AgentID && c.ReceiverInstall == r.InstallID
 }
 
-func clampLease(now, authorityDeadline, statusDeadline time.Time) (time.Time, bool) {
-	end := now.Add(MaxStatusLease)
+// clampLease anchors the local status-cache cap to request start so adapter
+// latency cannot extend the time since the last authoritative observation.
+func clampLease(statusRequestedAt, now, authorityDeadline, statusDeadline time.Time) (time.Time, bool) {
+	end := statusRequestedAt.Add(MaxStatusLease)
 	if authorityDeadline.Before(end) {
 		end = authorityDeadline
 	}
@@ -209,6 +212,7 @@ func (s *Session) Check(ctx context.Context) error {
 	s.checking = true
 	claims := s.claims
 	s.mu.Unlock()
+	statusRequestedAt := s.manager.opts.Now()
 	status, err := s.manager.opts.Authority.ReceiverStatus(ctx, claims)
 	now = s.manager.opts.Now()
 	s.mu.Lock()
@@ -227,7 +231,7 @@ func (s *Session) Check(ctx context.Context) error {
 		s.retireLocked()
 		return ErrUnavailable
 	}
-	leaseEnd, ok := clampLease(now, claims.AuthorityDeadline, status.ValidUntil)
+	leaseEnd, ok := clampLease(statusRequestedAt, now, claims.AuthorityDeadline, status.ValidUntil)
 	if !ok {
 		s.retireLocked()
 		return ErrExpired
