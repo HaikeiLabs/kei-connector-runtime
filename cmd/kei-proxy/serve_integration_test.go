@@ -190,7 +190,7 @@ func TestServeReadsKeiYAML(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	socketDir, err := os.MkdirTemp(os.TempDir(), "h503-")
+	socketDir, err := os.MkdirTemp(os.TempDir(), "kei-serve-")
 	if err != nil {
 		t.Fatal(err)
 	}
