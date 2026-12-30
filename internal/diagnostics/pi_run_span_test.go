@@ -50,11 +50,18 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	if !e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:00Z")) {
 		t.Fatal("start rejected")
 	}
+	ref, active := e.ResolveActivePiRun(testPiSession, testPiRun)
+	if !active || ref.SessionID != testPiSession || ref.AgentRunID != testPiRun {
+		t.Fatalf("active run reference = %+v, %v", ref, active)
+	}
 	if e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:01Z")) {
 		t.Fatal("duplicate start accepted")
 	}
 	if !e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:03Z")) {
 		t.Fatal("matching end rejected")
+	}
+	if _, active := e.ResolveActivePiRun(testPiSession, testPiRun); active {
+		t.Fatal("ended run reference remained active")
 	}
 	if e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:04Z")) {
 		t.Fatal("duplicate end accepted")

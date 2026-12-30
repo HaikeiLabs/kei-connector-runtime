@@ -1119,7 +1119,14 @@ func (l *LocalPDP) handleFirstPartyToolOutcome(w http.ResponseWriter, r *http.Re
 	l.firstPartyReceived.Add(1)
 	l.firstPartyLastReceive.Store(time.Now().UTC().UnixNano())
 	if l.FirstPartyDiagnosticsEnabled() && l.firstPartyDiagnostics != nil {
-		l.firstPartyDiagnostics.RecordToolOutcomeLog(event, l.firstPartyTraceRef(session.FromRequest(r)))
+		trace := l.firstPartyTraceRef(session.FromRequest(r))
+		if request.TraceSessionID != "" {
+			trace = diagnostics.TraceRef{}
+			if resolver, ok := l.piRunLifecycle.(diagnostics.PiRunTraceResolver); ok {
+				trace, _ = resolver.ResolveActivePiRun(request.TraceSessionID, request.AgentRunID)
+			}
+		}
+		l.firstPartyDiagnostics.RecordToolOutcomeLog(event, trace)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

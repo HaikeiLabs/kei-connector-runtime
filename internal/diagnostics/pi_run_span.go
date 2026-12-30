@@ -240,6 +240,21 @@ func (e *PiRunSpanExporter) exportFailure(result string, status int) bool {
 	return false
 }
 
+// ResolveActivePiRun returns the exact correlation reference only while its
+// explicit lifecycle pair is active. It is never used for identity or policy.
+func (e *PiRunSpanExporter) ResolveActivePiRun(traceSessionID, agentRunID string) (TraceRef, bool) {
+	if e == nil || !piRunUUIDv7.MatchString(traceSessionID) || !piRunUUIDv7.MatchString(agentRunID) {
+		return TraceRef{}, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	pair, ok := e.pairs[traceSessionID+"/"+agentRunID]
+	if !ok || pair.session != traceSessionID || pair.run != agentRunID {
+		return TraceRef{}, false
+	}
+	return TraceRef{SessionID: pair.session, AgentRunID: pair.run}, true
+}
+
 // ExpiredUnmatchedStarts reports the process-local cumulative number of pending
 // Pi starts discarded after the seven-day pairing window. It exposes no event
 // identifiers or content and resets when the exporter process restarts.
