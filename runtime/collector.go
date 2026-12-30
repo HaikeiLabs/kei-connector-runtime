@@ -40,10 +40,11 @@ type DecisionFlushResult struct {
 	// Unsent lists the records that are too large for a request.
 	Unsent []UnsentRecord
 	// Canonical lists trace IDs that Catalog remapped. Accepted contains IDs
-	// from records that were actually included in successful requests; it
-	// excludes quarantined and unsent records.
+	// from successful sub-batches with no unattributed skips; it excludes
+	// quarantined, unsent, and ambiguous sub-batch records.
 	Canonical CanonicalIDs
 	Accepted  []traceref.TraceRef
+	Skipped   int
 }
 
 func (r *DecisionFlushResult) quarantine(reason string, n int) {
@@ -154,13 +155,16 @@ func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (D
 // quarantined, or kept if it is too large. Errors that are not record
 // rejections are returned unchanged.
 func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []DecisionEvent, res *DecisionFlushResult) error {
-	n, canonical, err := c.flushChunk(ctx, records)
+	n, skipped, canonical, err := c.flushChunk(ctx, records)
 	if err == nil {
 		res.Upserted += n
-		res.Canonical.add(canonical)
-		for _, record := range records {
-			if record.Trace != nil && record.Trace.Validate() == nil {
-				res.Accepted = append(res.Accepted, *record.Trace)
+		res.Skipped += skipped
+		if skipped == 0 {
+			res.Canonical.add(canonical)
+			for _, record := range records {
+				if record.Trace != nil && record.Trace.Validate() == nil {
+					res.Accepted = append(res.Accepted, *record.Trace)
+				}
 			}
 		}
 		return nil
@@ -191,14 +195,14 @@ func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []D
 	return c.flushIsolatingRejects(ctx, records[mid:], res)
 }
 
-func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEvent) (int, CanonicalIDs, error) {
+func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEvent) (int, int, CanonicalIDs, error) {
 	body, err := json.Marshal(map[string][]DecisionEvent{"records": records})
 	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("marshal flush: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("marshal flush: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+c.path, bytes.NewReader(body))
 	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("build flush request: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("build flush request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range c.headers {
@@ -207,12 +211,12 @@ func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEven
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("flush request failed: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("flush request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return 0, CanonicalIDs{}, decisionFlushResponseError(resp)
+		return 0, 0, CanonicalIDs{}, decisionFlushResponseError(resp)
 	}
 	var out struct {
 		Upserted *int `json:"upserted"`
@@ -222,21 +226,21 @@ func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEven
 	}
 	dec := json.NewDecoder(resp.Body)
 	if err := dec.Decode(&out); err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("decode flush response: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("decode flush response: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return 0, CanonicalIDs{}, errors.New("decode flush response: trailing data")
+		return 0, 0, CanonicalIDs{}, errors.New("decode flush response: trailing data")
 	}
 	if out.Upserted == nil || out.Received == nil || out.Skipped == nil {
-		return 0, CanonicalIDs{}, errors.New("decode flush response: missing audit flush counts")
+		return 0, 0, CanonicalIDs{}, errors.New("decode flush response: missing audit flush counts")
 	}
 	if *out.Upserted < 0 || *out.Skipped < 0 || *out.Received < 0 || *out.Upserted+*out.Skipped != *out.Received {
-		return 0, CanonicalIDs{}, fmt.Errorf("flush counts mismatch: upserted=%d skipped=%d received=%d", *out.Upserted, *out.Skipped, *out.Received)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("flush counts mismatch: upserted=%d skipped=%d received=%d", *out.Upserted, *out.Skipped, *out.Received)
 	}
 	if *out.Skipped != 0 {
 		slog.Warn("audit collector skipped records acknowledged by catalog", "skipped", *out.Skipped)
 	}
-	return *out.Upserted, out.CanonicalIDs, nil
+	return *out.Upserted, *out.Skipped, out.CanonicalIDs, nil
 }
 
 type LifecycleFlushClient interface {

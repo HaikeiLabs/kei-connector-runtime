@@ -84,6 +84,23 @@ func decodeAuditRecords(t *testing.T, body []byte) []map[string]any {
 	return envelope["records"]
 }
 
+func TestHarnessAuditFlushDoesNotAcknowledgeSubBatchWithUnattributedSkips(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"upserted":1,"skipped":1}`))
+	}))
+	defer server.Close()
+	client := &harnessAuditFlushClient{baseURL: server.URL, path: "/flush", client: server.Client()}
+	raw := strings.TrimSuffix(spoolHarnessLine, "}") + `,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","linkage":"none"}}`
+	result, err := client.FlushHarnessAudit(context.Background(), []json.RawMessage{json.RawMessage(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Skipped != 1 || len(result.Accepted) != 0 || len(result.Canonical.Sessions) != 0 || len(result.Canonical.Runs) != 0 {
+		t.Fatalf("ambiguous harness sub-batch result=%+v; no IDs should be acknowledged", result)
+	}
+}
+
 func TestHarnessAuditFlushSendsOnlyContractFields(t *testing.T) {
 	srv := &recordingServer{}
 	server := httptest.NewServer(http.HandlerFunc(srv.handler))

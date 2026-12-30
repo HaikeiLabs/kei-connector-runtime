@@ -53,8 +53,10 @@ type HarnessAuditFlushResult struct {
 	Canonical CanonicalIDs
 	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
-	// Accepted contains trace IDs from records included in successful requests.
+	// Accepted contains trace IDs from successful sub-batches with no
+	// unattributed skips.
 	Accepted []traceref.TraceRef
+	Skipped  int
 }
 
 // harnessAuditRecord is the HP harness audit event contract (2026-10-06): the
@@ -297,13 +299,16 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 	}
 
 	post := func(items []harnessAuditItem) error {
-		n, canonical, err := c.flushChunk(ctx, harnessAuditBody(items))
+		n, skipped, canonical, err := c.flushChunk(ctx, harnessAuditBody(items))
 		if err == nil {
 			res.Upserted += n
-			res.Canonical.add(canonical)
-			for _, item := range items {
-				if item.rec.Trace != nil && item.rec.Trace.Validate() == nil {
-					res.Accepted = append(res.Accepted, *item.rec.Trace)
+			res.Skipped += skipped
+			if skipped == 0 {
+				res.Canonical.add(canonical)
+				for _, item := range items {
+					if item.rec.Trace != nil && item.rec.Trace.Validate() == nil {
+						res.Accepted = append(res.Accepted, *item.rec.Trace)
+					}
 				}
 			}
 		}
@@ -335,10 +340,10 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 	return res, nil
 }
 
-func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (int, CanonicalIDs, error) {
+func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (int, int, CanonicalIDs, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+c.path, bytes.NewReader(body))
 	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("build harness_tool audit flush request: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("build harness_tool audit flush request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range c.headers {
@@ -352,19 +357,19 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0, CanonicalIDs{}, ctx.Err()
+			return 0, 0, CanonicalIDs{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	resp, err := c.client.Do(req)
 	c.nextRequest = time.Now().Add(c.pause)
 	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit flush request failed: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit flush request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit %w", decisionFlushResponseError(resp))
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit %w", decisionFlushResponseError(resp))
 	}
 	var res struct {
 		Upserted    int            `json:"upserted"`
@@ -373,10 +378,10 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (
 		CanonicalIDs
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("decode harness_tool audit flush response: %w", err)
+		return 0, 0, CanonicalIDs{}, fmt.Errorf("decode harness_tool audit flush response: %w", err)
 	}
 	if res.Skipped > 0 {
 		slog.Warn("audit collector: the catalog skipped harness_tool records", "skipped", res.Skipped, "reasons", res.SkipReasons)
 	}
-	return res.Upserted, res.CanonicalIDs, nil
+	return res.Upserted, res.Skipped, res.CanonicalIDs, nil
 }
