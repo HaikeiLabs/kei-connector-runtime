@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	pushSourceIdleInterval   = time.Minute
-	pushSourceTailInterval   = 10 * time.Minute
-	pushCanonicalWaitTimeout = 24 * time.Hour
+	pushSourceTailIdleInterval = time.Minute
+	pushSourceIdleRetireAfter  = 30 * time.Minute
+	pushSourceTailInterval     = 10 * time.Minute
+	pushCanonicalWaitTimeout   = 24 * time.Hour
 )
 
 var errPushCanonicalPending = errors.New("SDK transcript session is not canonical yet")
@@ -77,21 +78,23 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			now = pipeline.Now()
 		}
 		if cursor.LastTailRecordSeq != 0 && cursor.LastTailRecordSeq >= cursor.LastAcceptedRecordSeq {
-			if !cursor.Closed {
+			if !cursor.Closed && now.Sub(cursor.LastRecordAt) < pushSourceIdleRetireAfter {
 				return nil
 			}
-			return s.coordinatorCommit(settings.Epoch, func() error {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				latest, err := s.loadPushCursor(runID)
-				if err != nil {
-					return err
-				}
-				if latest.Epoch != settings.Epoch || latest.LastTailRecordSeq < latest.LastAcceptedRecordSeq {
-					return errors.New("SDK transcript cursor changed before closed-source cleanup")
-				}
-				return s.deleteClosedSource(runID)
-			})
+			if cursor.Closed {
+				return s.coordinatorCommit(settings.Epoch, func() error {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					latest, err := s.loadPushCursor(runID)
+					if err != nil {
+						return err
+					}
+					if latest.Epoch != settings.Epoch || latest.LastTailRecordSeq < latest.LastAcceptedRecordSeq {
+						return errors.New("SDK transcript cursor changed before closed-source cleanup")
+					}
+					return s.deleteClosedSource(runID)
+				})
+			}
 		}
 		read, err := s.readPushChunk(ctx, runID, cursor, settings.Epoch, pipeline.Canonical, pipeline.Sealer.DigestKey, pipeline.Sealer.DigestKeyID)
 		if errors.Is(err, errPushCanonicalPending) {
@@ -102,6 +105,29 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		}
 		if err != nil {
 			return err
+		}
+		if !cursor.CanonicalWaitStartedAt.IsZero() {
+			if err := s.coordinatorCommit(settings.Epoch, func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				latest, err := s.loadPushCursor(runID)
+				if err != nil {
+					return err
+				}
+				if latest.Epoch != settings.Epoch || latest.Offset != cursor.Offset {
+					return errors.New("SDK transcript cursor changed while clearing canonical wait")
+				}
+				latest.CanonicalWaitStartedAt = time.Time{}
+				latest.CanonicalWaitAttempts = 0
+				if err := s.savePushCursor(runID, latest); err != nil {
+					return err
+				}
+				cursor.CanonicalWaitStartedAt = time.Time{}
+				cursor.CanonicalWaitAttempts = 0
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 		if !read.HasChunk {
 			if read.EndOffset > cursor.Offset {
@@ -138,17 +164,27 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			return nil
 		}
 		chunk := read.Chunk
+		idleRetirement := false
 		if chunk.Tail {
-			if read.More || now.Sub(cursor.LastRecordAt) < pushSourceIdleInterval || (!cursor.LastTailUploadAt.IsZero() && now.Sub(cursor.LastTailUploadAt) < pushSourceTailInterval) {
+			idleFor := now.Sub(cursor.LastRecordAt)
+			idleRetirement = idleFor >= pushSourceIdleRetireAfter
+			if read.More || (!cursor.Closed && idleFor < pushSourceTailIdleInterval) || (!cursor.Closed && !idleRetirement && !cursor.LastTailUploadAt.IsZero() && now.Sub(cursor.LastTailUploadAt) < pushSourceTailInterval) {
 				return nil
 			}
-			if cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
+			if !cursor.Closed && !idleRetirement && cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
 				return nil
 			}
+			if idleRetirement {
+				chunk.Tail = false
+			}
+		}
+		chunkSeq := cursor.NextChunkSeq
+		if idleRetirement && cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
+			chunkSeq++
 		}
 		binding := pipeline.Binding
 		binding.SourceID, binding.TraceSessionID, binding.AgentRunID = chunk.SourceID, chunk.TraceSessionID, chunk.AgentRunID
-		binding.ChunkSeq = cursor.NextChunkSeq
+		binding.ChunkSeq = chunkSeq
 		sealed, err := pipeline.Sealer.Seal([]Chunk{chunk}, binding, pipeline.Recipients)
 		if err != nil {
 			return fmt.Errorf("seal SDK transcript source: %w", err)
@@ -176,20 +212,26 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 					return fmt.Errorf("parse SDK transcript observed_at: %w", err)
 				}
 				observedAt = observedAt.UTC()
-				if firstObservedAt == nil {
+				if firstObservedAt == nil || observedAt.Before(*firstObservedAt) {
 					firstObservedAt = &observedAt
 				}
-				lastObservedAt = &observedAt
+				if lastObservedAt == nil || observedAt.After(*lastObservedAt) {
+					lastObservedAt = &observedAt
+				}
 			}
 		}
 		metadata := UploadMetadata{
-			Trace: ref, SourceID: chunk.SourceID, ChunkSeq: cursor.NextChunkSeq, Tail: chunk.Tail,
+			Trace: ref, SourceID: chunk.SourceID, ChunkSeq: chunkSeq, Tail: chunk.Tail,
 			FirstRecordSeq: chunk.FirstRecordSeq, LastRecordSeq: chunk.LastRecordSeq,
 			FirstObservedAt: firstObservedAt, LastObservedAt: lastObservedAt,
 			RecordCount: sealed[0].RecordCount, PlainBytes: sealed[0].PlainBytes,
 			ContentDigest: sealed[0].Envelope.Header.Binding.ContentDigest, RecipientKeyIDs: keyIDs,
 			Redactions: chunkRedactions, HarnessKind: chunk.Records[0].HarnessKind,
 			PipelineVersion: sealed[0].PipelineVersion, CaptureEpoch: settings.Epoch,
+		}
+		releaseBytes := int64(0)
+		if !chunk.Tail {
+			releaseBytes = read.EndOffset
 		}
 		if err := s.coordinatorCommit(settings.Epoch, func() error {
 			s.mu.Lock()
@@ -204,28 +246,32 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			if chunk.Tail && latest.LastAcceptedRecordSeq > chunk.LastRecordSeq {
 				return errors.New("SDK transcript source grew while sealing tail")
 			}
-			if err := s.backlog.AddSealedChunk(sealed[0], metadata); err != nil {
-				return err
+			commitSource := func() error {
+				if chunk.LastRecordSeq > latest.LastAcceptedRecordSeq {
+					latest.LastAcceptedRecordSeq = chunk.LastRecordSeq
+				}
+				if chunk.Tail {
+					latest.LastTailRecordSeq, latest.LastTailUploadAt = chunk.LastRecordSeq, time.Now().UTC()
+				} else {
+					latest.Offset, latest.LastSealedRecordSeq = read.EndOffset, chunk.LastRecordSeq
+					latest.NextChunkSeq = chunkSeq + 1
+					if idleRetirement {
+						latest.Closed, latest.IdleClosed = true, true
+						latest.LastTailRecordSeq, latest.LastTailUploadAt = 0, time.Time{}
+					}
+				}
+				if err := s.savePushCursor(runID, latest); err != nil {
+					return err
+				}
+				if latest.Closed && latest.LastAcceptedRecordSeq <= chunk.LastRecordSeq {
+					return s.deleteClosedSource(runID)
+				}
+				if !chunk.Tail {
+					return s.compactSourceBacklogLocked(runID, &latest)
+				}
+				return nil
 			}
-			if chunk.LastRecordSeq > latest.LastAcceptedRecordSeq {
-				latest.LastAcceptedRecordSeq = chunk.LastRecordSeq
-			}
-			if chunk.Tail {
-				latest.LastTailRecordSeq, latest.LastTailUploadAt = chunk.LastRecordSeq, time.Now().UTC()
-			} else {
-				latest.Offset, latest.LastSealedRecordSeq = read.EndOffset, chunk.LastRecordSeq
-				latest.NextChunkSeq++
-			}
-			if err := s.savePushCursor(runID, latest); err != nil {
-				return err
-			}
-			if latest.Closed && latest.LastAcceptedRecordSeq <= chunk.LastRecordSeq {
-				return s.deleteClosedSource(runID)
-			}
-			if !chunk.Tail {
-				return s.compactSourceLocked(runID, &latest)
-			}
-			return nil
+			return s.backlog.AddSealedChunkWithSourceCommit(sealed[0], metadata, releaseBytes, commitSource)
 		}); err != nil {
 			return fmt.Errorf("persist SDK transcript chunk: %w", err)
 		}
@@ -253,23 +299,37 @@ func (s *PushSource) handleCanonicalPending(runID string, epoch uint64, now time
 		if now.Sub(cursor.CanonicalWaitStartedAt) < pushCanonicalWaitTimeout {
 			return s.savePushCursor(runID, cursor)
 		}
-		count, err := countPushSourceRecords(filepath.Join(s.backlog.dir, "sdk", runID+".jsonl"))
+		path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+		count, err := countPushSourceRecordsFrom(path, cursor.Offset)
 		if err != nil {
 			return err
 		}
-		cursor.Offset = 0
-		cursor.ReplayDigests = nil
+		file, err := os.OpenFile(path, os.O_RDWR, 0600)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		info, err := file.Stat()
+		if err == nil && cursor.Offset > info.Size() {
+			err = errors.New("SDK canonical-wait cursor exceeds source size")
+		}
+		if err == nil {
+			err = file.Truncate(cursor.Offset)
+		}
+		if err == nil {
+			err = file.Sync()
+		}
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
 		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
 		cursor.CanonicalWaitStartedAt = time.Time{}
 		cursor.CanonicalWaitAttempts = 0
 		if err := s.savePushCursor(runID, cursor); err != nil {
 			return err
-		}
-		path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
-		for _, candidate := range []string{path, path + ".compact.tmp", path + ".compact.bak"} {
-			if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
 		}
 		if err := s.syncSDKDir(); err != nil {
 			return err
@@ -281,7 +341,7 @@ func (s *PushSource) handleCanonicalPending(runID string, epoch uint64, now time
 	})
 }
 
-func countPushSourceRecords(path string) (int64, error) {
+func countPushSourceRecordsFrom(path string, offset int64) (int64, error) {
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -290,6 +350,16 @@ func countPushSourceRecords(path string) (int64, error) {
 		return 0, err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if offset < 0 || offset > info.Size() {
+		return 0, errors.New("SDK canonical-wait cursor exceeds source size")
+	}
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return 0, err
+	}
 	reader := bufio.NewReaderSize(file, 64<<10)
 	var count int64
 	for {

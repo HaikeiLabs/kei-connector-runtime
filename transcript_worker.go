@@ -18,7 +18,7 @@ const transcriptWorkerInterval = 30 * time.Second
 // source under a fresh enabled heartbeat snapshot, registered signer, complete
 // transcript-purpose key material, and collector-acknowledged canonical IDs.
 func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.PushSource, backlog *transcript.DurableBacklog, coordinator *keiruntime.TranscriptCaptureCoordinator, canonical *keiruntime.CanonicalSessionRegistry, auditYield *keiruntime.AuditYieldGate, identity func() *keiruntime.Identity) error {
-	if source == nil || backlog == nil || coordinator == nil || canonical == nil || auditYield == nil || identity == nil {
+	if backlog == nil || coordinator == nil || canonical == nil || auditYield == nil || identity == nil {
 		return errors.New("transcript worker dependencies are incomplete")
 	}
 	transport := transcript.HTTPUploadTransport{BaseURL: cfg.RuntimeControlPlaneURL, Token: cfg.RuntimeToken, Client: &http.Client{Timeout: 15 * time.Second}}
@@ -29,7 +29,7 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 	client := &http.Client{Timeout: 10 * time.Second}
 	for {
 		settings := transcript.SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
-		if settings.Known && settings.Enabled {
+		if settings.Known && settings.Enabled && source != nil {
 			material, fetchErr := transcript.FetchTranscriptKeyMaterial(ctx, cfg.RuntimeControlPlaneURL, cfg.RuntimeToken, client)
 			if fetchErr != nil {
 				slog.Warn("transcript key material unavailable; capture processing remains paused", "error", fetchErr)

@@ -180,6 +180,18 @@ func (s *PushSource) recoverSDKCursorJournals() error {
 	if err != nil {
 		return err
 	}
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+			continue
+		}
+		runID := strings.TrimSuffix(file.Name(), ".jsonl")
+		s.mu.Lock()
+		repairErr := s.repairTornTailLocked(runID)
+		s.mu.Unlock()
+		if repairErr != nil {
+			return fmt.Errorf("repair torn SDK transcript source at startup: %w", repairErr)
+		}
+	}
 	seen := make(map[string]struct{})
 	for _, file := range files {
 		name := file.Name()
@@ -205,7 +217,10 @@ func (s *PushSource) recoverSDKCursorJournals() error {
 		_, err := s.loadPushCursor(runID)
 		s.mu.Unlock()
 		if err != nil {
-			return fmt.Errorf("recover SDK transcript source journal: %w", err)
+			// Keep recovery failures scoped to this run. The durable backlog and
+			// other SDK runs remain available; a disable/purge fence can still
+			// remove this run's plaintext without trusting its cursor metadata.
+			continue
 		}
 	}
 	return nil
@@ -224,6 +239,9 @@ func (s *PushSource) PushTranscriptSession(ctx context.Context, runID string, re
 	parsedRunID, err := uuid.Parse(runID)
 	if err != nil || parsedRunID.String() != runID || (len(records) == 0 && !closed) {
 		return pushPermanent(http.StatusBadRequest, "invalid_transcript_request", "canonical run ID and records are required")
+	}
+	if len(records) > MaxChunkRecords {
+		return pushPermanent(http.StatusBadRequest, "transcript_record_limit_exceeded", fmt.Sprintf("transcript request exceeds %d records", MaxChunkRecords))
 	}
 	var lastSeq uint64
 	for _, record := range records {
@@ -269,7 +287,11 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		return pushRetryable(err)
 	}
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
-		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+		if cursor.Closed && cursor.IdleClosed && len(records) > 0 {
+			cursor.Epoch = epoch
+		} else {
+			return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+		}
 	}
 	if cursor.Closed && len(records) > 0 {
 		hasNewRecords := false
@@ -421,6 +443,9 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 func (s *PushSource) closeSourceLocked(runID string, epoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.repairTornTailLocked(runID); err != nil {
+		return pushRetryable(err)
+	}
 	cursor, err := s.loadPushCursor(runID)
 	if err != nil {
 		return pushRetryable(err)

@@ -48,6 +48,10 @@ func (f auditFunc) BeginTranscriptBatch(ctx context.Context) (func(), bool, erro
 func testUploadItem(t *testing.T, size int) UploadItem { return testUploadItemWithChunkSeq(t, size, 1) }
 
 func testUploadItemWithChunkSeq(t *testing.T, size int, chunkSeq uint64) UploadItem {
+	return testUploadItemForRun(t, size, chunkSeq, pushTestRun, "src_01")
+}
+
+func testUploadItemForRun(t *testing.T, size int, chunkSeq uint64, runID, sourceID string) UploadItem {
 	t.Helper()
 	pub, _, err := seal.GenerateRecipientKey()
 	if err != nil {
@@ -70,7 +74,7 @@ func testUploadItemWithChunkSeq(t *testing.T, size int, chunkSeq uint64) UploadI
 		t.Fatal(err)
 	}
 	digest := "hmac-sha256:dk_01:" + strings.Repeat("a", 64)
-	binding := seal.Binding{AgentRunID: "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70", ChunkSeq: chunkSeq, ContentDigest: digest, FirstRecordSeq: 1, InstallationID: "inst_01", LastRecordSeq: 1, OrgID: "org_01", SourceID: "src_01", TraceSessionID: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", WorkspaceID: "ws_01"}
+	binding := seal.Binding{AgentRunID: runID, ChunkSeq: chunkSeq, ContentDigest: digest, FirstRecordSeq: 1, InstallationID: "inst_01", LastRecordSeq: 1, OrgID: "org_01", SourceID: sourceID, TraceSessionID: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", WorkspaceID: "ws_01"}
 	envelope, err := seal.Seal(plain, binding, []seal.RecipientPublicKey{{KeyID: "rk_01", Key: recipient}}, "signer_01", signer)
 	if err != nil {
 		t.Fatal(err)
@@ -477,6 +481,61 @@ func TestCanonicalReferencesKeepSourceAndQueuedTranscriptIDs(t *testing.T) {
 	}
 	if _, ok := references.Runs[queued.Metadata.Trace.AgentRunID.String()]; !ok {
 		t.Fatal("queued sealed run omitted from pruning references")
+	}
+}
+
+func TestDisabledFenceRemovesSourcesWithMissingOrCorruptCheckpointPerRun(t *testing.T) {
+	backlog := testBacklog(t, 4<<20)
+	sdkDir := filepath.Join(backlog.dir, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, runID := range []string{pushTestRun, "0193f6a2-7c20-7d10-8a11-2b3c4d5e6f71"} {
+		if err := os.WriteFile(filepath.Join(sdkDir, runID+".jsonl"), []byte("plaintext source data\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sdkDir, pushTestRun+".checkpoint.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdkDir, pushTestRun+".cursor.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 2}
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatalf("purge blocked by missing/corrupt per-run cursor: %v", err)
+	}
+	files, err := os.ReadDir(sdkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file.Name(), ".jsonl") || strings.HasSuffix(file.Name(), ".compact.tmp") || strings.HasSuffix(file.Name(), ".compact.bak") {
+			t.Fatalf("purge left plaintext/source file %s", file.Name())
+		}
+	}
+	cursor, found, err := loadFenceCursorState(sdkDir, pushTestRun)
+	if err != nil || !found || !cursor.Closed || cursor.LastAcceptedRecordSeq != ^uint64(0) {
+		t.Fatalf("corrupt checkpoint did not become a fail-closed tombstone: cursor=%+v found=%v err=%v", cursor, found, err)
+	}
+}
+
+func TestDisableCleanupFailureIsNotAcknowledged(t *testing.T) {
+	backlog := testBacklog(t, 1<<20)
+	blockedPath := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	if err := os.MkdirAll(filepath.Join(blockedPath, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 1}, backlog)
+	if err == nil {
+		t.Fatal("purge acknowledged a source removal failure")
+	}
+	if coordinator.Snapshot().State != keiruntime.TranscriptCaptureUnknown {
+		t.Fatalf("failed cleanup left capture state %q, want unknown", coordinator.Snapshot().State)
+	}
+	if backlog.lastFenceKnown {
+		t.Fatal("failed cleanup was recorded as a completed fence")
 	}
 }
 

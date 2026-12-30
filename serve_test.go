@@ -51,6 +51,21 @@ func TestServeHeartbeatNilBacklogFailsClosedWithoutPanic(t *testing.T) {
 	}
 }
 
+func TestServeRetainsBacklogWhenPushSourceInitializationFails(t *testing.T) {
+	stateDir := t.TempDir()
+	sdkDir := filepath.Join(stateDir, "transcripts", "backlog", "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdkDir, "replay-hmac.key"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backlog, source, err := initServeTranscriptSpool(stateDir)
+	if err == nil || backlog == nil || source != nil {
+		t.Fatalf("initialization backlog=%v source=%v err=%v; backlog must remain available", backlog, source, err)
+	}
+}
+
 func TestNilPushSourceUsesRetryableUnavailableRoute(t *testing.T) {
 	local := keiruntime.NewLocalPDP(nil, nil)
 	defer local.Close()
@@ -146,7 +161,7 @@ func TestServeUnixSocketHTTPPermissionsAndCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	finished := make(chan struct{})
-	cfg := Config{RuntimeToken: "kh_live_12345678901234567890", RuntimeControlPlaneURL: "http://127.0.0.1:1"}
+	cfg := Config{RuntimeToken: "kh_live_12345678901234567890", RuntimeControlPlaneURL: "http://127.0.0.1:1", RuntimeStateDir: filepath.Join(t.TempDir(), "state")}
 	go func() {
 		defer close(finished)
 		done <- runServeContext(ctx, cfg, socketPath, "127.0.0.1:0")

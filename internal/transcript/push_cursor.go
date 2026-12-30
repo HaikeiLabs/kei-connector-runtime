@@ -277,12 +277,17 @@ func trimPushReplayDigests(digests map[uint64]string) {
 }
 
 func (s *PushSource) compactSourceLocked(runID string, cursor *pushSourceCursor) error {
+	s.backlog.mu.Lock()
+	defer s.backlog.mu.Unlock()
+	return s.compactSourceBacklogLocked(runID, cursor)
+}
+
+// compactSourceBacklogLocked requires s.backlog.mu to be held by the caller.
+func (s *PushSource) compactSourceBacklogLocked(runID string, cursor *pushSourceCursor) error {
 	if cursor.Offset <= 0 {
 		return nil
 	}
 	b := s.backlog
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	path := filepath.Join(b.dir, "sdk", runID+".jsonl")
 	if err := s.backfillReplayDigestsLocked(path, cursor, cursor.Offset); err != nil {
 		return err

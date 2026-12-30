@@ -111,14 +111,10 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	defer local.Close()
 	transcriptCapture := newTranscriptCaptureCoordinator(cfg)
-	transcriptBacklog, transcriptErr := transcriptupload.NewDurableBacklog(filepath.Join(cfg.RuntimeStateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
-	var pushSource *transcriptupload.PushSource
-	if transcriptErr == nil {
-		pushSource, transcriptErr = transcriptupload.NewPushSource(transcriptBacklog)
-	}
+	transcriptBacklog, pushSource, transcriptErr := initServeTranscriptSpool(cfg.RuntimeStateDir)
 	if transcriptErr != nil {
-		slog.Warn("transcript capture unavailable; continuing runtime without the optional transcript spool", "error", transcriptErr)
-		transcriptBacklog = nil
+		slog.Warn("transcript source unavailable; retaining the durable backlog for upload and capture cleanup", "error", transcriptErr)
+		pushSource = nil
 	} else {
 		pushSource.SetCaptureCoordinator(transcriptCapture)
 	}
@@ -284,7 +280,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	if cfg.IsRuntime() {
 		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog, Registry: canonicalSessions}))
-		if canonicalSessions != nil && pushSource != nil && transcriptBacklog != nil {
+		if canonicalSessions != nil && transcriptBacklog != nil {
 			children.Go("transcript worker", func(ctx context.Context) error {
 				return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
 			})
@@ -319,6 +315,18 @@ func (unavailableTranscriptPushSource) AppendTranscriptRecords(context.Context, 
 
 func (unavailableTranscriptPushSource) PushTranscriptSession(context.Context, string, []json.RawMessage, bool) error {
 	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
+}
+
+func initServeTranscriptSpool(stateDir string) (*transcriptupload.DurableBacklog, *transcriptupload.PushSource, error) {
+	backlog, err := transcriptupload.NewDurableBacklog(filepath.Join(stateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := transcriptupload.NewPushSource(backlog)
+	if err != nil {
+		return backlog, nil, err
+	}
+	return backlog, source, nil
 }
 
 func setServeTranscriptPushSource(local *keiruntime.LocalPDP, source *transcriptupload.PushSource, canonicalReady bool) {
