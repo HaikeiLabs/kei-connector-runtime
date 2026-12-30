@@ -89,6 +89,20 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 				}
 				continue
 			}
+			if cursor.Closed && cursor.LastSealedRecordSeq >= cursor.LastAcceptedRecordSeq {
+				return s.coordinatorCommit(settings.Epoch, func() error {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					latest, err := s.loadPushCursor(runID)
+					if err != nil {
+						return err
+					}
+					if latest.Epoch != settings.Epoch || !latest.Closed || latest.Offset != cursor.Offset || latest.LastSealedRecordSeq < latest.LastAcceptedRecordSeq {
+						return errors.New("closed SDK transcript source changed before cleanup")
+					}
+					return s.deleteClosedSource(runID)
+				})
+			}
 			return nil
 		}
 		chunk := read.Chunk

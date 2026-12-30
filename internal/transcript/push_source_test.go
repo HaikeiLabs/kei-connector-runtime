@@ -362,6 +362,38 @@ func TestPushSourceTailIntervalAndReplacement(t *testing.T) {
 	}
 }
 
+func TestPushSourceDeletesClosedExactFullChunkAfterSealedCoverage(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 16<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	pipeline := pushPipelineForTest(t, 1)
+	for start := uint64(1); start <= 2000; start += 100 {
+		batch := make([]json.RawMessage, 0, 100)
+		for seq := start; seq < start+100; seq++ {
+			batch = append(batch, pushTestRecord(seq, "payload"))
+		}
+		closed := start == 1901
+		if err := source.PushTranscriptSession(context.Background(), pushTestRun, batch, closed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("exact-full closed source remains after sealed coverage: %v", err)
+	}
+	item, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Metadata.RecordCount != MaxChunkRecords || item.Metadata.Tail {
+		t.Fatalf("full chunk metadata=%+v", item.Metadata)
+	}
+}
+
 func TestPushSourceCursorProcessesLargeFilesInBoundedChunksAndSkipsConsumedTail(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 16<<20, false, nil)
 	if err != nil {

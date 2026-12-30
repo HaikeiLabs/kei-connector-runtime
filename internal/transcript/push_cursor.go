@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,14 +26,6 @@ type pushSourceCursor struct {
 	LastTailUploadAt      time.Time `json:"last_tail_upload_at,omitempty"`
 	LastRecordAt          time.Time `json:"last_record_at,omitempty"`
 	Closed                bool      `json:"closed,omitempty"`
-}
-
-type pushSourceWindow struct {
-	Entries       []pushSourceEntry
-	RecordOffsets []int64
-	EndOffset     int64
-	More          bool
-	TornTail      bool
 }
 
 func (s *PushSource) cursorPath(runID string) string {
@@ -101,67 +92,6 @@ func (s *PushSource) savePushCursor(runID string, cursor pushSourceCursor) error
 		return err
 	}
 	return syncDirectory(dir)
-}
-
-func (s *PushSource) readPushWindow(runID string, cursor pushSourceCursor) (pushSourceWindow, error) {
-	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
-	file, err := os.Open(path)
-	if err != nil {
-		return pushSourceWindow{}, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return pushSourceWindow{}, err
-	}
-	if cursor.Offset > info.Size() {
-		return pushSourceWindow{}, errors.New("SDK transcript cursor is beyond source file")
-	}
-	if _, err := file.Seek(cursor.Offset, io.SeekStart); err != nil {
-		return pushSourceWindow{}, err
-	}
-	reader := bufio.NewReaderSize(file, 64<<10)
-	window := pushSourceWindow{EndOffset: cursor.Offset}
-	usedBytes := 0
-	for len(window.Entries) < MaxChunkRecords {
-		line, lineBytes, err := readPushLine(reader, keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
-		if len(line) == 0 && err == io.EOF {
-			break
-		}
-		if err == io.EOF && (len(line) == 0 || line[len(line)-1] != '\n') {
-			window.TornTail = true
-			break
-		}
-		if err != nil && err != io.EOF {
-			return pushSourceWindow{}, err
-		}
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			line = line[:len(line)-1]
-		}
-		if usedBytes+lineBytes > MaxChunkBytes && len(window.Entries) > 0 {
-			window.More = true
-			break
-		}
-		window.EndOffset += int64(lineBytes)
-		usedBytes += lineBytes
-		var entry pushSourceEntry
-		if !json.Valid(line) || json.Unmarshal(line, &entry) != nil || entry.Epoch == 0 || len(entry.Record) == 0 || !json.Valid(entry.Record) {
-			s.backlog.RecordDrop("malformed_source_record")
-			if err == io.EOF {
-				break
-			}
-			continue
-		}
-		window.Entries = append(window.Entries, entry)
-		window.RecordOffsets = append(window.RecordOffsets, window.EndOffset)
-		if err == io.EOF {
-			break
-		}
-	}
-	if !window.More && window.EndOffset < info.Size() {
-		window.More = true
-	}
-	return window, nil
 }
 
 // readPushLine bounds allocations even if the spool was modified outside the
