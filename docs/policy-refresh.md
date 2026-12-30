@@ -35,11 +35,11 @@ expired bundle no longer counts. If the answer has a `Retry-After`, the
 refresher waits at least that long, up to 5 minutes, plus a random part of at
 most 32 seconds. These repeats do not ask for the identity again within 30
 seconds. When a repeat without it brings a bundle, the refresher asks for the
-identity right after, so that its list of agents is current. With a valid
-bundle, also a stale one, or after any other answer, it waits for the normal
-interval and does not use `Retry-After`. If the bundle expires during a wait,
-that wait stays as it is; the next refused request is the first to be repeated
-sooner.
+identity right after, so that its list of agents is current. If that request
+fails, the old list stays until the next poll. With a valid bundle, also a stale
+one, or after any other answer, it waits for the normal interval and does not
+use `Retry-After`. If the bundle expires during a wait, that wait stays as it
+is; the next refused request is the first to be repeated sooner.
 
 Each poll first asks for the runtime's identity (`whoami`). If the control
 plane does not answer that request after a start, the refresher tries again
