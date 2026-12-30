@@ -27,15 +27,23 @@ type FirstPartyToolOutcomeRecorder interface {
 	RecordToolOutcomeLog(ToolOutcome, TraceRef) bool
 }
 
+// PiRunTraceResolver confirms that a supplied Pi run reference is currently
+// paired by the lifecycle recorder before attaching it to a tool outcome log.
+type PiRunTraceResolver interface {
+	ResolveActivePiRun(traceSessionID, agentRunID string) (TraceRef, bool)
+}
+
 // FirstPartyToolOutcomeRequest is the complete local-socket wire contract.
 // It deliberately has no fields for identity, arguments, results, paths, or
 // policy decisions.
 type FirstPartyToolOutcomeRequest struct {
-	Schema    string    `json:"schema"`
-	Harness   Harness   `json:"harness"`
-	ToolName  string    `json:"tool_name"`
-	Outcome   Outcome   `json:"outcome"`
-	ErrorCode ErrorCode `json:"error_code,omitempty"`
+	Schema         string    `json:"schema"`
+	Harness        Harness   `json:"harness"`
+	ToolName       string    `json:"tool_name"`
+	Outcome        Outcome   `json:"outcome"`
+	ErrorCode      ErrorCode `json:"error_code,omitempty"`
+	TraceSessionID string    `json:"trace_session_id,omitempty"`
+	AgentRunID     string    `json:"agent_run_id,omitempty"`
 }
 
 func NewFirstPartyToolOutcomeRequest(event ToolOutcome) (FirstPartyToolOutcomeRequest, bool) {
@@ -46,7 +54,7 @@ func NewFirstPartyToolOutcomeRequest(event ToolOutcome) (FirstPartyToolOutcomeRe
 }
 
 func (r FirstPartyToolOutcomeRequest) ToolOutcome() (ToolOutcome, bool) {
-	if r.Schema != FirstPartyToolOutcomeSchema {
+	if r.Schema != FirstPartyToolOutcomeSchema || (r.TraceSessionID == "") != (r.AgentRunID == "") || (r.TraceSessionID != "" && (!piRunUUIDv7.MatchString(r.TraceSessionID) || !piRunUUIDv7.MatchString(r.AgentRunID))) {
 		return ToolOutcome{}, false
 	}
 	event := ToolOutcome{Harness: r.Harness, ToolName: r.ToolName, Outcome: r.Outcome, ErrorCode: r.ErrorCode}
@@ -54,6 +62,13 @@ func (r FirstPartyToolOutcomeRequest) ToolOutcome() (ToolOutcome, bool) {
 		return ToolOutcome{}, false
 	}
 	return event, true
+}
+
+func (r FirstPartyToolOutcomeRequest) TraceReference() TraceRef {
+	if r.TraceSessionID == "" || r.AgentRunID == "" {
+		return TraceRef{}
+	}
+	return TraceRef{SessionID: r.TraceSessionID, AgentRunID: r.AgentRunID}
 }
 
 // FirstPartySocketReporter sends one content-free event to the local runtime

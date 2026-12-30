@@ -45,6 +45,13 @@ credentials disable that exporter. The socket payload is limited to this shape:
 {"schema":"kei.first-party-tool-outcome/v1","harness":"codex","tool_name":"shell","outcome":"success"}
 ```
 
+For Pi only, the tool-outcome socket payload may also carry the active
+`trace_session_id` and `agent_run_id` UUIDv7 pair. The runtime accepts that
+reference only when it exactly matches a currently paired Pi lifecycle start;
+missing, malformed, or stale references produce an uncorrelated log event.
+These fields are correlation metadata, not identity or authorization, and are
+not rendered by the Console.
+
 Daemon delivery is exclusively HTTPS POST to
 `https://runtime.haikeilabs.com/v1/logs`, with OTLP/HTTP JSON and
 `Authorization: Bearer <installation token>`. The URL cannot be overridden;
@@ -72,8 +79,9 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   result and error payloads are never read or forwarded.
 - Pi tool completion: observed `tool_execution_end` maps its explicit
   `isError` boolean to success or error; absent/unknown `isError` maps to
-  unknown. This log relay accepts no policy events, duration, session
-  identifiers, result-derived fields, or arbitrary attributes.
+  unknown. This log relay accepts no policy events, duration, runtime-session
+  identifiers, result-derived fields, or arbitrary attributes. Pi outcomes may
+  carry an exact active run reference solely for log-to-trace correlation.
 - Unsupported/missing events and permission callbacks emit nothing. No
   synthetic policy decisions, prompts, args, results, paths, or raw errors are
   sent. Tool-outcome records contain no spans or OTel trace IDs. Pi lifecycle

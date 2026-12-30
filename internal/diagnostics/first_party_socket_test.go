@@ -84,6 +84,24 @@ func TestFirstPartyToolOutcomeRequestAcceptsOpenCodeStatus(t *testing.T) {
 	}
 }
 
+func TestFirstPartyToolOutcomeRequestValidatesOptionalPiRunReference(t *testing.T) {
+	valid := FirstPartyToolOutcomeRequest{
+		Schema: FirstPartyToolOutcomeSchema, Harness: HarnessPi, ToolName: "read", Outcome: OutcomeSuccess,
+		TraceSessionID: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", AgentRunID: "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70",
+	}
+	if _, ok := valid.ToolOutcome(); !ok || valid.TraceReference().SessionID != valid.TraceSessionID || valid.TraceReference().AgentRunID != valid.AgentRunID {
+		t.Fatal("valid Pi run reference was rejected")
+	}
+	for _, invalid := range []FirstPartyToolOutcomeRequest{
+		{Schema: FirstPartyToolOutcomeSchema, Harness: HarnessPi, ToolName: "read", Outcome: OutcomeSuccess, TraceSessionID: valid.TraceSessionID},
+		{Schema: FirstPartyToolOutcomeSchema, Harness: HarnessPi, ToolName: "read", Outcome: OutcomeSuccess, TraceSessionID: "not-an-id", AgentRunID: valid.AgentRunID},
+	} {
+		if _, ok := invalid.ToolOutcome(); ok {
+			t.Errorf("accepted invalid correlation reference: %+v", invalid)
+		}
+	}
+}
+
 func TestFirstPartyToolOutcomeRequestRejectsUnsupportedProjection(t *testing.T) {
 	invalid := []ToolOutcome{
 		{Harness: HarnessCodex, ToolName: "shell", Outcome: OutcomeError, ErrorCode: ErrorExecutionFailed},
