@@ -189,6 +189,8 @@ func (s *PushSource) recoverSDKCursorJournals() error {
 			runID = strings.TrimSuffix(name, ".jsonl")
 		case strings.HasSuffix(name, ".cursor.json"):
 			runID = strings.TrimSuffix(name, ".cursor.json")
+		case strings.HasSuffix(name, ".checkpoint.json"):
+			runID = strings.TrimSuffix(name, ".checkpoint.json")
 		default:
 			continue
 		}
@@ -317,22 +319,18 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 			return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "redacted transcript record is invalid or mismatched")
 		}
 		if parsed.RecordSeq <= accepted {
-			stored, found, err := findPushRecord(path, parsed.RecordSeq)
-			if err != nil {
-				return pushRetryable(err)
-			}
-			if found {
-				if !bytes.Equal(stored, record) {
-					sequenceConflict = true
-				}
-				continue
-			}
 			if expected, ok := cursor.ReplayDigests[parsed.RecordSeq]; ok {
 				if expected != s.replayFingerprint(record) {
 					sequenceConflict = true
 				}
-			} else {
-				sequenceConflict = true // outside the bounded durable replay window.
+				continue
+			}
+			stored, found, err := findPushRecord(path, parsed.RecordSeq)
+			if err != nil {
+				return pushRetryable(err)
+			}
+			if !found || !bytes.Equal(stored, record) {
+				sequenceConflict = true // missing from both source and bounded replay window.
 			}
 			continue
 		}
@@ -360,6 +358,10 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		if err != nil {
 			return pushRetryable(err)
 		}
+		checkpointBytes, err := json.Marshal(checkpointFromCursor(cursor))
+		if err != nil {
+			return pushRetryable(err)
+		}
 		_, total, err := b.entriesLocked()
 		if err != nil {
 			return pushRetryable(err)
@@ -368,9 +370,9 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		if err != nil {
 			return pushRetryable(err)
 		}
-		// savePushCursor atomically stages a second cursor file before rename;
-		// reserve its full size so that transient disk usage stays bounded too.
-		if total+spoolBytes+int64(encoded.Len())+int64(len(cursorBytes)) > b.capBytes {
+		// savePushCursor stages checkpoint and cursor replacements atomically;
+		// reserve both full file sizes so transient disk usage stays bounded too.
+		if total+spoolBytes+int64(encoded.Len()+len(cursorBytes)+len(checkpointBytes)) > b.capBytes {
 			return pushRetryable(errors.New("transcript backlog cap exceeded"))
 		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)

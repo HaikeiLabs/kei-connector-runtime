@@ -159,8 +159,8 @@ func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []D
 	if err == nil {
 		res.Upserted += n
 		res.Skipped += skipped
+		res.Canonical.add(canonical)
 		if skipped == 0 {
-			res.Canonical.add(canonical)
 			for _, record := range records {
 				if record.Trace != nil && record.Trace.Validate() == nil {
 					res.Accepted = append(res.Accepted, *record.Trace)

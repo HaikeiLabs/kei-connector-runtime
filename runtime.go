@@ -296,9 +296,6 @@ func newRuntimeHeartbeatLoopWithCapture(cfg Config, client keiruntime.HeartbeatC
 	if capture == nil {
 		capture = newTranscriptCaptureCoordinator(cfg)
 	}
-	if backlog == nil {
-		backlog = keiruntime.EmptyTranscriptCaptureBacklog{}
-	}
 	return &keiruntime.HeartbeatLoop{
 		Client:                       client,
 		Token:                        cfg.RuntimeToken,

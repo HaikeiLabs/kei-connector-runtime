@@ -190,8 +190,8 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 		t.Fatalf("redaction not preserved in sealed plaintext: %s", plain)
 	}
 
-	// Lose the cursor and replay the source. Deterministic identity/digest plus
-	// backlog deduplication must prevent a second sealed queue entry.
+	// Lose the mutable cursor after upload. The durable checkpoint must restore
+	// the accepted high-water state without re-creating an uploaded queue entry.
 	if err := os.Remove(filepath.Join(backlogDir, "sdk", pipelineRunID+".cursor.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -203,15 +203,17 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 	if err := restarted.ProcessPushSource(context.Background(), pipelineRunID, pipeline); err != nil {
 		t.Fatal(err)
 	}
-	item2, _, err := backlog.Oldest()
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := backlog.Oldest(); !os.IsNotExist(err) {
+		t.Fatalf("restart re-created an already uploaded chunk: %v", err)
+	}
+	if upload.calls != 1 {
+		t.Fatalf("restart caused another upload call: %d", upload.calls)
+	}
+	if _, err := os.Stat(filepath.Join(backlogDir, "sdk", pipelineRunID+".jsonl")); err != nil {
+		t.Fatalf("unclosed source was not retained after upload: %v", err)
 	}
 	if item1.Metadata.Trace.AgentRunID != uuid.MustParse(pipelineCanonicalRunID) || item1.Metadata.Trace.TraceSessionID != uuid.MustParse(pipelineCanonicalSessionID) {
 		t.Fatalf("trace identity=%+v", item1.Metadata.Trace)
-	}
-	if item1.Metadata.SourceID != item2.Metadata.SourceID || item1.Metadata.ChunkSeq != item2.Metadata.ChunkSeq || item1.Metadata.ContentDigest != item2.Metadata.ContentDigest {
-		t.Fatal("restart replay changed chunk identity or digest")
 	}
 	if err := source.PushTranscriptSession(context.Background(), pipelineRunID, nil, true); err != nil {
 		t.Fatal(err)

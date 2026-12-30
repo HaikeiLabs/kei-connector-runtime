@@ -12,15 +12,16 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
 const (
-	pushSourceIdleInterval = time.Minute
-	pushSourceTailInterval = 10 * time.Minute
-	// Agentware may crash without its close request. After two tail intervals,
-	// retire the source; a later post can reopen it without reusing old bytes.
-	pushSourceRetireIdleInterval = 30 * time.Minute
+	pushSourceIdleInterval   = time.Minute
+	pushSourceTailInterval   = 10 * time.Minute
+	pushCanonicalWaitTimeout = 24 * time.Hour
 )
+
+var errPushCanonicalPending = errors.New("SDK transcript session is not canonical yet")
 
 type pushChunkRead struct {
 	Chunk      Chunk
@@ -75,24 +76,6 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		if pipeline.Now != nil {
 			now = pipeline.Now()
 		}
-		if !cursor.Closed && !cursor.LastRecordAt.IsZero() && now.Sub(cursor.LastRecordAt) >= pushSourceRetireIdleInterval {
-			if err := s.coordinatorCommit(settings.Epoch, func() error {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				latest, err := s.loadPushCursor(runID)
-				if err != nil {
-					return err
-				}
-				if latest.Epoch != settings.Epoch || latest.Closed || !latest.LastRecordAt.Equal(cursor.LastRecordAt) {
-					return errors.New("SDK transcript source changed before idle retirement")
-				}
-				latest.Closed, latest.IdleClosed = true, true
-				return s.savePushCursor(runID, latest)
-			}); err != nil {
-				return err
-			}
-			cursor.Closed, cursor.IdleClosed = true, true
-		}
 		if cursor.LastTailRecordSeq != 0 && cursor.LastTailRecordSeq >= cursor.LastAcceptedRecordSeq {
 			if !cursor.Closed {
 				return nil
@@ -111,6 +94,9 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			})
 		}
 		read, err := s.readPushChunk(ctx, runID, cursor, settings.Epoch, pipeline.Canonical, pipeline.Sealer.DigestKey, pipeline.Sealer.DigestKeyID)
+		if errors.Is(err, errPushCanonicalPending) {
+			return s.handleCanonicalPending(runID, settings.Epoch, now)
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -179,14 +165,27 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			keyIDs = append(keyIDs, wrap.KeyID)
 		}
 		chunkRedactions := make(map[string]int)
+		var firstObservedAt, lastObservedAt *time.Time
 		for _, record := range chunk.Records {
 			for reason, count := range read.Redactions[record.RecordSeq] {
 				chunkRedactions[reason] += count
+			}
+			if record.ObservedAt != nil {
+				observedAt, err := time.Parse(time.RFC3339Nano, *record.ObservedAt)
+				if err != nil {
+					return fmt.Errorf("parse SDK transcript observed_at: %w", err)
+				}
+				observedAt = observedAt.UTC()
+				if firstObservedAt == nil {
+					firstObservedAt = &observedAt
+				}
+				lastObservedAt = &observedAt
 			}
 		}
 		metadata := UploadMetadata{
 			Trace: ref, SourceID: chunk.SourceID, ChunkSeq: cursor.NextChunkSeq, Tail: chunk.Tail,
 			FirstRecordSeq: chunk.FirstRecordSeq, LastRecordSeq: chunk.LastRecordSeq,
+			FirstObservedAt: firstObservedAt, LastObservedAt: lastObservedAt,
 			RecordCount: sealed[0].RecordCount, PlainBytes: sealed[0].PlainBytes,
 			ContentDigest: sealed[0].Envelope.Header.Binding.ContentDigest, RecipientKeyIDs: keyIDs,
 			Redactions: chunkRedactions, HarnessKind: chunk.Records[0].HarnessKind,
@@ -232,6 +231,77 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		}
 		if chunk.Tail {
 			return nil
+		}
+	}
+}
+
+func (s *PushSource) handleCanonicalPending(runID string, epoch uint64, now time.Time) error {
+	return s.coordinatorCommit(epoch, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cursor, err := s.loadPushCursor(runID)
+		if err != nil {
+			return err
+		}
+		if cursor.Epoch != epoch {
+			return errors.New("SDK transcript source epoch changed while waiting for canonical session")
+		}
+		if cursor.CanonicalWaitStartedAt.IsZero() {
+			cursor.CanonicalWaitStartedAt = now.UTC()
+		}
+		cursor.CanonicalWaitAttempts++
+		if now.Sub(cursor.CanonicalWaitStartedAt) < pushCanonicalWaitTimeout {
+			return s.savePushCursor(runID, cursor)
+		}
+		count, err := countPushSourceRecords(filepath.Join(s.backlog.dir, "sdk", runID+".jsonl"))
+		if err != nil {
+			return err
+		}
+		cursor.Offset = 0
+		cursor.ReplayDigests = nil
+		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+		cursor.CanonicalWaitStartedAt = time.Time{}
+		cursor.CanonicalWaitAttempts = 0
+		if err := s.savePushCursor(runID, cursor); err != nil {
+			return err
+		}
+		path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+		for _, candidate := range []string{path, path + ".compact.tmp", path + ".compact.bak"} {
+			if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if err := s.syncSDKDir(); err != nil {
+			return err
+		}
+		s.backlog.mu.Lock()
+		s.backlog.recordDropLocked("canonical_session_timeout", count)
+		s.backlog.mu.Unlock()
+		return nil
+	})
+}
+
+func countPushSourceRecords(path string) (int64, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 64<<10)
+	var count int64
+	for {
+		line, _, readErr := readPushLine(reader, keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
+		if len(line) > 0 {
+			count++
+		}
+		if readErr == io.EOF {
+			return count, nil
+		}
+		if readErr != nil {
+			return count, readErr
 		}
 	}
 }
@@ -314,7 +384,7 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 				return pushChunkRead{}, fmt.Errorf("canonical-session gate unavailable: %w", err)
 			}
 			if !ready {
-				return pushChunkRead{}, errors.New("SDK transcript session is not canonical yet")
+				return pushChunkRead{}, errPushCanonicalPending
 			}
 		} else {
 			ready, gateErr := canonical.IsCanonicalSession(ctx, traceRef.TraceSessionID.String())
@@ -322,7 +392,7 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 				return pushChunkRead{}, fmt.Errorf("canonical-session gate unavailable: %w", gateErr)
 			}
 			if !ready {
-				return pushChunkRead{}, errors.New("SDK transcript session is not canonical yet")
+				return pushChunkRead{}, errPushCanonicalPending
 			}
 		}
 		record.Trace, err = json.Marshal(resolved)

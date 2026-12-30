@@ -86,6 +86,59 @@ func TestCanonicalRegistryPurgingLifecycleClearsAcknowledgedIDs(t *testing.T) {
 	}
 }
 
+func TestCanonicalRegistryPrunesOnlyUnreferencedIDsAtCapacity(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	newID := func() string {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.String()
+	}
+	activeSession, activeRun := newID(), newID()
+	registry.mu.Lock()
+	for i := 0; i < canonicalRegistryMaxIDs; i++ {
+		session, run := newID(), newID()
+		registry.sessions[session] = session
+		registry.runs[run] = run
+	}
+	registry.sessions[activeSession] = activeSession
+	registry.runs[activeRun] = activeRun
+	registry.mu.Unlock()
+	providerCalls := 0
+	registry.SetReferenceProvider(func() (CanonicalRegistryReferences, error) {
+		providerCalls++
+		return CanonicalRegistryReferences{
+			Sessions: map[string]struct{}{activeSession: {}},
+			Runs:     map[string]struct{}{activeRun: {}},
+		}, nil
+	})
+	newSession, newRun := newID(), newID()
+	if err := registry.ObserveTraceFlush([]string{newSession}, []string{newRun}, CanonicalIDs{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.ObserveTraceFlush([]string{newSession}, []string{newRun}, CanonicalIDs{}); err != nil {
+		t.Fatalf("successful prune/new insert was reported at capacity on replay: %v", err)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("reference provider called %d times; expected one throttled prune", providerCalls)
+	}
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	if _, ok := registry.sessions[activeSession]; !ok {
+		t.Fatal("active session was pruned")
+	}
+	if _, ok := registry.runs[activeRun]; !ok {
+		t.Fatal("active run was pruned")
+	}
+	if _, ok := registry.sessions[newSession]; !ok {
+		t.Fatalf("new acknowledged session was not admitted after pruning: sessions=%d", len(registry.sessions))
+	}
+	if _, ok := registry.runs[newRun]; !ok {
+		t.Fatalf("new acknowledged run was not admitted after pruning: runs=%d", len(registry.runs))
+	}
+}
+
 func TestCanonicalRegistryCapacityRetainsExistingIDsAndRejectsNew(t *testing.T) {
 	ids := make(map[string]string, canonicalRegistryMaxIDs)
 	for i := 0; i < canonicalRegistryMaxIDs; i++ {

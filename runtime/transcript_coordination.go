@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
@@ -19,12 +20,19 @@ const (
 
 // CanonicalSessionRegistry records sessions acknowledged by a successful
 // audit:flush. Unacknowledged sessions are not eligible for transcript upload.
+type CanonicalRegistryReferences struct {
+	Sessions map[string]struct{}
+	Runs     map[string]struct{}
+}
+
 type CanonicalSessionRegistry struct {
-	mu         sync.RWMutex
-	sessions   map[string]string
-	runs       map[string]string
-	path       string
-	persistErr error
+	mu                 sync.RWMutex
+	sessions           map[string]string
+	runs               map[string]string
+	path               string
+	persistErr         error
+	references         func() (CanonicalRegistryReferences, error)
+	lastPruneAttemptAt time.Time
 }
 
 func NewCanonicalSessionRegistry() *CanonicalSessionRegistry {
@@ -190,12 +198,49 @@ func setCanonicalMapping(target map[string]string, submitted, canonical string) 
 // contain only records accepted by that successful flush; IDs omitted from the
 // response are canonical as submitted. Capacity exhaustion retains existing
 // entries and fails closed for new IDs; no age expiry is inferred from IDs.
-func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submittedRuns []string, ids CanonicalIDs) error {
+func (r *CanonicalSessionRegistry) SetReferenceProvider(provider func() (CanonicalRegistryReferences, error)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.references = provider
+	r.mu.Unlock()
+}
+
+func (r *CanonicalSessionRegistry) PruneUnreferenced(references CanonicalRegistryReferences) error {
 	if r == nil {
 		return errors.New("canonical transcript session registry unavailable")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	changed := false
+	prune := func(entries map[string]string, keep map[string]struct{}) {
+		for submitted, canonical := range entries {
+			_, submittedActive := keep[submitted]
+			_, canonicalActive := keep[canonical]
+			if !submittedActive && !canonicalActive {
+				delete(entries, submitted)
+				changed = true
+			}
+		}
+	}
+	prune(r.sessions, references.Sessions)
+	prune(r.runs, references.Runs)
+	if changed {
+		r.persistErr = r.saveLocked()
+	}
+	return r.persistErr
+}
+
+func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submittedRuns []string, ids CanonicalIDs) error {
+	return r.observeTraceFlush(submittedSessions, submittedRuns, ids, true)
+}
+
+func (r *CanonicalSessionRegistry) observeTraceFlush(submittedSessions, submittedRuns []string, ids CanonicalIDs, allowPrune bool) error {
+	if r == nil {
+		return errors.New("canonical transcript session registry unavailable")
+	}
+	r.mu.Lock()
 	changed, capacityReached := false, false
 	addPair := func(target map[string]string, pair CanonicalID) {
 		if _, err := traceref.ParseID(pair.Submitted); err != nil {
@@ -234,8 +279,25 @@ func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submitte
 	if changed {
 		r.persistErr = r.saveLocked()
 		if r.persistErr != nil {
+			r.mu.Unlock()
 			return r.persistErr
 		}
+	}
+	provider := r.references
+	shouldPrune := capacityReached && allowPrune && provider != nil && (r.lastPruneAttemptAt.IsZero() || time.Since(r.lastPruneAttemptAt) >= 5*time.Minute)
+	if shouldPrune {
+		r.lastPruneAttemptAt = time.Now()
+	}
+	r.mu.Unlock()
+	if capacityReached && shouldPrune {
+		references, err := provider()
+		if err != nil {
+			return fmt.Errorf("prune canonical transcript registry: %w", err)
+		}
+		if err := r.PruneUnreferenced(references); err != nil {
+			return err
+		}
+		return r.observeTraceFlush(submittedSessions, submittedRuns, ids, false)
 	}
 	if capacityReached {
 		return errors.New("canonical transcript registry reached its ID limit; existing entries were retained")

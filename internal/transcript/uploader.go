@@ -52,7 +52,7 @@ type UploadMetadata struct {
 	PlainBytes      int               `json:"plain_bytes"`
 	ContentDigest   string            `json:"content_digest"`
 	RecipientKeyIDs []string          `json:"recipient_key_ids"`
-	Redactions      map[string]int    `json:"redactions,omitempty"`
+	Redactions      map[string]int    `json:"redactions"`
 	HarnessKind     string            `json:"harness_kind"`
 	PipelineVersion string            `json:"pipeline_version"`
 	CaptureEpoch    uint64            `json:"capture_epoch"`
@@ -71,6 +71,9 @@ type UploadItem struct {
 // owns redaction and sealing; this function verifies the sealed header and its
 // metadata identity but deliberately never decodes ciphertext content.
 func NewUploadItemFromSealedChunk(chunk SealedChunk, metadata UploadMetadata) (UploadItem, error) {
+	if metadata.Redactions == nil {
+		metadata.Redactions = make(map[string]int)
+	}
 	if metadata.PipelineVersion != chunk.PipelineVersion || metadata.RecordCount != chunk.RecordCount || metadata.PlainBytes != chunk.PlainBytes || metadata.FirstRecordSeq != chunk.FirstRecordSeq || metadata.LastRecordSeq != chunk.LastRecordSeq {
 		return UploadItem{}, errors.New("transcript metadata does not match C8b sealed chunk")
 	}
@@ -314,7 +317,7 @@ func (b *DurableBacklog) add(item UploadItem) error {
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
-	return b.enforceCapLocked()
+	return b.enforceCapLocked(name)
 }
 
 func sameUploadIdentity(a, b UploadMetadata) bool {
@@ -361,7 +364,7 @@ func (b *DurableBacklog) entriesLocked() ([]backlogEntry, int64, error) {
 	})
 	return entries, total, nil
 }
-func (b *DurableBacklog) enforceCapLocked() error {
+func (b *DurableBacklog) enforceCapLocked(protectedName string) error {
 	entries, total, err := b.entriesLocked()
 	if err != nil {
 		return err
@@ -375,14 +378,98 @@ func (b *DurableBacklog) enforceCapLocked() error {
 		if total <= b.capBytes {
 			break
 		}
+		if e.name == protectedName {
+			continue
+		}
 		if err := os.Remove(filepath.Join(b.dir, e.name)); err != nil {
 			return err
 		}
 		total -= e.size
 		b.recordDropLocked("backlog_overflow", 1)
 	}
+	if total > b.capBytes {
+		return errors.New("newly sealed transcript chunk retained but backlog remains over cap")
+	}
 	return nil
 }
+func (b *DurableBacklog) CanonicalReferences(ctx context.Context) (keiruntime.CanonicalRegistryReferences, error) {
+	references := keiruntime.CanonicalRegistryReferences{Sessions: make(map[string]struct{}), Runs: make(map[string]struct{})}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sdkDir := filepath.Join(b.dir, "sdk")
+	files, err := os.ReadDir(sdkDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return references, err
+	}
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return references, err
+		}
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+			continue
+		}
+		f, err := os.Open(filepath.Join(sdkDir, file.Name()))
+		if err != nil {
+			return references, err
+		}
+		reader := bufio.NewReaderSize(f, 64<<10)
+		for {
+			line, _, readErr := readPushLine(reader, keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
+			if len(line) > 0 {
+				var entry pushSourceEntry
+				var record Record
+				if json.Unmarshal(line, &entry) != nil || json.Unmarshal(entry.Record, &record) != nil {
+					f.Close()
+					return references, errors.New("cannot safely prune canonical IDs while SDK source data is malformed")
+				}
+				var trace traceref.TraceRef
+				if json.Unmarshal(record.Trace, &trace) != nil || trace.Validate() != nil {
+					f.Close()
+					return references, errors.New("cannot safely prune canonical IDs while SDK trace data is malformed")
+				}
+				references.Sessions[trace.TraceSessionID.String()] = struct{}{}
+				references.Runs[trace.AgentRunID.String()] = struct{}{}
+				if trace.ParentAgentRunID != nil {
+					references.Runs[trace.ParentAgentRunID.String()] = struct{}{}
+				}
+				if trace.SpawnedByAgentRunID != nil {
+					references.Runs[trace.SpawnedByAgentRunID.String()] = struct{}{}
+				}
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				f.Close()
+				return references, readErr
+			}
+		}
+		if err := f.Close(); err != nil {
+			return references, err
+		}
+	}
+	entries, _, err := b.entriesLocked()
+	if err != nil {
+		return references, err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return references, err
+		}
+		data, err := os.ReadFile(filepath.Join(b.dir, entry.name))
+		if err != nil {
+			return references, err
+		}
+		var item UploadItem
+		if json.Unmarshal(data, &item) != nil || ValidateSealedUpload(item) != nil {
+			return references, errors.New("cannot safely prune canonical IDs while sealed backlog data is corrupt")
+		}
+		references.Sessions[item.Metadata.Trace.TraceSessionID.String()] = struct{}{}
+		references.Runs[item.Metadata.Trace.AgentRunID.String()] = struct{}{}
+	}
+	return references, nil
+}
+
 func (b *DurableBacklog) sdkSpoolBytesLocked() (int64, error) {
 	files, err := os.ReadDir(filepath.Join(b.dir, "sdk"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -528,20 +615,36 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			continue
 		}
 		path := filepath.Join(dir, file.Name())
-		cursorPath := filepath.Join(dir, strings.TrimSuffix(file.Name(), ".jsonl")+".cursor.json")
+		runID := strings.TrimSuffix(file.Name(), ".jsonl")
+		cursor, haveCursor, cursorErr := loadFenceCursorState(dir, runID)
+		if cursorErr != nil {
+			return cursorErr
+		}
 		if cfg.State != keiruntime.TranscriptCaptureEnabled {
+			if !haveCursor {
+				return errors.New("SDK source disable/purge cannot preserve high-water state without a checkpoint")
+			}
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			_ = os.Remove(cursorPath)
 			for _, suffix := range []string{".compact.tmp", ".compact.bak"} {
 				if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			if haveCursor {
+				cursor.Epoch, cursor.Offset = cfg.Epoch, 0
+				cursor.ReplayDigests = nil
+				cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+				cursor.Closed, cursor.IdleClosed = false, false
+				if err := writePushCursorFiles(dir, runID, cursor); err != nil {
 					return err
 				}
 			}
 			b.recordDropLocked("disabled", 1)
 			continue
 		}
+		sameEpochCursor := haveCursor && cursor.Epoch == cfg.Epoch
 		input, err := os.Open(path)
 		if err != nil {
 			return err
@@ -555,6 +658,7 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		scanner.Buffer(make([]byte, 64<<10), keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
 		var keep bytes.Buffer
 		var dropped int64
+		var validDropped bool
 		var consumed int64
 		for scanner.Scan() {
 			line := scanner.Bytes()
@@ -569,6 +673,9 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			if !terminated || !json.Valid(line) || json.Unmarshal(line, &entry) != nil || entry.Epoch == 0 {
 				dropped++ // quarantine malformed or torn records without fencing capture.
 				continue
+			}
+			if entry.Epoch != cfg.Epoch {
+				validDropped = true
 			}
 			if entry.Epoch == cfg.Epoch {
 				keep.Write(line)
@@ -586,79 +693,83 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			return closeErr
 		}
 		if dropped == 0 {
+			if haveCursor && !sameEpochCursor {
+				cursor.Epoch, cursor.Offset = cfg.Epoch, 0
+				cursor.ReplayDigests = nil
+				cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+				cursor.Closed, cursor.IdleClosed = false, false
+				if err := writePushCursorFiles(dir, runID, cursor); err != nil {
+					return err
+				}
+			}
 			continue
 		}
-		_ = os.Remove(cursorPath)
-		tmp, err := os.CreateTemp(dir, ".fence-*")
-		if err != nil {
+		if sameEpochCursor {
+			if validDropped {
+				return errors.New("SDK source contains stale-epoch records despite a current checkpoint")
+			}
+			// Keep malformed/torn bytes for the source processor's bounded repair
+			// path; rewriting here could invalidate the durable cursor offset.
+			continue
+		}
+		if !haveCursor && (keep.Len() > 0 || validDropped) {
+			return errors.New("SDK source epoch fence cannot preserve high-water state without a checkpoint")
+		}
+		if keep.Len() > 0 {
+			return errors.New("mixed SDK source epochs require a safe checkpointed rewrite")
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		tmpName := tmp.Name()
-		if err := tmp.Chmod(0600); err != nil {
-			tmp.Close()
-			os.Remove(tmpName)
-			return err
+		for _, suffix := range []string{".compact.tmp", ".compact.bak"} {
+			if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
-		if _, err := tmp.Write(keep.Bytes()); err != nil {
-			tmp.Close()
-			os.Remove(tmpName)
-			return err
+		if !haveCursor {
+			cursor = pushSourceCursor{Epoch: cfg.Epoch}
 		}
-		if err := tmp.Sync(); err != nil {
-			tmp.Close()
-			os.Remove(tmpName)
-			return err
-		}
-		if err := tmp.Close(); err != nil {
-			os.Remove(tmpName)
-			return err
-		}
-		if keep.Len() == 0 {
-			err = os.Remove(path)
-		} else {
-			err = os.Rename(tmpName, path)
-		}
-		_ = os.Remove(tmpName)
-		if err != nil {
+		cursor.Epoch, cursor.Offset = cfg.Epoch, 0
+		cursor.ReplayDigests = nil
+		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+		cursor.Closed, cursor.IdleClosed = false, false
+		if err := writePushCursorFiles(dir, runID, cursor); err != nil {
 			return err
 		}
 		b.recordDropLocked("stale_epoch", dropped)
 	}
-	if cfg.State != keiruntime.TranscriptCaptureEnabled {
-		for _, file := range files {
-			if strings.HasSuffix(file.Name(), ".cursor.json") {
-				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			}
+	seenCursorIDs := make(map[string]struct{})
+	for _, file := range files {
+		name := file.Name()
+		var runID string
+		switch {
+		case strings.HasSuffix(name, ".cursor.json"):
+			runID = strings.TrimSuffix(name, ".cursor.json")
+		case strings.HasSuffix(name, ".checkpoint.json"):
+			runID = strings.TrimSuffix(name, ".checkpoint.json")
+		default:
+			continue
 		}
-	} else {
-		for _, file := range files {
-			if !strings.HasSuffix(file.Name(), ".cursor.json") {
-				continue
-			}
-			path := filepath.Join(dir, file.Name())
-			data, err := os.ReadFile(path)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			var cursor pushSourceCursor
-			if json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 || cursor.Offset < 0 {
-				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				b.recordDropLocked("corrupt_sdk_cursor", 1)
-				continue
-			}
-			if cursor.Epoch != cfg.Epoch {
-				if err := os.Remove(path); err != nil {
-					return err
-				}
-				b.recordDropLocked("stale_epoch", 1)
-			}
+		if _, seen := seenCursorIDs[runID]; seen {
+			continue
+		}
+		seenCursorIDs[runID] = struct{}{}
+		cursor, found, err := loadFenceCursorState(dir, runID)
+		if err != nil {
+			return err
+		}
+		if !found || (cfg.State == keiruntime.TranscriptCaptureEnabled && cursor.Epoch == cfg.Epoch) {
+			continue
+		}
+		if cursor.Epoch != cfg.Epoch {
+			b.recordDropLocked("stale_epoch", 1)
+		}
+		cursor.Epoch, cursor.Offset = cfg.Epoch, 0
+		cursor.ReplayDigests = nil
+		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+		cursor.Closed, cursor.IdleClosed = false, false
+		if err := writePushCursorFiles(dir, runID, cursor); err != nil {
+			return err
 		}
 	}
 	if dirHandle, err := os.Open(dir); err == nil {

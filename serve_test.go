@@ -25,6 +25,45 @@ import (
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
+type cancelingTranscriptHeartbeatClient struct {
+	cancel func()
+	state  keiruntime.TranscriptCaptureState
+}
+
+func (c cancelingTranscriptHeartbeatClient) Heartbeat(context.Context, string, keiruntime.HeartbeatReport) (*keiruntime.HeartbeatResponse, error) {
+	c.cancel()
+	return &keiruntime.HeartbeatResponse{Features: &keiruntime.HeartbeatFeatureBundle{TranscriptCapture: &keiruntime.TranscriptCaptureFeature{State: c.state, CaptureEpoch: 1}}}, nil
+}
+
+func TestServeHeartbeatNilBacklogFailsClosedWithoutPanic(t *testing.T) {
+	for _, state := range []keiruntime.TranscriptCaptureState{keiruntime.TranscriptCaptureDisabled, keiruntime.TranscriptCapturePurging} {
+		t.Run(string(state), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+			loop := serveHeartbeat(Config{RuntimeHeartbeatInterval: time.Millisecond}, cancelingTranscriptHeartbeatClient{cancel: cancel, state: state}, func() *keiruntime.Identity { return nil }, nil, nil, serveTranscriptCapture{Coordinator: coordinator, Backlog: (*transcriptupload.DurableBacklog)(nil)})
+			if err := loop(ctx); err != nil {
+				t.Fatalf("heartbeat with unavailable backlog panicked/failed: %v", err)
+			}
+			if got := coordinator.Snapshot().State; got != keiruntime.TranscriptCaptureUnknown {
+				t.Fatalf("failed %s fence left capture state %q, want unknown", state, got)
+			}
+		})
+	}
+}
+
+func TestNilPushSourceUsesRetryableUnavailableRoute(t *testing.T) {
+	local := keiruntime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	setServeTranscriptPushSource(local, (*transcriptupload.PushSource)(nil), true)
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body := `{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","records":[{"trace":{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"}}]}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body)))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "30" {
+		t.Fatalf("nil push source status=%d retry-after=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+}
+
 func TestServeTranscriptPushIsUnavailableWhenCanonicalRegistryIsCorrupt(t *testing.T) {
 	stateDir := t.TempDir()
 	registryPath := filepath.Join(stateDir, "transcripts", "canonical-sessions.json")

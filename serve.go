@@ -123,6 +123,13 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		pushSource.SetCaptureCoordinator(transcriptCapture)
 	}
 	setServeTranscriptPushSource(local, pushSource, canonicalSessions != nil)
+	if canonicalSessions != nil && transcriptBacklog != nil {
+		canonicalSessions.SetReferenceProvider(func() (keiruntime.CanonicalRegistryReferences, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return transcriptBacklog.CanonicalReferences(ctx)
+		})
+	}
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
 	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)
@@ -300,7 +307,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // a rejected or revoked installation is fatal and stops the daemon.
 type serveTranscriptCapture struct {
 	Coordinator *keiruntime.TranscriptCaptureCoordinator
-	Backlog     keiruntime.TranscriptCaptureBacklog
+	Backlog     *transcriptupload.DurableBacklog
 	Registry    *keiruntime.CanonicalSessionRegistry
 }
 
@@ -314,7 +321,7 @@ func (unavailableTranscriptPushSource) PushTranscriptSession(context.Context, st
 	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
 }
 
-func setServeTranscriptPushSource(local *keiruntime.LocalPDP, source keiruntime.TranscriptPushSource, canonicalReady bool) {
+func setServeTranscriptPushSource(local *keiruntime.LocalPDP, source *transcriptupload.PushSource, canonicalReady bool) {
 	if local == nil {
 		return
 	}
@@ -343,7 +350,11 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 		}
 		var loop *keiruntime.HeartbeatLoop
 		if len(capture) > 0 {
-			loop = newRuntimeHeartbeatLoopWithCapture(cfg, client, interval, capture[0].Coordinator, capture[0].Backlog)
+			var backlog keiruntime.TranscriptCaptureBacklog
+			if capture[0].Backlog != nil {
+				backlog = capture[0].Backlog
+			}
+			loop = newRuntimeHeartbeatLoopWithCapture(cfg, client, interval, capture[0].Coordinator, backlog)
 		} else {
 			loop = newRuntimeHeartbeatLoop(cfg, client, interval)
 		}

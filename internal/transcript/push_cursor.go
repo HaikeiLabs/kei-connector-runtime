@@ -27,25 +27,183 @@ const pushReplayIndexWindow = 2000
 // pushSourceCursor is the durable C8b cursor for one SDK source. Offset points
 // at the first record not covered by a non-tail chunk; tail uploads never move
 // it, so later tails are rebuilt from the same deterministic boundary.
+type pushSourceCheckpoint struct {
+	Epoch                  uint64    `json:"epoch"`
+	Offset                 int64     `json:"offset"`
+	LastAcceptedRecordSeq  uint64    `json:"last_accepted_record_seq"`
+	LastSealedRecordSeq    uint64    `json:"last_sealed_record_seq"`
+	NextChunkSeq           uint64    `json:"next_chunk_seq"`
+	LastTailRecordSeq      uint64    `json:"last_tail_record_seq"`
+	LastTailUploadAt       time.Time `json:"last_tail_upload_at,omitempty"`
+	LastRecordAt           time.Time `json:"last_record_at,omitempty"`
+	CanonicalWaitStartedAt time.Time `json:"canonical_wait_started_at,omitempty"`
+	CanonicalWaitAttempts  uint32    `json:"canonical_wait_attempts,omitempty"`
+	Closed                 bool      `json:"closed,omitempty"`
+	IdleClosed             bool      `json:"idle_closed,omitempty"`
+	CompactionPending      bool      `json:"compaction_pending,omitempty"`
+	CompactionTailSize     int64     `json:"compaction_tail_size,omitempty"`
+	CompactionTailHMAC     string    `json:"compaction_tail_hmac,omitempty"`
+}
+
 type pushSourceCursor struct {
-	Epoch                 uint64            `json:"epoch"`
-	Offset                int64             `json:"offset"`
-	LastAcceptedRecordSeq uint64            `json:"last_accepted_record_seq"`
-	LastSealedRecordSeq   uint64            `json:"last_sealed_record_seq"`
-	NextChunkSeq          uint64            `json:"next_chunk_seq"`
-	LastTailRecordSeq     uint64            `json:"last_tail_record_seq"`
-	LastTailUploadAt      time.Time         `json:"last_tail_upload_at,omitempty"`
-	LastRecordAt          time.Time         `json:"last_record_at,omitempty"`
-	Closed                bool              `json:"closed,omitempty"`
-	IdleClosed            bool              `json:"idle_closed,omitempty"`
-	ReplayDigests         map[uint64]string `json:"replay_digests,omitempty"`
-	CompactionPending     bool              `json:"compaction_pending,omitempty"`
-	CompactionTailSize    int64             `json:"compaction_tail_size,omitempty"`
-	CompactionTailHMAC    string            `json:"compaction_tail_hmac,omitempty"`
+	Epoch                  uint64            `json:"epoch"`
+	Offset                 int64             `json:"offset"`
+	LastAcceptedRecordSeq  uint64            `json:"last_accepted_record_seq"`
+	LastSealedRecordSeq    uint64            `json:"last_sealed_record_seq"`
+	NextChunkSeq           uint64            `json:"next_chunk_seq"`
+	LastTailRecordSeq      uint64            `json:"last_tail_record_seq"`
+	LastTailUploadAt       time.Time         `json:"last_tail_upload_at,omitempty"`
+	LastRecordAt           time.Time         `json:"last_record_at,omitempty"`
+	CanonicalWaitStartedAt time.Time         `json:"canonical_wait_started_at,omitempty"`
+	CanonicalWaitAttempts  uint32            `json:"canonical_wait_attempts,omitempty"`
+	Closed                 bool              `json:"closed,omitempty"`
+	IdleClosed             bool              `json:"idle_closed,omitempty"`
+	ReplayDigests          map[uint64]string `json:"replay_digests,omitempty"`
+	CompactionPending      bool              `json:"compaction_pending,omitempty"`
+	CompactionTailSize     int64             `json:"compaction_tail_size,omitempty"`
+	CompactionTailHMAC     string            `json:"compaction_tail_hmac,omitempty"`
 }
 
 func (s *PushSource) cursorPath(runID string) string {
 	return filepath.Join(s.backlog.dir, "sdk", runID+".cursor.json")
+}
+
+func (s *PushSource) checkpointPath(runID string) string {
+	return filepath.Join(s.backlog.dir, "sdk", runID+".checkpoint.json")
+}
+
+func checkpointFromCursor(cursor pushSourceCursor) pushSourceCheckpoint {
+	return pushSourceCheckpoint{
+		Epoch: cursor.Epoch, Offset: cursor.Offset,
+		LastAcceptedRecordSeq: cursor.LastAcceptedRecordSeq, LastSealedRecordSeq: cursor.LastSealedRecordSeq,
+		NextChunkSeq: cursor.NextChunkSeq, LastTailRecordSeq: cursor.LastTailRecordSeq,
+		LastTailUploadAt: cursor.LastTailUploadAt, LastRecordAt: cursor.LastRecordAt,
+		CanonicalWaitStartedAt: cursor.CanonicalWaitStartedAt, CanonicalWaitAttempts: cursor.CanonicalWaitAttempts,
+		Closed: cursor.Closed, IdleClosed: cursor.IdleClosed,
+		CompactionPending: cursor.CompactionPending, CompactionTailSize: cursor.CompactionTailSize,
+		CompactionTailHMAC: cursor.CompactionTailHMAC,
+	}
+}
+
+func cursorFromCheckpoint(checkpoint pushSourceCheckpoint) pushSourceCursor {
+	return pushSourceCursor{
+		Epoch: checkpoint.Epoch, Offset: checkpoint.Offset,
+		LastAcceptedRecordSeq: checkpoint.LastAcceptedRecordSeq, LastSealedRecordSeq: checkpoint.LastSealedRecordSeq,
+		NextChunkSeq: checkpoint.NextChunkSeq, LastTailRecordSeq: checkpoint.LastTailRecordSeq,
+		LastTailUploadAt: checkpoint.LastTailUploadAt, LastRecordAt: checkpoint.LastRecordAt,
+		CanonicalWaitStartedAt: checkpoint.CanonicalWaitStartedAt, CanonicalWaitAttempts: checkpoint.CanonicalWaitAttempts,
+		Closed: checkpoint.Closed, IdleClosed: checkpoint.IdleClosed,
+		CompactionPending: checkpoint.CompactionPending, CompactionTailSize: checkpoint.CompactionTailSize,
+		CompactionTailHMAC: checkpoint.CompactionTailHMAC,
+	}
+}
+
+func writePushJSONAtomic(path, dir string, data []byte) error {
+	file, err := os.CreateTemp(dir, ".cursor-*")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	if err := file.Chmod(0600); err != nil {
+		file.Close()
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func writePushCursorFiles(dir, runID string, cursor pushSourceCursor) error {
+	checkpointData, err := json.Marshal(checkpointFromCursor(cursor))
+	if err != nil {
+		return err
+	}
+	checkpointPath := filepath.Join(dir, runID+".checkpoint.json")
+	if err := writePushJSONAtomic(checkpointPath, dir, checkpointData); err != nil {
+		return err
+	}
+	cursorData, err := json.Marshal(cursor)
+	if err != nil {
+		return err
+	}
+	return writePushJSONAtomic(filepath.Join(dir, runID+".cursor.json"), dir, cursorData)
+}
+
+func loadFenceCursorState(dir, runID string) (pushSourceCursor, bool, error) {
+	cursorPath := filepath.Join(dir, runID+".cursor.json")
+	checkpointPath := filepath.Join(dir, runID+".checkpoint.json")
+	var cursor pushSourceCursor
+	cursorOK := false
+	if info, err := os.Lstat(cursorPath); err == nil {
+		if info.Mode().IsRegular() && info.Mode().Perm() == 0600 && info.Size() <= 1<<20 {
+			if data, err := os.ReadFile(cursorPath); err == nil && json.Unmarshal(data, &cursor) == nil && cursor.Epoch > 0 && cursor.Offset >= 0 && len(cursor.ReplayDigests) <= pushReplayIndexWindow && validReplayDigests(cursor.ReplayDigests) {
+				cursorOK = true
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return pushSourceCursor{}, false, err
+	}
+	info, err := os.Lstat(checkpointPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return cursor, cursorOK, nil
+	}
+	if err != nil {
+		return pushSourceCursor{}, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+		return pushSourceCursor{}, false, errors.New("SDK transcript checkpoint is invalid or exceeds its bound")
+	}
+	data, err := os.ReadFile(checkpointPath)
+	if err != nil {
+		return pushSourceCursor{}, false, err
+	}
+	var checkpoint pushSourceCheckpoint
+	if err := json.Unmarshal(data, &checkpoint); err != nil || checkpoint.Epoch == 0 || checkpoint.Offset < 0 || checkpoint.CompactionTailSize < 0 {
+		return pushSourceCursor{}, false, errors.New("SDK transcript checkpoint is corrupt")
+	}
+	if cursorOK {
+		replay := cursor.ReplayDigests
+		cursor = cursorFromCheckpoint(checkpoint)
+		cursor.ReplayDigests = replay
+		return cursor, true, nil
+	}
+	return cursorFromCheckpoint(checkpoint), true, nil
+}
+
+func (s *PushSource) loadPushCheckpoint(runID string) (pushSourceCheckpoint, bool, error) {
+	path := s.checkpointPath(runID)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return pushSourceCheckpoint{}, false, nil
+	}
+	if err != nil {
+		return pushSourceCheckpoint{}, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
+		return pushSourceCheckpoint{}, false, errors.New("SDK transcript checkpoint is invalid or exceeds its bound")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return pushSourceCheckpoint{}, false, err
+	}
+	var checkpoint pushSourceCheckpoint
+	if err := json.Unmarshal(data, &checkpoint); err != nil || checkpoint.Epoch == 0 || checkpoint.Offset < 0 || checkpoint.CompactionTailSize < 0 {
+		return pushSourceCheckpoint{}, false, errors.New("SDK transcript checkpoint is corrupt")
+	}
+	return checkpoint, true, nil
 }
 
 func openPushReplayKey(sdkDir string) ([]byte, error) {
@@ -127,6 +285,11 @@ func (s *PushSource) compactSourceLocked(runID string, cursor *pushSourceCursor)
 	defer b.mu.Unlock()
 	path := filepath.Join(b.dir, "sdk", runID+".jsonl")
 	if err := s.backfillReplayDigestsLocked(path, cursor, cursor.Offset); err != nil {
+		return err
+	}
+	// Persist the replay window before making compaction pending so checkpoint
+	// recovery can still verify retries if power fails between cursor writes.
+	if err := s.savePushCursor(runID, *cursor); err != nil {
 		return err
 	}
 	temp := path + ".compact.tmp"
@@ -331,12 +494,26 @@ func (s *PushSource) recoverPushCompactionLocked(runID string, cursor *pushSourc
 
 func (s *PushSource) loadPushCursor(runID string) (pushSourceCursor, error) {
 	path := s.cursorPath(runID)
+	checkpoint, hasCheckpoint, err := s.loadPushCheckpoint(runID)
+	if err != nil {
+		return pushSourceCursor{}, err
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := s.discardOrphanCompactionLocked(runID); err != nil {
+		if !hasCheckpoint {
+			if err := s.discardOrphanCompactionLocked(runID); err != nil {
+				return pushSourceCursor{}, err
+			}
+			return pushSourceCursor{}, nil
+		}
+		cursor := cursorFromCheckpoint(checkpoint)
+		if err := s.recoverPushCompactionLocked(runID, &cursor); err != nil {
 			return pushSourceCursor{}, err
 		}
-		return pushSourceCursor{}, nil
+		if err := s.savePushCursor(runID, cursor); err != nil {
+			return pushSourceCursor{}, err
+		}
+		return cursor, nil
 	}
 	if err != nil {
 		return pushSourceCursor{}, err
@@ -348,22 +525,31 @@ func (s *PushSource) loadPushCursor(runID string) (pushSourceCursor, error) {
 		data, err = os.ReadFile(path)
 	}
 	var cursor pushSourceCursor
-	if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 || cursor.Offset < 0 || len(cursor.ReplayDigests) > pushReplayIndexWindow || !validReplayDigests(cursor.ReplayDigests) || cursor.CompactionTailSize < 0 {
-		if err := s.discardOrphanCompactionLocked(runID); err != nil {
-			return pushSourceCursor{}, err
+	valid := err == nil && json.Unmarshal(data, &cursor) == nil && cursor.Epoch != 0 && cursor.Offset >= 0 && len(cursor.ReplayDigests) <= pushReplayIndexWindow && validReplayDigests(cursor.ReplayDigests) && cursor.CompactionTailSize >= 0
+	if !valid {
+		if !hasCheckpoint {
+			return pushSourceCursor{}, errors.New("SDK transcript cursor is corrupt and has no durable high-water checkpoint; preserving source")
 		}
-		path := s.cursorPath(runID)
 		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return pushSourceCursor{}, fmt.Errorf("remove corrupt SDK transcript cursor: %w", removeErr)
 		}
-		if err := syncDirectory(filepath.Dir(path)); err != nil {
-			return pushSourceCursor{}, fmt.Errorf("sync corrupt SDK transcript cursor removal: %w", err)
+		if syncErr := syncDirectory(filepath.Dir(path)); syncErr != nil {
+			return pushSourceCursor{}, fmt.Errorf("sync corrupt SDK transcript cursor removal: %w", syncErr)
 		}
 		s.backlog.RecordDrop("corrupt_sdk_cursor")
-		return pushSourceCursor{}, nil
+		cursor = cursorFromCheckpoint(checkpoint)
+	} else if hasCheckpoint {
+		replayDigests := cursor.ReplayDigests
+		cursor = cursorFromCheckpoint(checkpoint)
+		cursor.ReplayDigests = replayDigests
 	}
 	if err := s.recoverPushCompactionLocked(runID, &cursor); err != nil {
 		return pushSourceCursor{}, err
+	}
+	if !valid {
+		if err := s.savePushCursor(runID, cursor); err != nil {
+			return pushSourceCursor{}, err
+		}
 	}
 	return cursor, nil
 }
@@ -417,36 +603,7 @@ func validReplayDigests(digests map[uint64]string) bool {
 
 func (s *PushSource) savePushCursor(runID string, cursor pushSourceCursor) error {
 	trimPushReplayDigests(cursor.ReplayDigests)
-	data, err := json.Marshal(cursor)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(s.cursorPath(runID))
-	file, err := os.CreateTemp(dir, ".cursor-*")
-	if err != nil {
-		return err
-	}
-	tmp := file.Name()
-	defer os.Remove(tmp)
-	if err := file.Chmod(0600); err != nil {
-		file.Close()
-		return err
-	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.cursorPath(runID)); err != nil {
-		return err
-	}
-	return syncDirectory(dir)
+	return writePushCursorFiles(filepath.Join(s.backlog.dir, "sdk"), runID, cursor)
 }
 
 // readPushLine bounds allocations even if the spool was modified outside the
@@ -645,9 +802,23 @@ func (s *PushSource) syncSDKDir() error {
 }
 
 func (s *PushSource) deleteClosedSource(runID string) error {
-	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	cursor, err := s.loadPushCursor(runID)
+	if err != nil {
 		return err
+	}
+	if !cursor.Closed || (cursor.LastTailRecordSeq < cursor.LastAcceptedRecordSeq && cursor.LastSealedRecordSeq < cursor.LastAcceptedRecordSeq) {
+		return errors.New("cannot delete SDK transcript source before close and sealed coverage")
+	}
+	cursor.Offset = 0
+	cursor.ReplayDigests = nil
+	if err := s.savePushCursor(runID, cursor); err != nil {
+		return err
+	}
+	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+	for _, candidate := range []string{path, path + ".compact.tmp", path + ".compact.bak"} {
+		if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return s.syncSDKDir()
 }

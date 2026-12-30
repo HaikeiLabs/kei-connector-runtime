@@ -1,10 +1,12 @@
 package transcript
 
 import (
+	"bytes"
 	"context"
 	"crypto/hpke"
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -404,6 +406,98 @@ func TestShutdownFlushDeadlineKeepsBlockedChunk(t *testing.T) {
 	}
 	if n, _ := b.Bytes(); n == 0 {
 		t.Fatal("blocked upload was removed from durable backlog")
+	}
+}
+
+func TestBacklogCapProtectsNewSealedChunkAndReturnsError(t *testing.T) {
+	item := testUploadItem(t, 32)
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backlog := testBacklog(t, int64(len(encoded)+64))
+	if err := os.MkdirAll(filepath.Join(backlog.dir, "sdk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backlog.dir, "sdk", "active.jsonl"), bytes.Repeat([]byte("x"), 128), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := backlog.add(item); err == nil {
+		t.Fatal("over-cap insertion unexpectedly succeeded")
+	}
+	queued, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatalf("newly sealed chunk was evicted instead of protected: %v", err)
+	}
+	if queued.Metadata.ContentDigest != item.Metadata.ContentDigest {
+		t.Fatal("protected queue item is not the newly sealed chunk")
+	}
+}
+
+func TestCanonicalReferencesKeepSourceAndQueuedTranscriptIDs(t *testing.T) {
+	backlog := testBacklog(t, 4<<20)
+	sdkDir := filepath.Join(backlog.dir, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := Record{}
+	if err := json.Unmarshal(pushTestRecord(1, "pending source"), &record); err != nil {
+		t.Fatal(err)
+	}
+	record.Trace = json.RawMessage(`{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","parent_agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71","spawned_by_agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f72","linkage":"spawned"}`)
+	recordBytes, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceEntry, err := json.Marshal(pushSourceEntry{Epoch: 1, Record: recordBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdkDir, pushTestRun+".jsonl"), append(sourceEntry, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	queued := testUploadItem(t, 32)
+	if err := backlog.add(queued); err != nil {
+		t.Fatal(err)
+	}
+	references, err := backlog.CanonicalReferences(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := references.Sessions["0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"]; !ok {
+		t.Fatal("active SDK source session omitted from pruning references")
+	}
+	for _, runID := range []string{pushTestRun, "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71", "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f72"} {
+		if _, ok := references.Runs[runID]; !ok {
+			t.Fatalf("active SDK source run reference %s omitted from pruning references", runID)
+		}
+	}
+	if _, ok := references.Sessions[queued.Metadata.Trace.TraceSessionID.String()]; !ok {
+		t.Fatal("queued sealed session omitted from pruning references")
+	}
+	if _, ok := references.Runs[queued.Metadata.Trace.AgentRunID.String()]; !ok {
+		t.Fatal("queued sealed run omitted from pruning references")
+	}
+}
+
+func TestCanonicalReferencesFailsClosedOnCorruptSourceAndBacklog(t *testing.T) {
+	sourceBacklog := testBacklog(t, 4<<20)
+	if err := os.MkdirAll(filepath.Join(sourceBacklog.dir, "sdk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceBacklog.dir, "sdk", pushTestRun+".jsonl"), []byte("{broken}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sourceBacklog.CanonicalReferences(context.Background()); err == nil {
+		t.Fatal("corrupt SDK source unexpectedly allowed canonical registry pruning")
+	}
+
+	queueBacklog := testBacklog(t, 4<<20)
+	if err := os.WriteFile(filepath.Join(queueBacklog.dir, "00000000000000000001-corrupt.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queueBacklog.CanonicalReferences(context.Background()); err == nil {
+		t.Fatal("corrupt sealed backlog unexpectedly allowed canonical registry pruning")
 	}
 }
 

@@ -303,8 +303,8 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		if err == nil {
 			res.Upserted += n
 			res.Skipped += skipped
+			res.Canonical.add(canonical)
 			if skipped == 0 {
-				res.Canonical.add(canonical)
 				for _, item := range items {
 					if item.rec.Trace != nil && item.rec.Trace.Validate() == nil {
 						res.Accepted = append(res.Accepted, *item.rec.Trace)

@@ -1176,7 +1176,7 @@ func decisionSpoolLine(spanID, subject string) string {
 func TestDecisionFlushDoesNotAcknowledgeSubBatchWithUnattributedSkips(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"upserted":1,"skipped":1,"received":2}`))
+		_, _ = w.Write([]byte(`{"upserted":1,"skipped":1,"received":2,"canonical_sessions":[{"submitted":"` + coordSessionA + `","canonical":"` + coordSessionB + `"}],"canonical_runs":[{"submitted":"` + coordSessionA + `","canonical":"` + coordSessionB + `"}]}`))
 	}))
 	defer server.Close()
 	client := &abacFlushClient{baseURL: server.URL, path: "/flush", client: server.Client()}
@@ -1188,8 +1188,8 @@ func TestDecisionFlushDoesNotAcknowledgeSubBatchWithUnattributedSkips(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Skipped != 1 || len(result.Accepted) != 0 || len(result.Canonical.Sessions) != 0 || len(result.Canonical.Runs) != 0 {
-		t.Fatalf("ambiguous decision sub-batch result=%+v; no IDs should be acknowledged", result)
+	if result.Skipped != 1 || len(result.Accepted) != 0 || len(result.Canonical.Sessions) != 1 || len(result.Canonical.Runs) != 1 || result.Canonical.Sessions[0].Submitted != coordSessionA {
+		t.Fatalf("ambiguous decision sub-batch lost explicit aliases or acknowledged records: %+v", result)
 	}
 }
 
