@@ -405,7 +405,40 @@ func TestShutdownFlushDeadlineKeepsBlockedChunk(t *testing.T) {
 	}
 }
 
+func TestOldestQuarantinesCorruptBacklogItemAndContinues(t *testing.T) {
+	b := testBacklog(t, 4<<20)
+	if err := b.add(testUploadItem(t, 64)); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := filepath.Join(b.dir, "00000000000000000001-corrupt.json")
+	if err := os.WriteFile(corrupt, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(corrupt, old, old); err != nil {
+		t.Fatal(err)
+	}
+	item, path, err := b.Oldest()
+	if err != nil || item.Metadata.ChunkSeq != 1 || path == corrupt {
+		t.Fatalf("oldest item=%+v path=%q err=%v", item.Metadata, path, err)
+	}
+	if _, err := os.Stat(corrupt); !os.IsNotExist(err) {
+		t.Fatalf("corrupt item remains: %v", err)
+	}
+	if got := b.DropCounts()["corrupt_backlog_item"]; got != 1 {
+		t.Fatalf("corrupt backlog drop count=%d, want 1", got)
+	}
+}
+
 func TestMemoryFilesystemNamesAreRecognized(t *testing.T) {
+	for _, fsType := range []uint64{0x01021994, 0x858458f6} {
+		if !isLinuxMemoryFilesystemType(fsType) {
+			t.Errorf("Linux memory filesystem type %#x was not recognized", fsType)
+		}
+	}
+	if isLinuxMemoryFilesystemType(0xef53) {
+		t.Error("ext filesystem type was incorrectly recognized as memory-backed")
+	}
 	for _, name := range []string{"tmpfs", "ramfs", "memfs", "mds"} {
 		if !isMemoryFilesystemName(name) {
 			t.Errorf("%q was not recognized as memory-backed", name)

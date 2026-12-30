@@ -53,6 +53,8 @@ type HarnessAuditFlushResult struct {
 	Canonical CanonicalIDs
 	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
+	// Accepted contains trace IDs from records included in successful requests.
+	Accepted []traceref.TraceRef
 }
 
 // harnessAuditRecord is the HP harness audit event contract (2026-10-06): the
@@ -299,6 +301,11 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		if err == nil {
 			res.Upserted += n
 			res.Canonical.add(canonical)
+			for _, item := range items {
+				if item.rec.Trace != nil && item.rec.Trace.Validate() == nil {
+					res.Accepted = append(res.Accepted, *item.rec.Trace)
+				}
+			}
 		}
 		return err
 	}

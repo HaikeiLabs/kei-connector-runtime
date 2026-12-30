@@ -165,8 +165,12 @@ func (c *TranscriptCaptureCoordinator) ApplyConfig(ctx context.Context, cfg Tran
 func (c *TranscriptCaptureCoordinator) AdmitSession() (TranscriptCaptureAdmission, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.config.State != TranscriptCaptureEnabled {
+	switch c.config.State {
+	case TranscriptCaptureEnabled:
+	case TranscriptCaptureDisabled, TranscriptCapturePurging:
 		return TranscriptCaptureAdmission{}, ErrTranscriptCaptureDisabled
+	default:
+		return TranscriptCaptureAdmission{}, ErrTranscriptCaptureUnavailable
 	}
 	if c.SigningKeyAvailable != nil && !c.SigningKeyAvailable() {
 		c.signingKeyUnavailableDrops++
@@ -189,9 +193,13 @@ func (c *TranscriptCaptureCoordinator) Capture(ctx context.Context, admission Tr
 		return ErrTranscriptCaptureUnavailable
 	}
 	c.mu.Lock()
-	if c.config.State != TranscriptCaptureEnabled || admission.State != TranscriptCaptureEnabled {
+	if c.config.State == TranscriptCaptureDisabled || c.config.State == TranscriptCapturePurging {
 		c.mu.Unlock()
 		return ErrTranscriptCaptureDisabled
+	}
+	if c.config.State != TranscriptCaptureEnabled || admission.State != TranscriptCaptureEnabled {
+		c.mu.Unlock()
+		return ErrTranscriptCaptureUnavailable
 	}
 	if !c.config.ExpiresAt.After(c.now()) {
 		c.setUnknownLocked()

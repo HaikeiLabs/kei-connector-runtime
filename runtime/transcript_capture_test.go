@@ -49,8 +49,8 @@ func TestTranscriptCaptureFailsClosedUntilFreshEnabledConfig(t *testing.T) {
 	coordinator := NewTranscriptCaptureCoordinator(2)
 	spool := &transcriptCaptureTestSpool{}
 	redactor := transcriptCaptureTestRedactor(func(_ context.Context, in []byte) ([]byte, string, error) { return in, "test-redactor-v1", nil })
-	if err := coordinator.Capture(context.Background(), TranscriptCaptureAdmission{}, []byte(`{"raw":true}`), redactor, spool); !errors.Is(err, ErrTranscriptCaptureDisabled) {
-		t.Fatalf("capture without config = %v, want disabled", err)
+	if err := coordinator.Capture(context.Background(), TranscriptCaptureAdmission{}, []byte(`{"raw":true}`), redactor, spool); !errors.Is(err, ErrTranscriptCaptureUnavailable) {
+		t.Fatalf("capture without config = %v, want unavailable", err)
 	}
 
 	backlog := &transcriptCaptureTestBacklog{}

@@ -29,13 +29,28 @@ func isMemoryBackedFilesystem(path string) bool {
 			return true
 		}
 	}
-	if field := value.FieldByName("Type"); field.IsValid() && field.CanUint() {
-		switch field.Uint() {
-		case 0x01021994, 0x858458f6: // Linux TMPFS_MAGIC and RAMFS_MAGIC.
+	if field := value.FieldByName("Type"); field.IsValid() {
+		var fsType uint64
+		switch field.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			fsType = uint64(field.Int())
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			fsType = field.Uint()
+		}
+		if isLinuxMemoryFilesystemType(fsType) {
 			return true
 		}
 	}
 	return false
+}
+
+func isLinuxMemoryFilesystemType(fsType uint64) bool {
+	switch fsType {
+	case 0x01021994, 0x858458f6: // Linux TMPFS_MAGIC and RAMFS_MAGIC.
+		return true
+	default:
+		return false
+	}
 }
 
 func isMemoryFilesystemName(name string) bool {

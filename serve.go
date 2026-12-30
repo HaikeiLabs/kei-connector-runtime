@@ -111,18 +111,18 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	defer local.Close()
 	transcriptCapture := newTranscriptCaptureCoordinator(cfg)
-	transcriptBacklog, err := transcriptupload.NewDurableBacklog(filepath.Join(cfg.RuntimeStateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
-	if err != nil {
-		logFatal("transcript_backlog_unavailable", "error", err)
-		return 1
+	transcriptBacklog, transcriptErr := transcriptupload.NewDurableBacklog(filepath.Join(cfg.RuntimeStateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
+	var pushSource *transcriptupload.PushSource
+	if transcriptErr == nil {
+		pushSource, transcriptErr = transcriptupload.NewPushSource(transcriptBacklog)
 	}
-	pushSource, err := transcriptupload.NewPushSource(transcriptBacklog)
-	if err != nil {
-		logFatal("transcript_push_source_unavailable", "error", err)
-		return 1
+	if transcriptErr != nil {
+		slog.Warn("transcript capture unavailable; continuing runtime without the optional transcript spool", "error", transcriptErr)
+		transcriptBacklog = nil
+	} else {
+		pushSource.SetCaptureCoordinator(transcriptCapture)
+		local.SetTranscriptPushSource(pushSource)
 	}
-	pushSource.SetCaptureCoordinator(transcriptCapture)
-	local.SetTranscriptPushSource(pushSource)
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
 	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)
@@ -277,11 +277,11 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	if cfg.IsRuntime() {
 		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog}))
-		if canonicalSessions != nil {
+		if canonicalSessions != nil && pushSource != nil && transcriptBacklog != nil {
 			children.Go("transcript worker", func(ctx context.Context) error {
 				return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
 			})
-		} else {
+		} else if canonicalSessions == nil {
 			slog.Warn("transcript worker not started because canonical-session state is unavailable")
 		}
 	}

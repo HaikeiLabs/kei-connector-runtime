@@ -33,6 +33,37 @@ func enabledPushSource(t *testing.T, backlog *DurableBacklog, epoch uint64) *Pus
 	return source
 }
 
+func TestPushSourceCaptureSnapshotErrorsAreRetryableButDisabledIsPermanent(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownCoordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	source.SetCaptureCoordinator(unknownCoordinator)
+	assertPushError := func(err error, status int, code string, retryable bool) {
+		t.Helper()
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != status || pushErr.Code != code || pushErr.Retryable != retryable {
+			t.Fatalf("push error=%T %v, want %d %s retryable=%v", err, err, status, code, retryable)
+		}
+	}
+	record := pushTestRecord(1, "snapshot")
+	assertPushError(source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}), 503, "transcript_capture_unavailable", true)
+
+	disabledCoordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	if err := disabledCoordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureDisabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(disabledCoordinator)
+	assertPushError(source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}), 409, "transcript_capture_disabled", false)
+
+	assertPushError(classifyCaptureError(keiruntime.ErrTranscriptCaptureStale), 503, "transcript_capture_unavailable", true)
+}
+
 func TestPushSourceReplayAfterRestartAndBacklogCap(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "backlog")
 	backlog, err := NewDurableBacklog(dir, 4096, false, nil)
@@ -41,8 +72,8 @@ func TestPushSourceReplayAfterRestartAndBacklogCap(t *testing.T) {
 	}
 	source := enabledPushSource(t, backlog, 1)
 	records := []json.RawMessage{
-		json.RawMessage(`{"trace":{"trace_session_id":"session","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"one"}}`),
-		json.RawMessage(`{"trace":{"trace_session_id":"session","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":2,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"two"}}`),
+		json.RawMessage(`{"v":1,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","linkage":"none"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"one"}}`),
+		json.RawMessage(`{"v":1,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","linkage":"none"},"source_id":"sdk:` + pushTestRun + `","record_seq":2,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"two"}}`),
 	}
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, records); err != nil {
 		t.Fatal(err)
@@ -94,7 +125,7 @@ func TestPushSourceRedactsCredentialsBeforeDurableSpool(t *testing.T) {
 	}
 	source := enabledPushSource(t, backlog, 1)
 	secret := "eyJhbGciOiJIUzI1NiJ9.payload.signature"
-	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"` + secret + `"}}`)
+	record := json.RawMessage(`{"v":1,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","linkage":"none"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"` + secret + `"}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +146,33 @@ func TestPushSourceRedactsCredentialsBeforeDurableSpool(t *testing.T) {
 	}
 }
 
+func TestPushSourceEpochFenceQuarantinesCorruptCursorWithoutBlockingSource(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "kept")}); err != nil {
+		t.Fatal(err)
+	}
+	cursorPath := source.cursorPath(pushTestRun)
+	if err := os.WriteFile(cursorPath, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.loadPushCursor(pushTestRun); err != nil {
+		t.Fatalf("corrupt cursor blocked source replay: %v", err)
+	}
+	if _, err := os.Stat(cursorPath); !os.IsNotExist(err) {
+		t.Fatalf("corrupt cursor remains: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); err != nil {
+		t.Fatalf("source spool was removed with corrupt cursor: %v", err)
+	}
+	if got := backlog.DropCounts()["corrupt_sdk_cursor"]; got != 1 {
+		t.Fatalf("corrupt cursor drop count=%d, want 1", got)
+	}
+}
+
 func TestPushSourceEpochFenceDropsStaleAndDisabledSpoolEntries(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
 	if err != nil {
@@ -129,7 +187,7 @@ func TestPushSourceEpochFenceDropsStaleAndDisabledSpoolEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	source.SetCaptureCoordinator(coordinator)
-	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":"old epoch"}}`)
+	record := pushTestRecord(1, "old epoch")
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +239,26 @@ func TestEnabledEpochFenceSkipsUnchangedScanAndQuarantinesMalformedLine(t *testi
 	}
 }
 
+func TestPushSourceRejectsMalformedEnvelopeBeforeSpool(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	malformed := json.RawMessage(strings.Replace(string(pushTestRecord(1, "bad version")), `"v":1`, `"v":2`, 1))
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{malformed}); err == nil {
+		t.Fatal("unsupported envelope version was accepted")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != 400 || pushErr.Retryable {
+			t.Fatalf("malformed envelope error=%T %v, want permanent 400", err, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("malformed envelope created source spool: %v", err)
+	}
+}
+
 func TestPushSourceRejectsRuntimeTokenLeakBeforeSpool(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
 	if err != nil {
@@ -205,7 +283,7 @@ func TestPushSourceProcessingFailsClosedWithoutPipelineDependencies(t *testing.T
 		t.Fatal(err)
 	}
 	source := enabledPushSource(t, backlog, 1)
-	record := json.RawMessage(`{"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"test"}}`)
+	record := json.RawMessage(`{"v":1,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","linkage":"none"},"source_id":"sdk:` + pushTestRun + `","record_seq":1,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"test"}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +301,7 @@ func TestPushSourceChargesSpoolAgainstBacklogCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := enabledPushSource(t, backlog, 1)
-	encoded, _ := json.Marshal(string(make([]byte, 100)))
-	record := json.RawMessage(`{"trace":{"agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":` + string(encoded) + `}}`)
+	record := pushTestRecord(1, strings.Repeat("x", 100))
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err == nil {
 		t.Fatal("expected spool cap overflow")
 	} else {
@@ -288,8 +365,16 @@ func TestPushSourceRecordSeqRetryIsIdempotentAndTornTailIsQuarantined(t *testing
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{first}); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "different retry payload")}); err != nil {
-		t.Fatal(err)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{first}); err != nil {
+		t.Fatalf("identical retry failed: %v", err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "different retry payload")}); err == nil {
+		t.Fatal("reused record_seq with different content was accepted")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != 409 || pushErr.Code != "transcript_record_conflict" || pushErr.Retryable {
+			t.Fatalf("sequence conflict=%T %v, want permanent 409", err, err)
+		}
 	}
 	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
@@ -317,6 +402,42 @@ func TestPushSourceRecordSeqRetryIsIdempotentAndTornTailIsQuarantined(t *testing
 	}
 	if strings.Contains(string(entries[0].Record), "different retry payload") {
 		t.Fatal("duplicate record_seq replaced the original record")
+	}
+}
+
+func TestPushSourceIdleRetirementCleansSpoolAndAllowsRunResume(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "first")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(source.cursorPath(pushTestRun)); err != nil {
+		t.Fatal(err)
+	}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Now = func() time.Time { return time.Now().Add(pushSourceRetireIdleInterval + time.Second) }
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("idle-retired source spool remains: %v", err)
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || !cursor.Closed || !cursor.IdleClosed || cursor.LastAcceptedRecordSeq != 1 {
+		t.Fatalf("idle-retired cursor=%+v err=%v", cursor, err)
+	}
+	if _, _, err := backlog.Oldest(); err != nil {
+		t.Fatalf("idle-retired source did not leave its sealed tail: %v", err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "resumed")}); err != nil {
+		t.Fatalf("run did not resume after idle retirement: %v", err)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	if err != nil || len(entries) != 1 || !strings.Contains(string(entries[0].Record), "resumed") {
+		t.Fatalf("resumed source entries=%+v err=%v", entries, err)
 	}
 }
 

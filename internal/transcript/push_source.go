@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,10 @@ func pushRetryable(_ error) error {
 	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_spool_unavailable", Message: "transcript spool append failed", Retryable: true}
 }
 
+func pushCaptureUnavailable() error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture configuration is temporarily unavailable", Retryable: true}
+}
+
 func classifyCaptureError(err error) error {
 	var typed *keiruntime.TranscriptPushError
 	if errors.As(err, &typed) {
@@ -65,8 +70,8 @@ func classifyCaptureError(err error) error {
 	switch {
 	case errors.Is(err, keiruntime.ErrTranscriptCaptureDisabled):
 		return pushPermanent(http.StatusConflict, "transcript_capture_disabled", "transcript capture is not enabled")
-	case errors.Is(err, keiruntime.ErrTranscriptCaptureStale):
-		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+	case errors.Is(err, keiruntime.ErrTranscriptCaptureStale), errors.Is(err, keiruntime.ErrTranscriptCaptureUnavailable), errors.Is(err, keiruntime.ErrTranscriptCaptureLeaseLimit):
+		return pushCaptureUnavailable()
 	default:
 		return pushRetryable(err)
 	}
@@ -116,6 +121,39 @@ func (s *PushSource) AppendTranscriptCapture(ctx context.Context, captured []byt
 	return s.appendRedactedRecords(ctx, request.RunID, request.Records, request.Redactions, capture.Epoch, request.SessionClosed)
 }
 
+func validatePushRecord(raw json.RawMessage, runID string) (Record, error) {
+	var record Record
+	if len(raw) == 0 || len(raw) > keiruntime.MaxTranscriptSocketRequestBytes || !json.Valid(raw) {
+		return record, errors.New("transcript record is not bounded valid JSON")
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return Record{}, err
+	}
+	trace, err := recordTrace(record)
+	if err != nil || trace.AgentRunID != runID {
+		return Record{}, errors.New("transcript record run ID is invalid or mismatched")
+	}
+	var traceRef traceref.TraceRef
+	if err := json.Unmarshal(record.Trace, &traceRef); err != nil || traceRef.Validate() != nil {
+		return Record{}, errors.New("transcript record trace is invalid")
+	}
+	if record.V != 1 || record.RecordSeq == 0 || !json.Valid(record.Native) || record.HarnessKind == "" || record.Role == "" || record.Kind == "" {
+		return Record{}, errors.New("transcript record envelope is incomplete")
+	}
+	if record.SourceID != "" && record.SourceID != "sdk:"+runID {
+		return Record{}, errors.New("transcript record source ID is mismatched")
+	}
+	if record.ObservedAt != nil {
+		if _, err := time.Parse(time.RFC3339Nano, *record.ObservedAt); err != nil {
+			return Record{}, errors.New("transcript record observed_at is invalid")
+		}
+	}
+	if recordInputBound(record) > MaxRecordInputBytes {
+		return Record{}, errors.New("transcript record exceeds its envelope bound")
+	}
+	return record, nil
+}
+
 func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
 	if backlog == nil {
 		return nil, errors.New("transcript push source requires durable backlog")
@@ -142,16 +180,11 @@ func (s *PushSource) PushTranscriptSession(ctx context.Context, runID string, re
 	}
 	var lastSeq uint64
 	for _, record := range records {
-		var envelope struct {
-			Trace struct {
-				AgentRunID string `json:"agent_run_id"`
-			} `json:"trace"`
-			RecordSeq uint64 `json:"record_seq"`
-		}
-		if len(record) == 0 || len(record) > keiruntime.MaxTranscriptSocketRequestBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID || envelope.RecordSeq == 0 || envelope.RecordSeq <= lastSeq {
+		parsed, err := validatePushRecord(record, runID)
+		if err != nil || parsed.RecordSeq <= lastSeq {
 			return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "records must be valid, ordered, and belong to agent_run_id")
 		}
-		lastSeq = envelope.RecordSeq
+		lastSeq = parsed.RecordSeq
 	}
 	if len(records) == 0 {
 		admission, err := s.coordinator.AdmitSession()
@@ -192,13 +225,27 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
 	}
 	if cursor.Closed && len(records) > 0 {
+		hasNewRecords := false
 		for _, raw := range records {
 			var record struct {
 				RecordSeq uint64 `json:"record_seq"`
 			}
-			if json.Unmarshal(raw, &record) != nil || record.RecordSeq > cursor.LastAcceptedRecordSeq {
-				return pushPermanent(http.StatusConflict, "transcript_session_closed", "transcript session is already closed")
+			if json.Unmarshal(raw, &record) != nil {
+				return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "redacted transcript record is invalid or mismatched")
 			}
+			if record.RecordSeq > cursor.LastAcceptedRecordSeq {
+				hasNewRecords = true
+				if !cursor.IdleClosed {
+					return pushPermanent(http.StatusConflict, "transcript_session_closed", "transcript session is already closed")
+				}
+			}
+		}
+		if hasNewRecords {
+			cursor.Closed = false
+			cursor.IdleClosed = false
+			cursor.Offset = 0
+			cursor.LastTailRecordSeq = 0
+			cursor.LastTailUploadAt = time.Time{}
 		}
 	}
 	cursor.Epoch = epoch
@@ -216,16 +263,18 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 	var encoded strings.Builder
 	accepted := cursor.LastAcceptedRecordSeq
 	for i, record := range records {
-		var envelope struct {
-			Trace struct {
-				AgentRunID string `json:"agent_run_id"`
-			} `json:"trace"`
-			RecordSeq uint64 `json:"record_seq"`
-		}
-		if len(record) == 0 || len(record) > keiruntime.MaxTranscriptSocketRequestBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID || envelope.RecordSeq == 0 {
+		parsed, err := validatePushRecord(record, runID)
+		if err != nil {
 			return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "redacted transcript record is invalid or mismatched")
 		}
-		if envelope.RecordSeq <= accepted {
+		if parsed.RecordSeq <= accepted {
+			stored, found, err := findPushRecord(path, parsed.RecordSeq)
+			if err != nil {
+				return pushRetryable(err)
+			}
+			if found && !bytes.Equal(stored, record) {
+				return pushPermanent(http.StatusConflict, "transcript_record_conflict", "record_seq was reused with different transcript content")
+			}
 			continue
 		}
 		var counts map[string]int
@@ -238,7 +287,7 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		}
 		encoded.Write(entry)
 		encoded.WriteByte('\n')
-		accepted = envelope.RecordSeq
+		accepted = parsed.RecordSeq
 	}
 	b := s.backlog
 	b.mu.Lock()
@@ -284,6 +333,7 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 	}
 	if closed {
 		cursor.Closed = true
+		cursor.IdleClosed = false
 	}
 	if err := s.savePushCursor(runID, cursor); err != nil {
 		return pushRetryable(err)
@@ -304,7 +354,7 @@ func (s *PushSource) closeSourceLocked(runID string, epoch uint64) error {
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
 		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
 	}
-	cursor.Epoch, cursor.Closed = epoch, true
+	cursor.Epoch, cursor.Closed, cursor.IdleClosed = epoch, true, false
 	if err := s.savePushCursor(runID, cursor); err != nil {
 		return pushRetryable(err)
 	}

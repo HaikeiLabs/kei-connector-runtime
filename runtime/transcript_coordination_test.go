@@ -32,10 +32,10 @@ func TestCanonicalSessionRegistryRequiresAcknowledgementAndTracksAlias(t *testin
 	if ok, err := registry.IsCanonicalSession(context.Background(), coordSessionB); err != nil || !ok {
 		t.Fatalf("known catalog canonical session = %v, %v; want true", ok, err)
 	}
-	unacknowledged := "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50"
-	registry.ObserveFlush([]string{unacknowledged}, CanonicalIDs{})
-	if ok, err := registry.IsCanonicalSession(context.Background(), unacknowledged); err != nil || ok {
-		t.Fatalf("unreturned submitted session = %v, %v; want false", ok, err)
+	accepted := "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50"
+	registry.ObserveFlush([]string{accepted}, CanonicalIDs{})
+	if ok, err := registry.IsCanonicalSession(context.Background(), accepted); err != nil || !ok {
+		t.Fatalf("accepted session without alias pair = %v, %v; want true", ok, err)
 	}
 }
 
@@ -51,13 +51,27 @@ func TestCanonicalSessionGateDoesNotRequireRunAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestCanonicalRegistryTrimsOldestUUIDv7EntriesToBound(t *testing.T) {
+	ids := map[string]string{
+		coordSessionA:                          coordSessionA,
+		coordSessionB:                          coordSessionB,
+		"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50": "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50",
+	}
+	if removed := trimCanonicalIDs(ids, 2); removed != 1 {
+		t.Fatalf("removed=%d, want 1", removed)
+	}
+	if _, ok := ids[coordSessionA]; ok || len(ids) != 2 {
+		t.Fatalf("registry IDs after trim=%v, want oldest evicted", ids)
+	}
+}
+
 func TestCanonicalSessionRegistryPersistsCatalogAcknowledgements(t *testing.T) {
 	dir := t.TempDir()
 	registry, err := OpenCanonicalSessionRegistry(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionA}, CanonicalIDs{Sessions: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}, Runs: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}}); err != nil {
+	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionB}, CanonicalIDs{}); err != nil {
 		t.Fatal(err)
 	}
 	restarted, err := OpenCanonicalSessionRegistry(dir)
@@ -66,6 +80,10 @@ func TestCanonicalSessionRegistryPersistsCatalogAcknowledgements(t *testing.T) {
 	}
 	if ok, err := restarted.IsCanonicalSession(context.Background(), coordSessionA); err != nil || !ok {
 		t.Fatalf("persisted canonical session=%v err=%v", ok, err)
+	}
+	resolved, ready, err := restarted.ResolveCanonicalTrace(context.Background(), traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionA), AgentRunID: uuid.MustParse(coordSessionB), Linkage: traceref.LinkageNone})
+	if err != nil || !ready || resolved.AgentRunID.String() != coordSessionB {
+		t.Fatalf("persisted canonical run=%+v ready=%v err=%v", resolved, ready, err)
 	}
 }
 

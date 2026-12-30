@@ -122,6 +122,28 @@ func (c canonicalResultClient) Flush(context.Context, []DecisionEvent) (Decision
 	return c.result, nil
 }
 
+func TestCollectorRegistryAcknowledgesOnlyAcceptedDecisionIDs(t *testing.T) {
+	accepted := uuid.MustParse(coordSessionA)
+	rejected := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50")
+	registry := NewCanonicalSessionRegistry()
+	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
+	collector.CanonicalSessions = registry
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Accepted: []traceref.TraceRef{{TraceSessionID: accepted, AgentRunID: accepted, Linkage: traceref.LinkageNone}}}}
+	traces := []DecisionEvent{
+		{Trace: &traceref.TraceRef{TraceSessionID: accepted, AgentRunID: accepted, Linkage: traceref.LinkageNone}},
+		{Trace: &traceref.TraceRef{TraceSessionID: rejected, AgentRunID: rejected, Linkage: traceref.LinkageNone}},
+	}
+	if _, err := collector.flushBatch(context.Background(), parsedBatch{decisions: traces}, &skippedRecords{}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), accepted.String()); err != nil || !ok {
+		t.Fatalf("accepted normal ID canonical=%v err=%v", ok, err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), rejected.String()); err != nil || ok {
+		t.Fatalf("rejected ID canonical=%v err=%v; want unacknowledged", ok, err)
+	}
+}
+
 func TestCanonicalRegistryPersistenceFailureDoesNotFailCoreAuditFlush(t *testing.T) {
 	registry := NewCanonicalSessionRegistry()
 	registry.path = filepath.Join(t.TempDir(), "missing-parent", "canonical.json")
@@ -145,7 +167,7 @@ func TestCollectorHandsSuccessfulCanonicalFlushToTranscriptRegistry(t *testing.T
 	registry := NewCanonicalSessionRegistry()
 	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
 	collector.CanonicalSessions = registry
-	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Canonical: CanonicalIDs{
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Accepted: []traceref.TraceRef{{TraceSessionID: submittedSession, AgentRunID: submittedRun, Linkage: traceref.LinkageNone}}, Canonical: CanonicalIDs{
 		Sessions: []CanonicalID{{Submitted: submittedSession.String(), Canonical: canonicalSession.String()}},
 		Runs:     []CanonicalID{{Submitted: submittedRun.String(), Canonical: canonicalRun.String()}},
 	}}}

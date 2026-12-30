@@ -17,6 +17,9 @@ import (
 const (
 	pushSourceIdleInterval = time.Minute
 	pushSourceTailInterval = 10 * time.Minute
+	// Agentware may crash without its close request. After two tail intervals,
+	// retire the source; a later post can reopen it without reusing old bytes.
+	pushSourceRetireIdleInterval = 30 * time.Minute
 )
 
 type pushChunkRead struct {
@@ -48,12 +51,43 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			cursor.Epoch = settings.Epoch
 			err = s.savePushCursor(runID, cursor)
 		}
+		if err == nil && cursor.LastRecordAt.IsZero() {
+			path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+			if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+				cursor.LastRecordAt = info.ModTime().UTC()
+				err = s.savePushCursor(runID, cursor)
+			} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				err = statErr
+			}
+		}
 		s.mu.Unlock()
 		if err != nil {
 			return err
 		}
 		if cursor.Epoch != settings.Epoch {
 			return errors.New("SDK transcript source capture epoch is stale")
+		}
+		now := time.Now()
+		if pipeline.Now != nil {
+			now = pipeline.Now()
+		}
+		if !cursor.Closed && !cursor.LastRecordAt.IsZero() && now.Sub(cursor.LastRecordAt) >= pushSourceRetireIdleInterval {
+			if err := s.coordinatorCommit(settings.Epoch, func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				latest, err := s.loadPushCursor(runID)
+				if err != nil {
+					return err
+				}
+				if latest.Epoch != settings.Epoch || latest.Closed || !latest.LastRecordAt.Equal(cursor.LastRecordAt) {
+					return errors.New("SDK transcript source changed before idle retirement")
+				}
+				latest.Closed, latest.IdleClosed = true, true
+				return s.savePushCursor(runID, latest)
+			}); err != nil {
+				return err
+			}
+			cursor.Closed, cursor.IdleClosed = true, true
 		}
 		if cursor.LastTailRecordSeq != 0 && cursor.LastTailRecordSeq >= cursor.LastAcceptedRecordSeq {
 			if !cursor.Closed {
@@ -107,10 +141,6 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		}
 		chunk := read.Chunk
 		if chunk.Tail {
-			now := time.Now()
-			if pipeline.Now != nil {
-				now = pipeline.Now()
-			}
 			if read.More || now.Sub(cursor.LastRecordAt) < pushSourceIdleInterval || (!cursor.LastTailUploadAt.IsZero() && now.Sub(cursor.LastTailUploadAt) < pushSourceTailInterval) {
 				return nil
 			}
@@ -256,7 +286,7 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 			continue
 		}
 		var traceRef traceref.TraceRef
-		if err := json.Unmarshal(record.Trace, &traceRef); err != nil {
+		if err := json.Unmarshal(record.Trace, &traceRef); err != nil || record.RecordSeq == 0 || !json.Valid(record.Native) {
 			s.backlog.RecordDrop("malformed_source_record")
 			out.EndOffset += int64(lineBytes)
 			continue
@@ -285,6 +315,11 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 			return pushChunkRead{}, err
 		}
 		record.SourceID = "sdk:" + resolved.AgentRunID.String()
+		if recordInputBound(record) > MaxRecordInputBytes {
+			s.backlog.RecordDrop("malformed_source_record")
+			out.EndOffset += int64(lineBytes)
+			continue
+		}
 		record, err = redactRecord(record)
 		if err != nil {
 			s.backlog.RecordDrop("invalid_source_record")

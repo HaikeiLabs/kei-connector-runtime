@@ -26,6 +26,7 @@ type pushSourceCursor struct {
 	LastTailUploadAt      time.Time `json:"last_tail_upload_at,omitempty"`
 	LastRecordAt          time.Time `json:"last_record_at,omitempty"`
 	Closed                bool      `json:"closed,omitempty"`
+	IdleClosed            bool      `json:"idle_closed,omitempty"`
 }
 
 func (s *PushSource) cursorPath(runID string) string {
@@ -42,7 +43,15 @@ func (s *PushSource) loadPushCursor(runID string) (pushSourceCursor, error) {
 	}
 	var cursor pushSourceCursor
 	if err := json.Unmarshal(data, &cursor); err != nil || cursor.Epoch == 0 || cursor.Offset < 0 {
-		return pushSourceCursor{}, errors.New("invalid durable SDK transcript cursor")
+		path := s.cursorPath(runID)
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return pushSourceCursor{}, fmt.Errorf("remove corrupt SDK transcript cursor: %w", removeErr)
+		}
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return pushSourceCursor{}, fmt.Errorf("sync corrupt SDK transcript cursor removal: %w", err)
+		}
+		s.backlog.RecordDrop("corrupt_sdk_cursor")
+		return pushSourceCursor{}, nil
 	}
 	return cursor, nil
 }
@@ -171,6 +180,32 @@ func (s *PushSource) repairTornTailLocked(runID string) error {
 	}
 	s.backlog.RecordDrop("torn_source_record")
 	return nil
+}
+
+func findPushRecord(path string, sequence uint64) (json.RawMessage, bool, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64<<10), keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
+	for scanner.Scan() {
+		var entry pushSourceEntry
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
+			continue
+		}
+		var record struct {
+			RecordSeq uint64 `json:"record_seq"`
+		}
+		if json.Unmarshal(entry.Record, &record) == nil && record.RecordSeq == sequence {
+			return append(json.RawMessage(nil), entry.Record...), true, nil
+		}
+	}
+	return nil, false, scanner.Err()
 }
 
 func lastPushRecordSeq(path string) (uint64, error) {

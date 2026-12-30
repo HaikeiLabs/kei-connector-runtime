@@ -39,9 +39,11 @@ type DecisionFlushResult struct {
 	CatalogRejection string
 	// Unsent lists the records that are too large for a request.
 	Unsent []UnsentRecord
-	// Canonical lists the trace sessions and agent runs the catalog kept in
-	// place of the ones submitted (the first accepted IDs win).
+	// Canonical lists trace IDs that Catalog remapped. Accepted contains IDs
+	// from records that were actually included in successful requests; it
+	// excludes quarantined and unsent records.
 	Canonical CanonicalIDs
+	Accepted  []traceref.TraceRef
 }
 
 func (r *DecisionFlushResult) quarantine(reason string, n int) {
@@ -156,6 +158,11 @@ func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []D
 	if err == nil {
 		res.Upserted += n
 		res.Canonical.add(canonical)
+		for _, record := range records {
+			if record.Trace != nil && record.Trace.Validate() == nil {
+				res.Accepted = append(res.Accepted, *record.Trace)
+			}
+		}
 		return nil
 	}
 	var httpErr *decisionFlushHTTPError
@@ -1101,35 +1108,28 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 }
 
-func (c *Collector) observeCanonicalSessionsDecision(records []DecisionEvent, ids CanonicalIDs) error {
+func (c *Collector) observeCanonicalSessionsDecision(accepted []traceref.TraceRef, ids CanonicalIDs) error {
 	if c.CanonicalSessions == nil {
 		return nil
 	}
-	sessions := make([]string, 0, len(records))
-	runs := make([]string, 0, len(records))
-	for _, record := range records {
-		if record.Trace != nil {
-			sessions = append(sessions, record.Trace.TraceSessionID.String())
-			runs = append(runs, record.Trace.AgentRunID.String())
-		}
+	sessions := make([]string, 0, len(accepted))
+	runs := make([]string, 0, len(accepted))
+	for _, trace := range accepted {
+		sessions = append(sessions, trace.TraceSessionID.String())
+		runs = append(runs, trace.AgentRunID.String())
 	}
 	return c.CanonicalSessions.ObserveTraceFlush(sessions, runs, ids)
 }
 
-func (c *Collector) observeCanonicalSessionsRaw(records []json.RawMessage, ids CanonicalIDs) error {
+func (c *Collector) observeCanonicalSessionsRaw(accepted []traceref.TraceRef, ids CanonicalIDs) error {
 	if c.CanonicalSessions == nil {
 		return nil
 	}
-	sessions := make([]string, 0, len(records))
-	runs := make([]string, 0, len(records))
-	for _, raw := range records {
-		var record struct {
-			Trace *traceref.TraceRef `json:"trace"`
-		}
-		if json.Unmarshal(raw, &record) == nil && record.Trace != nil {
-			sessions = append(sessions, record.Trace.TraceSessionID.String())
-			runs = append(runs, record.Trace.AgentRunID.String())
-		}
+	sessions := make([]string, 0, len(accepted))
+	runs := make([]string, 0, len(accepted))
+	for _, trace := range accepted {
+		sessions = append(sessions, trace.TraceSessionID.String())
+		runs = append(runs, trace.AgentRunID.String())
 	}
 	return c.CanonicalSessions.ObserveTraceFlush(sessions, runs, ids)
 }
@@ -1165,7 +1165,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		}
 		skipped.addDecisionQuarantined(res.Quarantined)
 		skipped.unsent = append(skipped.unsent, res.Unsent...)
-		if err := c.observeCanonicalSessionsDecision(b.decisions, res.Canonical); err != nil {
+		if err := c.observeCanonicalSessionsDecision(res.Accepted, res.Canonical); err != nil {
 			c.logger.Warn("canonical transcript session state unavailable; audit records remain successful", "error", err)
 		}
 		c.trace.adoptSDK(res.Canonical)
@@ -1197,7 +1197,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
 		skipped.unsent = append(skipped.unsent, res.Unsent...)
-		if err := c.observeCanonicalSessionsRaw(b.harnessTool, res.Canonical); err != nil {
+		if err := c.observeCanonicalSessionsRaw(res.Accepted, res.Canonical); err != nil {
 			c.logger.Warn("canonical transcript session state unavailable; audit records remain successful", "error", err)
 		}
 		c.trace.adopt(res.Canonical)

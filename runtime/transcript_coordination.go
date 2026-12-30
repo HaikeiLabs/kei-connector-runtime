@@ -7,9 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+)
+
+const (
+	canonicalRegistryMaxIDs   = 50_000
+	canonicalRegistryMaxBytes = 16 << 20
 )
 
 // CanonicalSessionRegistry records sessions acknowledged by a successful
@@ -50,6 +56,9 @@ func OpenCanonicalSessionRegistry(stateDir string) (*CanonicalSessionRegistry, e
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
 		return nil, errors.New("canonical session registry must be a regular 0600 file")
 	}
+	if info.Size() > canonicalRegistryMaxBytes {
+		return nil, errors.New("canonical session registry exceeds its size limit")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -83,10 +92,30 @@ func OpenCanonicalSessionRegistry(stateDir string) (*CanonicalSessionRegistry, e
 	if state.Runs != nil {
 		r.runs = state.Runs
 	}
+	trimCanonicalIDs(r.sessions, canonicalRegistryMaxIDs)
+	trimCanonicalIDs(r.runs, canonicalRegistryMaxIDs)
 	return r, nil
 }
 
+func trimCanonicalIDs(ids map[string]string, limit int) int {
+	if limit < 0 || len(ids) <= limit {
+		return 0
+	}
+	keys := make([]string, 0, len(ids))
+	for key := range ids {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	remove := len(keys) - limit
+	for _, key := range keys[:remove] {
+		delete(ids, key)
+	}
+	return remove
+}
+
 func (r *CanonicalSessionRegistry) saveLocked() error {
+	trimCanonicalIDs(r.sessions, canonicalRegistryMaxIDs)
+	trimCanonicalIDs(r.runs, canonicalRegistryMaxIDs)
 	if r.path == "" {
 		return nil
 	}
@@ -96,6 +125,9 @@ func (r *CanonicalSessionRegistry) saveLocked() error {
 	}{r.sessions, r.runs})
 	if err != nil {
 		return err
+	}
+	if len(data) > canonicalRegistryMaxBytes {
+		return errors.New("canonical session registry exceeds its size limit")
 	}
 	dir := filepath.Dir(r.path)
 	f, err := os.CreateTemp(dir, ".canonical-sessions-*")
@@ -136,16 +168,29 @@ func (r *CanonicalSessionRegistry) ObserveFlush(submitted []string, ids Canonica
 	return r.ObserveTraceFlush(submitted, nil, ids)
 }
 
-// ObserveTraceFlush retains session and run IDs from a successful audit batch,
-// applying any first-wins aliases returned by the catalog.
+// ObserveTraceFlush retains IDs from a successfully acknowledged audit batch,
+// applying any first-wins aliases returned by the catalog. The submitted lists
+// contain only records accepted by that successful flush; IDs omitted from the
+// response are canonical as submitted.
 func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submittedRuns []string, ids CanonicalIDs) error {
 	if r == nil {
 		return errors.New("canonical transcript session registry unavailable")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// Submitted IDs are not evidence of Catalog acceptance. Only returned
-	// canonical pairs are retained, even when submitted equals canonical.
+	// A successful flush acknowledges each submitted ID. The response only
+	// includes pairs when Catalog remapped an ID, so ordinary accepted IDs must
+	// be retained as self-canonical here.
+	for _, id := range submittedSessions {
+		if _, err := traceref.ParseID(id); err == nil {
+			r.sessions[id] = id
+		}
+	}
+	for _, id := range submittedRuns {
+		if _, err := traceref.ParseID(id); err == nil {
+			r.runs[id] = id
+		}
+	}
 	for _, pair := range ids.Sessions {
 		if _, err := traceref.ParseID(pair.Submitted); err != nil {
 			continue

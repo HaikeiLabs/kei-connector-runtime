@@ -15,6 +15,16 @@ func (f transcriptPushFunc) AppendTranscriptRecords(ctx context.Context, run str
 	return f(ctx, run, records)
 }
 
+type transcriptSessionPushFunc func(context.Context, string, []json.RawMessage, bool) error
+
+func (f transcriptSessionPushFunc) AppendTranscriptRecords(ctx context.Context, run string, records []json.RawMessage) error {
+	return f(ctx, run, records, false)
+}
+
+func (f transcriptSessionPushFunc) PushTranscriptSession(ctx context.Context, run string, records []json.RawMessage, closed bool) error {
+	return f(ctx, run, records, closed)
+}
+
 func TestTranscriptSocketTypedPushErrorsExposeRetryDisposition(t *testing.T) {
 	local := NewLocalPDP(nil, nil)
 	defer local.Close()
@@ -39,6 +49,27 @@ func TestTranscriptSocketTypedPushErrorsExposeRetryDisposition(t *testing.T) {
 	retryable := request()
 	if retryable.Code != http.StatusServiceUnavailable || retryable.Header().Get("Retry-After") != "30" {
 		t.Fatalf("retryable response status=%d retry-after=%q body=%s", retryable.Code, retryable.Header().Get("Retry-After"), retryable.Body.String())
+	}
+}
+
+func TestTranscriptSocketAcceptsCloseOnlySessionRequest(t *testing.T) {
+	local := NewLocalPDP(nil, nil)
+	defer local.Close()
+	called := false
+	local.SetTranscriptPushSource(transcriptSessionPushFunc(func(_ context.Context, run string, records []json.RawMessage, closed bool) error {
+		called = true
+		if run != "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70" || len(records) != 0 || !closed {
+			t.Fatalf("close-only push run=%q records=%d closed=%v", run, len(records), closed)
+		}
+		return nil
+	}))
+	h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer runtime" })
+	r := httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(`{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","records":[],"session_closed":true}`))
+	r.Header.Set("Authorization", "Bearer runtime")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted || !called {
+		t.Fatalf("close-only response=%d called=%v body=%s", w.Code, called, w.Body.String())
 	}
 }
 

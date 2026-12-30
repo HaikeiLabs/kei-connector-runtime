@@ -415,16 +415,30 @@ func (b *DurableBacklog) Oldest() (UploadItem, string, error) {
 	if len(entries) == 0 {
 		return UploadItem{}, "", os.ErrNotExist
 	}
-	path := filepath.Join(b.dir, entries[0].name)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return UploadItem{}, "", err
+	for _, entry := range entries {
+		path := filepath.Join(b.dir, entry.name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return UploadItem{}, "", err
+		}
+		var item UploadItem
+		decodeErr := json.Unmarshal(data, &item)
+		if decodeErr == nil {
+			decodeErr = ValidateSealedUpload(item)
+		}
+		if decodeErr != nil {
+			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return UploadItem{}, "", fmt.Errorf("quarantine corrupt durable transcript backlog item: %w", removeErr)
+			}
+			if err := syncDirectory(b.dir); err != nil {
+				return UploadItem{}, "", fmt.Errorf("sync transcript backlog quarantine: %w", err)
+			}
+			b.recordDropLocked("corrupt_backlog_item", 1)
+			continue
+		}
+		return item, path, nil
 	}
-	var item UploadItem
-	if err := json.Unmarshal(data, &item); err != nil {
-		return UploadItem{}, "", fmt.Errorf("decode durable transcript backlog: %w", err)
-	}
-	return item, path, nil
+	return UploadItem{}, "", os.ErrNotExist
 }
 func (b *DurableBacklog) Remove(path string) error {
 	b.mu.Lock()
@@ -616,8 +630,12 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 				return err
 			}
 			var cursor pushSourceCursor
-			if json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 {
-				return errors.New("invalid SDK transcript cursor during epoch fence")
+			if json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 || cursor.Offset < 0 {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				b.recordDropLocked("corrupt_sdk_cursor", 1)
+				continue
 			}
 			if cursor.Epoch != cfg.Epoch {
 				if err := os.Remove(path); err != nil {
