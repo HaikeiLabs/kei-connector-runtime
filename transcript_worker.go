@@ -12,7 +12,89 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/seal"
 )
 
-const transcriptWorkerInterval = 30 * time.Second
+const (
+	transcriptWorkerInterval       = 30 * time.Second
+	transcriptWorkerDrainBudget    = 20 * time.Second
+	transcriptWorkerDrainRetry     = 100 * time.Millisecond
+	transcriptWorkerMaxDrainRounds = 16
+	transcriptWorkerMaxRunAttempts = 512
+)
+
+// drainTranscriptSources alternates bounded source processing and uploader
+// flushes until no work advances or the current worker-cycle budget is spent.
+func drainTranscriptSources(ctx context.Context, source *transcript.PushSource, backlog *transcript.DurableBacklog, process func(string) error, flush func() error) (bool, error) {
+	if source == nil || backlog == nil || process == nil || flush == nil {
+		return false, errors.New("transcript drain dependencies are incomplete")
+	}
+	deadline := time.Now().Add(transcriptWorkerDrainBudget)
+	attempts := 0
+	for round := 0; round < transcriptWorkerMaxDrainRounds && attempts < transcriptWorkerMaxRunAttempts; round++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if time.Now().After(deadline) {
+			return true, nil
+		}
+		runs, err := source.PendingRunIDs()
+		if err != nil {
+			return false, err
+		}
+		queued, overCap, err := backlog.SealedQueueState()
+		if err != nil {
+			return false, err
+		}
+		if len(runs) == 0 && queued == 0 {
+			return false, nil
+		}
+		if !(overCap && queued > 0) {
+			for _, runID := range runs {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				if time.Now().After(deadline) || attempts >= transcriptWorkerMaxRunAttempts {
+					break
+				}
+				attempts++
+				_ = process(runID)
+				queued, overCap, err = backlog.SealedQueueState()
+				if err != nil {
+					return false, err
+				}
+				if overCap && queued > 0 {
+					break // the single over-cap upload slot must drain before more sealing.
+				}
+			}
+		}
+		queuedBeforeFlush, _, err := backlog.SealedQueueState()
+		if err != nil {
+			return false, err
+		}
+		if err := flush(); err != nil {
+			return false, err
+		}
+		queuedAfterFlush, _, err := backlog.SealedQueueState()
+		if err != nil {
+			return false, err
+		}
+		afterRuns, err := source.PendingRunIDs()
+		if err != nil {
+			return false, err
+		}
+		progress := len(afterRuns) < len(runs) || queuedAfterFlush < queuedBeforeFlush
+		if !progress {
+			return false, nil
+		}
+		if round+1 >= transcriptWorkerMaxDrainRounds || attempts >= transcriptWorkerMaxRunAttempts || time.Now().After(deadline) {
+			return len(afterRuns) > 0 || queuedAfterFlush > 0, nil
+		}
+	}
+	runs, err := source.PendingRunIDs()
+	if err != nil {
+		return false, err
+	}
+	queued, _, err := backlog.SealedQueueState()
+	return len(runs) > 0 || queued > 0, err
+}
 
 // runTranscriptWorker is isolated from authorize. It only processes an SDK
 // source under a fresh enabled heartbeat snapshot, registered signer, complete
@@ -29,6 +111,8 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 	client := &http.Client{Timeout: 10 * time.Second}
 	for {
 		settings := transcript.SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
+		drained := false
+		retryDrainSoon := false
 		if settings.Known && settings.Enabled && source != nil {
 			material, fetchErr := transcript.FetchTranscriptKeyMaterial(ctx, cfg.RuntimeControlPlaneURL, cfg.RuntimeToken, client)
 			if fetchErr != nil {
@@ -38,35 +122,48 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 			} else if sealer, sealErr := NewTranscriptSealer(cfg.RuntimeStateDir, material.DigestKeyID, material.DigestKey); sealErr != nil {
 				slog.Warn("registered transcript signer unavailable; capture processing remains paused", "error", sealErr)
 			} else {
-				runs, listErr := source.PendingRunIDs()
-				if listErr != nil {
-					slog.Warn("transcript SDK spool scan failed", "error", listErr)
+				pipeline := transcript.PushPipeline{
+					Settings: func() transcript.EffectiveSettings {
+						return transcript.SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
+					},
+					Canonical:  canonical,
+					Sealer:     sealer,
+					Binding:    seal.Binding{InstallationID: current.ID, OrgID: current.OrgID, WorkspaceID: *current.WorkspaceID},
+					Recipients: material.Recipients,
 				}
-				for _, runID := range runs {
-					if err := ctx.Err(); err != nil {
+				drained = true
+				drainCtx, cancel := context.WithTimeout(ctx, transcriptWorkerDrainBudget)
+				more, drainErr := drainTranscriptSources(drainCtx, source, backlog,
+					func(runID string) error {
+						if err := source.ProcessPushSource(drainCtx, runID, pipeline); err != nil {
+							slog.Debug("SDK transcript source not ready for sealing", "error", err)
+							return err
+						}
 						return nil
+					},
+					func() error { return uploader.Flush(drainCtx) })
+				cancel()
+				if drainErr != nil {
+					drained = false
+					if !errors.Is(drainErr, context.Canceled) && !errors.Is(drainErr, context.DeadlineExceeded) {
+						slog.Warn("transcript drain pass failed; durable sources and backlog retained", "error", drainErr)
 					}
-					pipeline := transcript.PushPipeline{
-						Settings: func() transcript.EffectiveSettings {
-							return transcript.SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
-						},
-						Canonical:  canonical,
-						Sealer:     sealer,
-						Binding:    seal.Binding{InstallationID: current.ID, OrgID: current.OrgID, WorkspaceID: *current.WorkspaceID},
-						Recipients: material.Recipients,
-					}
-					if err := source.ProcessPushSource(ctx, runID, pipeline); err != nil {
-						// A noncanonical session is expected to wait for an audit:flush
-						// acknowledgement. No plaintext or key material is logged.
-						slog.Debug("SDK transcript source not ready for sealing", "error", err)
-					}
+				}
+				if more && ctx.Err() == nil {
+					retryDrainSoon = true
 				}
 			}
 		}
-		if err := uploader.Flush(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			slog.Warn("transcript upload pass failed; sealed backlog retained", "error", err)
+		if !drained {
+			if err := uploader.Flush(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				slog.Warn("transcript upload pass failed; sealed backlog retained", "error", err)
+			}
 		}
-		timer := time.NewTimer(transcriptWorkerInterval)
+		wait := transcriptWorkerInterval
+		if retryDrainSoon {
+			wait = transcriptWorkerDrainRetry
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

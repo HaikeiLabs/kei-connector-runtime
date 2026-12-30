@@ -737,6 +737,12 @@ func (b *DurableBacklog) purgeSDKSpoolLocked(ctx context.Context, cfg keiruntime
 				}
 			}
 			if noSource {
+				if len(cursor.ReplayDigests) > 0 {
+					cursor.ReplayDigests = nil
+					if err := writePushCursorFiles(dir, runID, cursor); err != nil {
+						cleanupErrs = append(cleanupErrs, fmt.Errorf("clear replay fingerprints from closed SDK barrier %s: %w", runID, err))
+					}
+				}
 				continue
 			}
 		}
@@ -1064,6 +1070,22 @@ func (b *DurableBacklog) Bytes() (int64, error) {
 	}
 	spoolBytes, err := b.sdkSpoolBytesLocked()
 	return n + spoolBytes, err
+}
+
+// SealedQueueState reports the number of uploadable items and whether their
+// combined durable footprint with SDK sources is over cap.
+func (b *DurableBacklog) SealedQueueState() (queued int, overCap bool, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entries, queueBytes, err := b.entriesLocked()
+	if err != nil {
+		return 0, false, err
+	}
+	spoolBytes, err := b.sdkSpoolBytesLocked()
+	if err != nil {
+		return 0, false, err
+	}
+	return len(entries), queueBytes+spoolBytes > b.capBytes, nil
 }
 
 // EffectiveSettings are refreshed solely by successful heartbeat snapshots.

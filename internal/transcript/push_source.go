@@ -287,6 +287,9 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		return pushRetryable(err)
 	}
 	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+	if cursor.Epoch != 0 && cursor.Epoch != epoch && cursor.Closed && !cursor.IdleClosed && len(records) > 0 {
+		return pushPermanent(http.StatusConflict, "transcript_session_closed", "transcript session is already closed")
+	}
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
 		_, statErr := os.Stat(path)
 		noSource := errors.Is(statErr, os.ErrNotExist)
@@ -464,6 +467,9 @@ func (s *PushSource) closeSourceLocked(runID string, epoch uint64) error {
 		return pushRetryable(err)
 	}
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
+		if cursor.Closed && !cursor.IdleClosed {
+			return pushPermanent(http.StatusConflict, "transcript_session_closed", "transcript session is already closed")
+		}
 		path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
 		_, statErr := os.Stat(path)
 		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
@@ -512,7 +518,13 @@ func (s *PushSource) PendingRunIDs() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var runs []string
+	type pendingRun struct {
+		id       string
+		priority int
+	}
+	var pending []pendingRun
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, file := range files {
 		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
 			continue
@@ -522,9 +534,22 @@ func (s *PushSource) PendingRunIDs() ([]string, error) {
 		if err != nil || id.String() != name {
 			return nil, errors.New("invalid SDK transcript spool filename")
 		}
-		runs = append(runs, name)
+		priority := 1 // active/open tails follow close and retirement work.
+		if cursor, err := s.loadPushCursor(name); err == nil && (cursor.Closed || cursor.IdleRetiring) {
+			priority = 0
+		}
+		pending = append(pending, pendingRun{id: name, priority: priority})
 	}
-	sort.Strings(runs)
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].priority != pending[j].priority {
+			return pending[i].priority < pending[j].priority
+		}
+		return pending[i].id < pending[j].id
+	})
+	runs := make([]string, len(pending))
+	for i := range pending {
+		runs[i] = pending[i].id
+	}
 	return runs, nil
 }
 

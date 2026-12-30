@@ -621,6 +621,45 @@ func TestPurgeSkipsWritesToNoSourceClosedReplayMarkers(t *testing.T) {
 	}
 }
 
+func TestPurgeClearsFingerprintsButKeepsClosedReplayBarrierAndErrorCode(t *testing.T) {
+	backlog := testBacklog(t, 4<<20)
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
+	cursor := pushSourceCursor{Epoch: 1, LastAcceptedRecordSeq: 7, LastSealedRecordSeq: 7, NextChunkSeq: 3, Closed: true, ReplayDigests: map[uint64]string{7: strings.Repeat("a", 64)}}
+	if err := writePushCursorFiles(filepath.Join(backlog.dir, "sdk"), pushTestRun, cursor); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 2, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err = source.loadPushCursor(pushTestRun)
+	if err != nil || cursor.Epoch != 1 || cursor.LastAcceptedRecordSeq != 7 || cursor.NextChunkSeq != 3 || !cursor.Closed || len(cursor.ReplayDigests) != 0 {
+		t.Fatalf("purge did not retain metadata-only replay barrier: cursor=%+v err=%v", cursor, err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 3, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	for name, call := range map[string]func() error{
+		"push": func() error {
+			return source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(8, "after explicit close")})
+		},
+		"close": func() error { return source.PushTranscriptSession(context.Background(), pushTestRun, nil, true) },
+	} {
+		err := call()
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Code != "transcript_session_closed" || pushErr.Status != http.StatusConflict {
+			t.Fatalf("%s after purge error=%T %v, want transcript_session_closed 409", name, err, err)
+		}
+	}
+}
+
 func TestDisabledFenceRemovesSourcesWithMissingOrCorruptCheckpointPerRun(t *testing.T) {
 	backlog := testBacklog(t, 4<<20)
 	sdkDir := filepath.Join(backlog.dir, "sdk")

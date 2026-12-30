@@ -348,6 +348,7 @@ func (s *PushSource) handleCanonicalPending(runID string, epoch uint64, now time
 			return errors.Join(err, closeErr)
 		}
 		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+		cursor.ReplayDigests = nil
 		cursor.CanonicalWaitStartedAt = time.Time{}
 		cursor.CanonicalWaitAttempts = 0
 		cursor.IdleRetiring = false

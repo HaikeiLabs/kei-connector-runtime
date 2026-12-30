@@ -793,8 +793,8 @@ func TestCanonicalTimeoutClearsSavedIdleRetirementAfterOneHundredHours(t *testin
 		t.Fatal(err)
 	}
 	cursor, err = source.loadPushCursor(pushTestRun)
-	if err != nil || cursor.IdleRetiring || !cursor.CanonicalWaitStartedAt.IsZero() {
-		t.Fatalf("canonical timeout retained retirement state: cursor=%+v err=%v", cursor, err)
+	if err != nil || cursor.IdleRetiring || !cursor.CanonicalWaitStartedAt.IsZero() || len(cursor.ReplayDigests) != 0 || cursor.LastAcceptedRecordSeq != 1 {
+		t.Fatalf("canonical timeout retained fingerprint/retirement state or lost high-water mark: cursor=%+v err=%v", cursor, err)
 	}
 	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canonical timeout kept a zero-byte source: %v", err)
