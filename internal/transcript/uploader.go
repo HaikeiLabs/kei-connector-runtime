@@ -393,7 +393,7 @@ func (b *DurableBacklog) sdkSpoolBytesLocked() (int64, error) {
 	}
 	var total int64
 	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+		if file.IsDir() || file.Name() == "replay-hmac.key" {
 			continue
 		}
 		info, err := file.Info()
@@ -479,8 +479,19 @@ func (b *DurableBacklog) DiscardStaleTranscriptCapture(ctx context.Context, cfg 
 				return readErr
 			}
 			var item UploadItem
-			if err := json.Unmarshal(data, &item); err != nil {
-				return fmt.Errorf("decode transcript backlog during epoch fence: %w", err)
+			decodeErr := json.Unmarshal(data, &item)
+			if decodeErr == nil {
+				decodeErr = ValidateSealedUpload(item)
+			}
+			if decodeErr != nil {
+				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return fmt.Errorf("quarantine corrupt transcript backlog during epoch fence: %w", removeErr)
+				}
+				if err := syncDirectory(b.dir); err != nil {
+					return fmt.Errorf("sync transcript backlog quarantine during epoch fence: %w", err)
+				}
+				b.recordDropLocked("corrupt_backlog_item", 1)
+				continue
 			}
 			remove = item.Metadata.CaptureEpoch != cfg.Epoch
 		}
@@ -519,10 +530,15 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		path := filepath.Join(dir, file.Name())
 		cursorPath := filepath.Join(dir, strings.TrimSuffix(file.Name(), ".jsonl")+".cursor.json")
 		if cfg.State != keiruntime.TranscriptCaptureEnabled {
-			if err := os.Remove(path); err != nil {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 			_ = os.Remove(cursorPath)
+			for _, suffix := range []string{".compact.tmp", ".compact.bak"} {
+				if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
 			b.recordDropLocked("disabled", 1)
 			continue
 		}

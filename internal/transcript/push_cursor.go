@@ -2,47 +2,356 @@ package transcript
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
+// pushReplayIndexWindow bounds keyed duplicate fingerprints retained after
+// compaction. Older compacted sequences are rejected as outside the window;
+// newer records in the same request are still durably accepted before 409.
+const pushReplayIndexWindow = 2000
+
 // pushSourceCursor is the durable C8b cursor for one SDK source. Offset points
 // at the first record not covered by a non-tail chunk; tail uploads never move
 // it, so later tails are rebuilt from the same deterministic boundary.
 type pushSourceCursor struct {
-	Epoch                 uint64    `json:"epoch"`
-	Offset                int64     `json:"offset"`
-	LastAcceptedRecordSeq uint64    `json:"last_accepted_record_seq"`
-	LastSealedRecordSeq   uint64    `json:"last_sealed_record_seq"`
-	NextChunkSeq          uint64    `json:"next_chunk_seq"`
-	LastTailRecordSeq     uint64    `json:"last_tail_record_seq"`
-	LastTailUploadAt      time.Time `json:"last_tail_upload_at,omitempty"`
-	LastRecordAt          time.Time `json:"last_record_at,omitempty"`
-	Closed                bool      `json:"closed,omitempty"`
-	IdleClosed            bool      `json:"idle_closed,omitempty"`
+	Epoch                 uint64            `json:"epoch"`
+	Offset                int64             `json:"offset"`
+	LastAcceptedRecordSeq uint64            `json:"last_accepted_record_seq"`
+	LastSealedRecordSeq   uint64            `json:"last_sealed_record_seq"`
+	NextChunkSeq          uint64            `json:"next_chunk_seq"`
+	LastTailRecordSeq     uint64            `json:"last_tail_record_seq"`
+	LastTailUploadAt      time.Time         `json:"last_tail_upload_at,omitempty"`
+	LastRecordAt          time.Time         `json:"last_record_at,omitempty"`
+	Closed                bool              `json:"closed,omitempty"`
+	IdleClosed            bool              `json:"idle_closed,omitempty"`
+	ReplayDigests         map[uint64]string `json:"replay_digests,omitempty"`
+	CompactionPending     bool              `json:"compaction_pending,omitempty"`
+	CompactionTailSize    int64             `json:"compaction_tail_size,omitempty"`
+	CompactionTailHMAC    string            `json:"compaction_tail_hmac,omitempty"`
 }
 
 func (s *PushSource) cursorPath(runID string) string {
 	return filepath.Join(s.backlog.dir, "sdk", runID+".cursor.json")
 }
 
+func openPushReplayKey(sdkDir string) ([]byte, error) {
+	path := filepath.Join(sdkDir, "replay-hmac.key")
+	read := func() ([]byte, error) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != sha256.Size {
+			return nil, errors.New("SDK replay HMAC key must be a regular 0600 32-byte file")
+		}
+		return os.ReadFile(path)
+	}
+	key, err := read()
+	if err == nil {
+		return key, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	key = make([]byte, sha256.Size)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return read()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := file.Write(key); err != nil {
+		file.Close()
+		_ = os.Remove(path)
+		return nil, err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		_ = os.Remove(path)
+		return nil, err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return nil, err
+	}
+	if err := syncDirectory(sdkDir); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func (s *PushSource) replayFingerprint(record []byte) string {
+	mac := hmac.New(sha256.New, s.replayKey)
+	_, _ = mac.Write(record)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func trimPushReplayDigests(digests map[uint64]string) {
+	if len(digests) <= pushReplayIndexWindow {
+		return
+	}
+	sequences := make([]uint64, 0, len(digests))
+	for sequence := range digests {
+		sequences = append(sequences, sequence)
+	}
+	sort.Slice(sequences, func(i, j int) bool { return sequences[i] < sequences[j] })
+	for _, sequence := range sequences[:len(sequences)-pushReplayIndexWindow] {
+		delete(digests, sequence)
+	}
+}
+
+func (s *PushSource) compactSourceLocked(runID string, cursor *pushSourceCursor) error {
+	if cursor.Offset <= 0 {
+		return nil
+	}
+	b := s.backlog
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	path := filepath.Join(b.dir, "sdk", runID+".jsonl")
+	if err := s.backfillReplayDigestsLocked(path, cursor, cursor.Offset); err != nil {
+		return err
+	}
+	temp := path + ".compact.tmp"
+	backup := path + ".compact.bak"
+	source, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	info, err := source.Stat()
+	if err != nil {
+		source.Close()
+		return err
+	}
+	if cursor.Offset > info.Size() {
+		source.Close()
+		return errors.New("SDK source cursor offset exceeds source size during compaction")
+	}
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		source.Close()
+		return err
+	}
+	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		source.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, io.NewSectionReader(source, cursor.Offset, info.Size()-cursor.Offset))
+	closeSourceErr := source.Close()
+	if copyErr == nil {
+		copyErr = out.Sync()
+	}
+	closeOutErr := out.Close()
+	if copyErr != nil || closeSourceErr != nil || closeOutErr != nil {
+		_ = os.Remove(temp)
+		return errors.Join(copyErr, closeSourceErr, closeOutErr)
+	}
+	tailSize, tailHMAC, err := s.pushFileHMAC(temp)
+	if err != nil {
+		_ = os.Remove(temp)
+		return err
+	}
+	cursor.CompactionPending = true
+	cursor.CompactionTailSize = tailSize
+	cursor.CompactionTailHMAC = tailHMAC
+	if err := s.savePushCursor(runID, *cursor); err != nil {
+		return err
+	}
+	if _, err := os.Stat(backup); err == nil {
+		return errors.New("SDK source compaction backup already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(path, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(temp, path); err != nil {
+		_ = os.Rename(backup, path)
+		return err
+	}
+	if err := syncDirectory(filepath.Dir(path)); err != nil {
+		return err
+	}
+	cursor.Offset = 0
+	cursor.CompactionPending = false
+	cursor.CompactionTailSize = 0
+	cursor.CompactionTailHMAC = ""
+	if err := s.savePushCursor(runID, *cursor); err != nil {
+		return err
+	}
+	if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
+func (s *PushSource) backfillReplayDigestsLocked(path string, cursor *pushSourceCursor, through int64) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if cursor.ReplayDigests == nil {
+		cursor.ReplayDigests = make(map[uint64]string)
+	}
+	reader := bufio.NewReaderSize(file, 64<<10)
+	var consumed int64
+	for consumed < through {
+		line, lineBytes, readErr := readPushLine(reader, keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
+		if len(line) == 0 || readErr != nil && readErr != io.EOF {
+			return errors.New("cannot backfill SDK replay fingerprints before compaction")
+		}
+		consumed += int64(lineBytes)
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			line = line[:len(line)-1]
+		}
+		var entry pushSourceEntry
+		if json.Unmarshal(line, &entry) != nil || !json.Valid(entry.Record) {
+			continue
+		}
+		var record struct {
+			RecordSeq uint64 `json:"record_seq"`
+		}
+		if json.Unmarshal(entry.Record, &record) == nil && record.RecordSeq > 0 {
+			cursor.ReplayDigests[record.RecordSeq] = s.replayFingerprint(entry.Record)
+			trimPushReplayDigests(cursor.ReplayDigests)
+		}
+	}
+	return nil
+}
+
+func (s *PushSource) pushFileHMAC(path string) (int64, string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return 0, "", errors.New("SDK compaction file must be regular with mode 0600")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	mac := hmac.New(sha256.New, s.replayKey)
+	if _, err := io.Copy(mac, file); err != nil {
+		return 0, "", err
+	}
+	return info.Size(), hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (s *PushSource) recoverPushCompactionLocked(runID string, cursor *pushSourceCursor) error {
+	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+	temp, backup := path+".compact.tmp", path+".compact.bak"
+	if !cursor.CompactionPending {
+		for _, orphan := range []string{temp, backup} {
+			if err := os.Remove(orphan); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	}
+	matches := func(candidate string) (bool, error) {
+		size, digest, err := s.pushFileHMAC(candidate)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return size == cursor.CompactionTailSize && digest == cursor.CompactionTailHMAC, nil
+	}
+	currentMatches, err := matches(path)
+	if err != nil {
+		return err
+	}
+	if !currentMatches {
+		tempMatches, err := matches(temp)
+		if err != nil {
+			return err
+		}
+		if !tempMatches {
+			return errors.New("SDK source compaction journal has no verified tail")
+		}
+		if _, err := os.Stat(backup); errors.Is(err, os.ErrNotExist) {
+			if _, sourceErr := os.Stat(path); sourceErr == nil {
+				if err := os.Rename(path, backup); err != nil {
+					return err
+				}
+			} else if !errors.Is(sourceErr, os.ErrNotExist) {
+				return sourceErr
+			}
+		} else if err != nil {
+			return err
+		} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(temp, path); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	cursor.Offset = 0
+	cursor.CompactionPending = false
+	cursor.CompactionTailSize = 0
+	cursor.CompactionTailHMAC = ""
+	if err := s.savePushCursor(runID, *cursor); err != nil {
+		return err
+	}
+	for _, leftover := range []string{temp, backup} {
+		if err := os.Remove(leftover); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
 func (s *PushSource) loadPushCursor(runID string) (pushSourceCursor, error) {
-	data, err := os.ReadFile(s.cursorPath(runID))
+	path := s.cursorPath(runID)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if err := s.discardOrphanCompactionLocked(runID); err != nil {
+			return pushSourceCursor{}, err
+		}
 		return pushSourceCursor{}, nil
 	}
 	if err != nil {
 		return pushSourceCursor{}, err
 	}
+	data := []byte(nil)
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 1<<20 {
+		err = errors.New("invalid SDK transcript cursor file")
+	} else {
+		data, err = os.ReadFile(path)
+	}
 	var cursor pushSourceCursor
-	if err := json.Unmarshal(data, &cursor); err != nil || cursor.Epoch == 0 || cursor.Offset < 0 {
+	if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 || cursor.Offset < 0 || len(cursor.ReplayDigests) > pushReplayIndexWindow || !validReplayDigests(cursor.ReplayDigests) || cursor.CompactionTailSize < 0 {
+		if err := s.discardOrphanCompactionLocked(runID); err != nil {
+			return pushSourceCursor{}, err
+		}
 		path := s.cursorPath(runID)
 		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return pushSourceCursor{}, fmt.Errorf("remove corrupt SDK transcript cursor: %w", removeErr)
@@ -53,7 +362,33 @@ func (s *PushSource) loadPushCursor(runID string) (pushSourceCursor, error) {
 		s.backlog.RecordDrop("corrupt_sdk_cursor")
 		return pushSourceCursor{}, nil
 	}
+	if err := s.recoverPushCompactionLocked(runID, &cursor); err != nil {
+		return pushSourceCursor{}, err
+	}
 	return cursor, nil
+}
+
+func (s *PushSource) discardOrphanCompactionLocked(runID string) error {
+	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+	backup, temp := path+".compact.bak", path+".compact.tmp"
+	if _, err := os.Stat(backup); err == nil {
+		return errors.New("SDK transcript cursor is missing or corrupt during source compaction; preserving source files")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, sourceErr := os.Stat(path); errors.Is(sourceErr, os.ErrNotExist) {
+		if _, tempErr := os.Stat(temp); tempErr == nil {
+			return errors.New("SDK transcript source missing during incomplete compaction; preserving temp file")
+		} else if !errors.Is(tempErr, os.ErrNotExist) {
+			return tempErr
+		}
+	} else if sourceErr != nil {
+		return sourceErr
+	}
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
 }
 
 func (s *PushSource) commitCursorIfCurrent(runID string, expected pushSourceCursor, update func(*pushSourceCursor) error) error {
@@ -70,7 +405,18 @@ func (s *PushSource) commitCursorIfCurrent(runID string, expected pushSourceCurs
 	return s.savePushCursor(runID, latest)
 }
 
+func validReplayDigests(digests map[uint64]string) bool {
+	for sequence, digest := range digests {
+		decoded, err := hex.DecodeString(digest)
+		if sequence == 0 || err != nil || len(decoded) != sha256.Size {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *PushSource) savePushCursor(runID string, cursor pushSourceCursor) error {
+	trimPushReplayDigests(cursor.ReplayDigests)
 	data, err := json.Marshal(cursor)
 	if err != nil {
 		return err

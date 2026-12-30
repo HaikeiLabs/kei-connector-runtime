@@ -28,6 +28,7 @@ import (
 type PushSource struct {
 	backlog     *DurableBacklog
 	coordinator *keiruntime.TranscriptCaptureCoordinator
+	replayKey   []byte
 	mu          sync.Mutex
 }
 
@@ -158,10 +159,54 @@ func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
 	if backlog == nil {
 		return nil, errors.New("transcript push source requires durable backlog")
 	}
-	if err := os.MkdirAll(filepath.Join(backlog.dir, "sdk"), 0700); err != nil {
+	sdkDir := filepath.Join(backlog.dir, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
 		return nil, err
 	}
-	return &PushSource{backlog: backlog}, nil
+	key, err := openPushReplayKey(sdkDir)
+	if err != nil {
+		return nil, err
+	}
+	source := &PushSource{backlog: backlog, replayKey: key}
+	if err := source.recoverSDKCursorJournals(); err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+func (s *PushSource) recoverSDKCursorJournals() error {
+	dir := filepath.Join(s.backlog.dir, "sdk")
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{})
+	for _, file := range files {
+		name := file.Name()
+		var runID string
+		switch {
+		case strings.HasSuffix(name, ".jsonl"):
+			runID = strings.TrimSuffix(name, ".jsonl")
+		case strings.HasSuffix(name, ".cursor.json"):
+			runID = strings.TrimSuffix(name, ".cursor.json")
+		default:
+			continue
+		}
+		if runID == "" {
+			continue
+		}
+		if _, exists := seen[runID]; exists {
+			continue
+		}
+		seen[runID] = struct{}{}
+		s.mu.Lock()
+		_, err := s.loadPushCursor(runID)
+		s.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("recover SDK transcript source journal: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *PushSource) AppendTranscriptRecords(ctx context.Context, runID string, records []json.RawMessage) error {
@@ -260,8 +305,12 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 	if lastSeq > cursor.LastAcceptedRecordSeq {
 		cursor.LastAcceptedRecordSeq = lastSeq
 	}
+	if cursor.ReplayDigests == nil {
+		cursor.ReplayDigests = make(map[uint64]string)
+	}
 	var encoded strings.Builder
 	accepted := cursor.LastAcceptedRecordSeq
+	sequenceConflict := false
 	for i, record := range records {
 		parsed, err := validatePushRecord(record, runID)
 		if err != nil {
@@ -272,8 +321,18 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 			if err != nil {
 				return pushRetryable(err)
 			}
-			if found && !bytes.Equal(stored, record) {
-				return pushPermanent(http.StatusConflict, "transcript_record_conflict", "record_seq was reused with different transcript content")
+			if found {
+				if !bytes.Equal(stored, record) {
+					sequenceConflict = true
+				}
+				continue
+			}
+			if expected, ok := cursor.ReplayDigests[parsed.RecordSeq]; ok {
+				if expected != s.replayFingerprint(record) {
+					sequenceConflict = true
+				}
+			} else {
+				sequenceConflict = true // outside the bounded durable replay window.
 			}
 			continue
 		}
@@ -288,11 +347,19 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		encoded.Write(entry)
 		encoded.WriteByte('\n')
 		accepted = parsed.RecordSeq
+		cursor.ReplayDigests[parsed.RecordSeq] = s.replayFingerprint(record)
+		trimPushReplayDigests(cursor.ReplayDigests)
 	}
 	b := s.backlog
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if encoded.Len() > 0 {
+		cursor.LastAcceptedRecordSeq = accepted
+		cursor.LastRecordAt = time.Now().UTC()
+		cursorBytes, err := json.Marshal(cursor)
+		if err != nil {
+			return pushRetryable(err)
+		}
 		_, total, err := b.entriesLocked()
 		if err != nil {
 			return pushRetryable(err)
@@ -301,7 +368,9 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		if err != nil {
 			return pushRetryable(err)
 		}
-		if total+spoolBytes+int64(encoded.Len()) > b.capBytes {
+		// savePushCursor atomically stages a second cursor file before rename;
+		// reserve its full size so that transient disk usage stays bounded too.
+		if total+spoolBytes+int64(encoded.Len())+int64(len(cursorBytes)) > b.capBytes {
 			return pushRetryable(errors.New("transcript backlog cap exceeded"))
 		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -328,8 +397,6 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		if err := file.Close(); err != nil {
 			return pushRetryable(err)
 		}
-		cursor.LastAcceptedRecordSeq = accepted
-		cursor.LastRecordAt = time.Now().UTC()
 	}
 	if closed {
 		cursor.Closed = true
@@ -340,6 +407,11 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 	}
 	if err := ctx.Err(); err != nil {
 		return pushRetryable(fmt.Errorf("transcript source durably appended: %w", err))
+	}
+	if sequenceConflict {
+		// The request has no per-record acknowledgement. Preserve valid newer
+		// records durably, then return a permanent conflict for the ambiguous batch.
+		return pushPermanent(http.StatusConflict, "transcript_record_conflict", "record_seq was reused or replayed outside the verification window")
 	}
 	return nil
 }

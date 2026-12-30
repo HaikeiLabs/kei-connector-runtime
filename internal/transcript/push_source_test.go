@@ -405,6 +405,170 @@ func TestPushSourceRecordSeqRetryIsIdempotentAndTornTailIsQuarantined(t *testing
 	}
 }
 
+func TestPushSourceCompactsSealedPrefixAndVerifiesReplayWindow(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 24<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	large := strings.Repeat("x", 950_000)
+	for seq := uint64(1); seq <= 5; seq++ {
+		if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(seq, large)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() >= before.Size() || after.Size() > int64(len(pushTestRecord(5, large))*2) {
+		t.Fatalf("source prefix was not compacted: before=%d after=%d", before.Size(), after.Size())
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || cursor.LastSealedRecordSeq != 4 || cursor.Offset != 0 || len(cursor.ReplayDigests) != 5 {
+		t.Fatalf("compacted cursor=%+v err=%v", cursor, err)
+	}
+	restarted, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.SetCaptureCoordinator(source.coordinator)
+	if err := restarted.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, large)}); err != nil {
+		t.Fatalf("same replay inside durable window failed: %v", err)
+	}
+	mixed := []json.RawMessage{pushTestRecord(1, "changed old replay"), pushTestRecord(6, "newer record")}
+	if err := restarted.AppendTranscriptRecords(context.Background(), pushTestRun, mixed); err == nil {
+		t.Fatal("changed compacted sequence did not conflict")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != 409 || pushErr.Code != "transcript_record_conflict" {
+			t.Fatalf("compacted sequence conflict=%T %v", err, err)
+		}
+	}
+	entries, err := restarted.ReadPushSourceEntries(pushTestRun)
+	if err != nil || len(entries) != 2 || !strings.Contains(string(entries[1].Record), "newer record") {
+		t.Fatalf("mixed replay/new batch lost newer record: entries=%d err=%v", len(entries), err)
+	}
+}
+
+func TestPushReplayIndexWindowRetainsNewestSequences(t *testing.T) {
+	digests := make(map[uint64]string, pushReplayIndexWindow+1)
+	for sequence := uint64(1); sequence <= pushReplayIndexWindow+1; sequence++ {
+		digests[sequence] = strings.Repeat("a", 64)
+	}
+	trimPushReplayDigests(digests)
+	if len(digests) != pushReplayIndexWindow {
+		t.Fatalf("replay index size=%d, want %d", len(digests), pushReplayIndexWindow)
+	}
+	if _, ok := digests[1]; ok {
+		t.Fatal("oldest sequence remained in bounded replay window")
+	}
+	if _, ok := digests[pushReplayIndexWindow+1]; !ok {
+		t.Fatal("newest sequence was evicted from bounded replay window")
+	}
+}
+
+func TestPushSourceRecoversInterruptedPrefixCompaction(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	temp, backup := path+".compact.tmp", path+".compact.bak"
+	if err := os.WriteFile(path, []byte("old sealed prefix and tail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(temp, []byte("verified unsealed tail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	size, digest, err := source.pushFileHMAC(temp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := pushSourceCursor{Epoch: 1, Offset: int64(len("old sealed prefix and tail")), CompactionPending: true, CompactionTailSize: size, CompactionTailHMAC: digest}
+	if err := source.savePushCursor(pushTestRun, cursor); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := source.loadPushCursor(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "verified unsealed tail" || recovered.CompactionPending || recovered.Offset != 0 {
+		t.Fatalf("recovered cursor=%+v source=%q err=%v", recovered, data, err)
+	}
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("compaction backup remains after recovery: %v", err)
+	}
+}
+
+func TestPushSourceAppendAndPrefixCompactionSerialize(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 24<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	large := strings.Repeat("y", 950_000)
+	for seq := uint64(1); seq <= 5; seq++ {
+		if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(seq, large)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	processErr := make(chan error, 1)
+	go func() { processErr <- source.ProcessPushSource(context.Background(), pushTestRun, pipeline) }()
+	for seq := uint64(6); seq <= 8; seq++ {
+		if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(seq, "concurrent append")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-processErr; err != nil {
+		t.Fatalf("concurrent processor failed: %v", err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatalf("post-append processing failed: %v", err)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found = map[uint64]bool{}
+	for _, entry := range entries {
+		var record Record
+		if err := json.Unmarshal(entry.Record, &record); err != nil {
+			t.Fatal(err)
+		}
+		found[record.RecordSeq] = true
+	}
+	for seq := uint64(5); seq <= 8; seq++ {
+		if !found[seq] {
+			t.Fatalf("concurrent append/compaction lost unsealed record %d (found %v)", seq, found)
+		}
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || cursor.LastSealedRecordSeq < 4 {
+		t.Fatalf("concurrent compaction cursor=%+v err=%v", cursor, err)
+	}
+}
+
 func TestPushSourceIdleRetirementCleansSpoolAndAllowsRunResume(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
 	if err != nil {

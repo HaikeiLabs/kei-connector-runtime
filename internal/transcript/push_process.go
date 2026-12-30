@@ -45,23 +45,27 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		if !settings.Known || !settings.Enabled || settings.Epoch == 0 {
 			return errors.New("transcript capture settings unavailable or disabled")
 		}
-		s.mu.Lock()
-		cursor, err := s.loadPushCursor(runID)
-		if err == nil && cursor.Epoch == 0 {
-			cursor.Epoch = settings.Epoch
-			err = s.savePushCursor(runID, cursor)
-		}
-		if err == nil && cursor.LastRecordAt.IsZero() {
-			path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
-			if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
-				cursor.LastRecordAt = info.ModTime().UTC()
+		var cursor pushSourceCursor
+		if err := s.coordinatorCommit(settings.Epoch, func() error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			var err error
+			cursor, err = s.loadPushCursor(runID)
+			if err == nil && cursor.Epoch == 0 {
+				cursor.Epoch = settings.Epoch
 				err = s.savePushCursor(runID, cursor)
-			} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-				err = statErr
 			}
-		}
-		s.mu.Unlock()
-		if err != nil {
+			if err == nil && cursor.LastRecordAt.IsZero() {
+				path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+				if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+					cursor.LastRecordAt = info.ModTime().UTC()
+					err = s.savePushCursor(runID, cursor)
+				} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+					err = statErr
+				}
+			}
+			return err
+		}); err != nil {
 			return err
 		}
 		if cursor.Epoch != settings.Epoch {
@@ -115,10 +119,18 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		}
 		if !read.HasChunk {
 			if read.EndOffset > cursor.Offset {
-				s.mu.Lock()
-				err = s.commitCursorIfCurrent(runID, cursor, func(latest *pushSourceCursor) error { latest.Offset = read.EndOffset; return nil })
-				s.mu.Unlock()
-				if err != nil {
+				if err := s.coordinatorCommit(settings.Epoch, func() error {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if err := s.commitCursorIfCurrent(runID, cursor, func(latest *pushSourceCursor) error { latest.Offset = read.EndOffset; return nil }); err != nil {
+						return err
+					}
+					latest, err := s.loadPushCursor(runID)
+					if err != nil {
+						return err
+					}
+					return s.compactSourceLocked(runID, &latest)
+				}); err != nil {
 					return err
 				}
 				continue
@@ -210,6 +222,9 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 			}
 			if latest.Closed && latest.LastAcceptedRecordSeq <= chunk.LastRecordSeq {
 				return s.deleteClosedSource(runID)
+			}
+			if !chunk.Tail {
+				return s.compactSourceLocked(runID, &latest)
 			}
 			return nil
 		}); err != nil {

@@ -11,8 +11,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -405,6 +407,24 @@ func TestShutdownFlushDeadlineKeepsBlockedChunk(t *testing.T) {
 	}
 }
 
+func TestEnabledEpochFenceQuarantinesCorruptSealedBacklogItem(t *testing.T) {
+	b := testBacklog(t, 4<<20)
+	path := filepath.Join(b.dir, "00000000000000000001-corrupt.json")
+	if err := os.WriteFile(path, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := b.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatalf("corrupt sealed item blocked enabled capture epoch: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt sealed item remains: %v", err)
+	}
+	if got := b.DropCounts()["corrupt_backlog_item"]; got != 1 {
+		t.Fatalf("corrupt item drop count=%d, want 1", got)
+	}
+}
+
 func TestOldestQuarantinesCorruptBacklogItemAndContinues(t *testing.T) {
 	b := testBacklog(t, 4<<20)
 	if err := b.add(testUploadItem(t, 64)); err != nil {
@@ -427,6 +447,26 @@ func TestOldestQuarantinesCorruptBacklogItemAndContinues(t *testing.T) {
 	}
 	if got := b.DropCounts()["corrupt_backlog_item"]; got != 1 {
 		t.Fatalf("corrupt backlog drop count=%d, want 1", got)
+	}
+}
+
+func TestMemoryBackedFilesystemDetectsRealLinuxTmpfs(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tmpfs integration check")
+	}
+	const path = "/dev/shm"
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("environment has no /dev/shm mount: %v", err)
+	}
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		t.Skipf("cannot inspect /dev/shm mount: %v", err)
+	}
+	if !isLinuxMemoryFilesystemType(uint64(stat.Type)) {
+		t.Skip("/dev/shm exists but is not backed by Linux tmpfs/ramfs")
+	}
+	if !isMemoryBackedFilesystem(path) {
+		t.Fatal("isMemoryBackedFilesystem did not detect confirmed /dev/shm tmpfs")
 	}
 }
 
