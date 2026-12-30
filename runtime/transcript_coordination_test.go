@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -136,6 +137,37 @@ func TestCanonicalRegistryPrunesOnlyUnreferencedIDsAtCapacity(t *testing.T) {
 	}
 	if _, ok := registry.runs[newRun]; !ok {
 		t.Fatalf("new acknowledged run was not admitted after pruning: runs=%d", len(registry.runs))
+	}
+}
+
+func TestCanonicalRegistryCountsFailClosedPruneReferenceScanFailures(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	newID := func() string {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.String()
+	}
+	for i := 0; i < canonicalRegistryMaxIDs; i++ {
+		id := newID()
+		registry.sessions[id] = id
+	}
+	registry.SetReferenceProvider(func() (CanonicalRegistryReferences, error) {
+		return CanonicalRegistryReferences{}, errors.New("source spool is malformed")
+	})
+	newSession := newID()
+	if err := registry.ObserveTraceFlush([]string{newSession}, nil, CanonicalIDs{}); err == nil {
+		t.Fatal("malformed reference scan did not fail closed")
+	}
+	if got := registry.PruneScanFailures(); got != 1 {
+		t.Fatalf("prune reference scan failure count=%d, want 1", got)
+	}
+	if len(registry.sessions) != canonicalRegistryMaxIDs {
+		t.Fatalf("failed scan changed registry size: %d", len(registry.sessions))
+	}
+	if _, ok := registry.sessions[newSession]; ok {
+		t.Fatal("failed scan admitted an unacknowledged new mapping")
 	}
 }
 

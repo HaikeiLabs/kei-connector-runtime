@@ -755,9 +755,8 @@ func TestCanonicalTimeoutDropsOnlySuffixAfterEarlierCanonicalRecord(t *testing.T
 	if err != nil || item.Metadata.FirstRecordSeq != 1 || item.Metadata.LastRecordSeq != 1 {
 		t.Fatalf("canonical prefix was lost when suffix timed out: metadata=%+v err=%v", item.Metadata, err)
 	}
-	entries, err := source.ReadPushSourceEntries(pushTestRun)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("canonical timeout retained pending suffix: entries=%d err=%v", len(entries), err)
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canonical timeout retained an empty source: %v", err)
 	}
 	if got := backlog.DropCounts()["canonical_session_timeout"]; got != 1 {
 		t.Fatalf("timeout drop count=%d, want one suffix record", got)
@@ -765,6 +764,51 @@ func TestCanonicalTimeoutDropsOnlySuffixAfterEarlierCanonicalRecord(t *testing.T
 	cursor, err := source.loadPushCursor(pushTestRun)
 	if err != nil || cursor.LastAcceptedRecordSeq != 2 || cursor.LastSealedRecordSeq != 1 || cursor.NextChunkSeq != 1 {
 		t.Fatalf("canonical timeout lost prefix/high-water barriers: cursor=%+v err=%v", cursor, err)
+	}
+}
+
+func TestCanonicalTimeoutClearsSavedIdleRetirementAfterOneHundredHours(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "pending before long timeout")}); err != nil {
+		t.Fatal(err)
+	}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Canonical = &mutableCanonicalTrace{}
+	clock := time.Now().UTC()
+	pipeline.Now = func() time.Time { return clock }
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor.IdleRetiring = true
+	cursor.CanonicalWaitStartedAt = clock.Add(-100 * time.Hour)
+	if err := source.savePushCursor(pushTestRun, cursor); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err = source.loadPushCursor(pushTestRun)
+	if err != nil || cursor.IdleRetiring || !cursor.CanonicalWaitStartedAt.IsZero() {
+		t.Fatalf("canonical timeout retained retirement state: cursor=%+v err=%v", cursor, err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canonical timeout kept a zero-byte source: %v", err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "later flow after timeout")}); err != nil {
+		t.Fatalf("empty run did not accept the next sequence after timeout: %v", err)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	var pending Record
+	if len(entries) == 1 {
+		_ = json.Unmarshal(entries[0].Record, &pending)
+	}
+	if err != nil || len(entries) != 1 || pending.RecordSeq != 2 {
+		t.Fatalf("post-timeout source entries=%+v err=%v", entries, err)
 	}
 }
 
@@ -793,8 +837,8 @@ func TestPushSourceBoundsWaitForNeverCanonicalSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
-	if info, err := os.Stat(path); err != nil || info.Size() != 0 {
-		t.Fatalf("canonical timeout did not retain an empty source barrier: info=%v err=%v", info, err)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canonical timeout did not remove the empty source: %v", err)
 	}
 	if got := backlog.DropCounts()["canonical_session_timeout"]; got != 1 {
 		t.Fatalf("timeout drop count=%d, want 1 record", got)
@@ -1229,6 +1273,150 @@ func TestPushSourceFullCapCommitAccountsReleasedPrefixAndDoesNotDuplicate(t *tes
 	}
 	if !foundRetained {
 		t.Fatal("full-cap source processing evicted another run's sealed chunk")
+	}
+}
+
+func TestNearCapManyClosedRunsDrainOneChunkPerPassWithoutDeadlock(t *testing.T) {
+	const capBytes = 8 << 20
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), capBytes, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	payload := strings.Repeat("x", 36<<10)
+	sdkDir := filepath.Join(backlog.dir, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var runs []string
+	var estimated int64
+	for i := 0; i < 400 && estimated < capBytes; i++ {
+		runUUID, err := uuid.NewV7()
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID := runUUID.String()
+		record := pushTestRecordFor(runID, 1, payload)
+		entryBytes, err := json.Marshal(pushSourceEntry{Epoch: 1, Record: record})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor := pushSourceCursor{Epoch: 1, LastAcceptedRecordSeq: 1, LastRecordAt: time.Now().Add(-time.Hour)}
+		cursorBytes, err := json.Marshal(cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointBytes, err := json.Marshal(checkpointFromCursor(cursor))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, runID+".jsonl"), append(entryBytes, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, runID+".cursor.json"), cursorBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, runID+".checkpoint.json"), checkpointBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, runID)
+		estimated += int64(len(entryBytes) + 1 + len(cursorBytes) + len(checkpointBytes))
+	}
+	if len(runs) < 200 {
+		t.Fatalf("near-cap setup created only %d runs", len(runs))
+	}
+	for _, runID := range runs {
+		path := filepath.Join(sdkDir, runID+".cursor.json")
+		var cursor pushSourceCursor
+		data, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(data, &cursor) != nil {
+			t.Fatalf("load open cursor for close simulation: %v", err)
+		}
+		cursor.Closed = true
+		cursorBytes, err := json.Marshal(cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointBytes, err := json.Marshal(checkpointFromCursor(cursor))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, cursorBytes, 0600); err != nil {
+			t.Fatalf("persist close cursor for %s: %v", runID, err)
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, runID+".checkpoint.json"), checkpointBytes, 0600); err != nil {
+			t.Fatalf("persist close checkpoint for %s: %v", runID, err)
+		}
+	}
+	backlog.mu.Lock()
+	spoolBytes, err := backlog.sdkSpoolBytesLocked()
+	backlog.mu.Unlock()
+	if err != nil || spoolBytes <= capBytes {
+		t.Fatalf("close-state writes did not reproduce over-cap spool: spool=%d cap=%d err=%v", spoolBytes, capBytes, err)
+	}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Canonical = canonicalFunc(func(context.Context, string) (bool, error) { return true, nil })
+	pipeline.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	var uploads int
+	uploader := Uploader{
+		Backlog: backlog,
+		Transport: uploadFunc(func(_ context.Context, items []UploadItem) (BatchResponse, error) {
+			uploads += len(items)
+			results := make([]BatchResult, len(items))
+			for i := range items {
+				results[i] = BatchResult{Index: i, Status: "created"}
+			}
+			return BatchResponse{Results: results}, nil
+		}),
+		Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
+		Audit:     auditFunc(func(context.Context) (bool, error) { return true, nil }),
+		Settings: func() EffectiveSettings {
+			return EffectiveSettings{Known: true, Enabled: true, Epoch: 1, BytesPerMinute: DefaultTranscriptBudget, BurstBytes: DefaultTranscriptBurst}
+		},
+	}
+	var processFailures []error
+	for pass := 0; pass < 40; pass++ {
+		pending, err := source.PendingRunIDs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) == 0 {
+			break
+		}
+		if pass == 0 && len(pending) < 2 {
+			t.Fatalf("first processing pass did not cover multiple source runs: %d", len(pending))
+		}
+		batch := pending
+		if len(batch) > 24 {
+			batch = batch[:24]
+		}
+		for _, runID := range batch {
+			if err := source.ProcessPushSource(context.Background(), runID, pipeline); err != nil {
+				processFailures = append(processFailures, err)
+			}
+		}
+		if pass == 0 {
+			backlog.mu.Lock()
+			queued, _, queueErr := backlog.entriesLocked()
+			backlog.mu.Unlock()
+			if queueErr != nil || len(queued) != 1 {
+				t.Fatalf("first over-cap processing batch queued %d chunks, err=%v; want one before its single flush", len(queued), queueErr)
+			}
+		}
+		if err := uploader.Flush(context.Background()); err != nil {
+			t.Fatalf("one uploader flush after pass %d: %v", pass, err)
+		}
+	}
+	pending, err := source.PendingRunIDs()
+	if err != nil || len(pending) != 0 {
+		var firstFailure error
+		if len(processFailures) > 0 {
+			firstFailure = processFailures[0]
+		}
+		t.Fatalf("over-cap source runs deadlocked after pass/flush cycles: pending=%d uploads=%d process_failures=%d first_failure=%v err=%v", len(pending), uploads, len(processFailures), firstFailure, err)
+	}
+	if uploads < len(runs) {
+		t.Fatalf("uploaded %d chunks for %d source runs", uploads, len(runs))
 	}
 }
 

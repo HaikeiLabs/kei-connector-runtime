@@ -350,8 +350,14 @@ func (s *PushSource) handleCanonicalPending(runID string, epoch uint64, now time
 		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
 		cursor.CanonicalWaitStartedAt = time.Time{}
 		cursor.CanonicalWaitAttempts = 0
+		cursor.IdleRetiring = false
 		if err := s.savePushCursor(runID, cursor); err != nil {
 			return err
+		}
+		if cursor.Offset == 0 {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		if err := s.syncSDKDir(); err != nil {
 			return err

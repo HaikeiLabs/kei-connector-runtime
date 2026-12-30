@@ -587,6 +587,40 @@ func TestEnabledFenceQuarantinesOnlyCorruptCheckpointRun(t *testing.T) {
 	}
 }
 
+func TestPurgeSkipsWritesToNoSourceClosedReplayMarkers(t *testing.T) {
+	backlog := testBacklog(t, 4<<20)
+	sdkDir := filepath.Join(backlog.dir, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cursor := pushSourceCursor{Epoch: 1, LastAcceptedRecordSeq: 7, LastSealedRecordSeq: 7, NextChunkSeq: 3, Closed: true}
+	if err := writePushCursorFiles(sdkDir, pushTestRun, cursor); err != nil {
+		t.Fatal(err)
+	}
+	beforeCursor, err := os.ReadFile(filepath.Join(sdkDir, pushTestRun+".cursor.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCheckpoint, err := os.ReadFile(filepath.Join(sdkDir, pushTestRun+".checkpoint.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	afterCursor, err := os.ReadFile(filepath.Join(sdkDir, pushTestRun+".cursor.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCheckpoint, err := os.ReadFile(filepath.Join(sdkDir, pushTestRun+".checkpoint.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeCursor, afterCursor) || !bytes.Equal(beforeCheckpoint, afterCheckpoint) {
+		t.Fatal("purge unnecessarily rewrote a no-source closed replay marker")
+	}
+}
+
 func TestDisabledFenceRemovesSourcesWithMissingOrCorruptCheckpointPerRun(t *testing.T) {
 	backlog := testBacklog(t, 4<<20)
 	sdkDir := filepath.Join(backlog.dir, "sdk")

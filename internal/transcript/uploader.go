@@ -32,6 +32,7 @@ const (
 	DefaultTranscriptBacklog    = 50 << 20
 	MemoryTranscriptBacklog     = 8 << 20
 	maxTranscriptChunkOvershoot = MaxChunkBytes + MaxChunkBytes/2 + (256 << 10)
+	sourceCommitStateReserve    = 256 << 10
 	DefaultTranscriptFlush      = 5 * time.Second
 	DefaultTranscriptScan       = 5 * time.Minute
 	MaxTranscriptRequestBytes   = 16 << 20
@@ -334,10 +335,10 @@ func (b *DurableBacklog) addInternal(item UploadItem, sourceReleaseBytes int64, 
 			}
 		}
 		currentTotal := total + spoolBytes
-		projected := currentTotal - sourceReleaseBytes + int64(len(encoded))
-		if projected > b.capBytes {
-			overshoot := projected - b.capBytes
-			if currentTotal > b.capBytes || currentTotal-sourceReleaseBytes > b.capBytes || overshoot > maxTranscriptChunkOvershoot {
+		projectedWithCommitReserve := currentTotal - sourceReleaseBytes + int64(len(encoded)) + sourceCommitStateReserve
+		if projectedWithCommitReserve > b.capBytes {
+			overshoot := projectedWithCommitReserve - b.capBytes
+			if len(entries) != 0 || overshoot > maxTranscriptChunkOvershoot {
 				return errors.New("sealed transcript chunk exceeds backlog cap after source release and one-chunk allowance")
 			}
 		}
@@ -723,6 +724,22 @@ func (b *DurableBacklog) purgeSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			break
 		}
 		cursor, found, cursorErr := loadFenceCursorState(dir, runID)
+		if cursorErr == nil && found && cursor.Closed {
+			noSource := true
+			for _, path := range []string{
+				filepath.Join(dir, runID+".jsonl"),
+				filepath.Join(dir, runID+".jsonl.compact.tmp"),
+				filepath.Join(dir, runID+".jsonl.compact.bak"),
+			} {
+				if _, err := os.Lstat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+					noSource = false
+					break
+				}
+			}
+			if noSource {
+				continue
+			}
+		}
 		if cursorErr != nil || !found {
 			cursor = pushSourceCursor{Epoch: cfg.Epoch, LastAcceptedRecordSeq: ^uint64(0), LastSealedRecordSeq: ^uint64(0), Closed: true}
 		} else {

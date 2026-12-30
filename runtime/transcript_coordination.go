@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -33,10 +34,22 @@ type CanonicalSessionRegistry struct {
 	persistErr         error
 	references         func() (CanonicalRegistryReferences, error)
 	lastPruneAttemptAt time.Time
+	pruneScanFailures  uint64
 }
 
 func NewCanonicalSessionRegistry() *CanonicalSessionRegistry {
 	return &CanonicalSessionRegistry{sessions: make(map[string]string), runs: make(map[string]string)}
+}
+
+// PruneScanFailures reports the process-local count of fail-closed reference
+// scan failures that prevented canonical registry pruning.
+func (r *CanonicalSessionRegistry) PruneScanFailures() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.pruneScanFailures
 }
 
 // OpenCanonicalSessionRegistry loads durable audit:flush acknowledgements from
@@ -292,6 +305,11 @@ func (r *CanonicalSessionRegistry) observeTraceFlush(submittedSessions, submitte
 	if capacityReached && shouldPrune {
 		references, err := provider()
 		if err != nil {
+			r.mu.Lock()
+			r.pruneScanFailures++
+			failures := r.pruneScanFailures
+			r.mu.Unlock()
+			slog.Warn("canonical registry prune reference scan failed; retaining all mappings", "failures", failures, "error", err)
 			return fmt.Errorf("prune canonical transcript registry: %w", err)
 		}
 		if err := r.PruneUnreferenced(references); err != nil {
