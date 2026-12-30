@@ -15,6 +15,7 @@ import (
 	"time"
 
 	connectorruntime "github.com/HaikeiLabs/kei-connector-runtime"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/harnessresync"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
@@ -255,16 +256,20 @@ func TestIdentityRequestsDuringFastBundleRetries(t *testing.T) {
 }
 
 // AfterSync works on the identity in use, so it runs after the new one is in
-// place, and a revocation is the last thing it hears.
+// place, and a revocation is the last thing it hears. The desktop config check
+// runs for a new bundle, but not after a revocation.
 func TestIdentityAfterTheFirstBundleComesBeforeAfterSync(t *testing.T) {
 	refused := refusal(t, 503, "")
 	for _, tc := range []struct {
 		name string
 		err  error // of the identity request after the bundle
 		want []string
+		// checks is how often the desktop config is checked.
+		checks int
 	}{
-		{"known", nil, []string{"identity", "failed", "identity", "synced"}},
-		{"revoked", errRevoked, []string{"identity", "failed", "revoked"}},
+		{"known", nil, []string{"identity", "failed", "identity", "synced"}, 1},
+		{"failed", errUnreachable, []string{"identity", "failed", "synced"}, 1},
+		{"revoked", errRevoked, []string{"identity", "failed", "revoked"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -282,6 +287,8 @@ func TestIdentityAfterTheFirstBundleComesBeforeAfterSync(t *testing.T) {
 					activateExample(t, dir, 42, 0)
 					return nil
 				})
+				desktop := countingRunner{checked: make(chan struct{}, 4)}
+				s.refresher.HarnessResync = harnessresync.New(desktop, func() bool { return true }, time.Hour, "")
 				s.refresher.OnIdentity = func(*keiruntime.Identity) { got = append(got, "identity") }
 				s.refresher.AfterSync = func(err error) {
 					switch {
@@ -296,6 +303,9 @@ func TestIdentityAfterTheFirstBundleComesBeforeAfterSync(t *testing.T) {
 				s.run(10 * time.Second)
 				if !slices.Equal(got, tc.want) {
 					t.Errorf("order %v, want %v", got, tc.want)
+				}
+				if checks := len(desktop.checked); checks != tc.checks {
+					t.Errorf("checked the desktop config %d times, want %d", checks, tc.checks)
 				}
 			})
 		})

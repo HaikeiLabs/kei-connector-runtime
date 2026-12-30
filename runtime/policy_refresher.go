@@ -186,7 +186,7 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 				// state indicates a failure (e.g. 409 on cold start).
 				r.failureLogTick = 0
 				r.lastFailureState = ""
-				if r.HarnessResync != nil {
+				if r.HarnessResync != nil && identity != nil {
 					r.HarnessResync.BundleRefreshed(bundleKey(store))
 				}
 			}
