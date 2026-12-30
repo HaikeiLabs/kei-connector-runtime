@@ -58,6 +58,10 @@ func pushRetryable(_ error) error {
 }
 
 func classifyCaptureError(err error) error {
+	var typed *keiruntime.TranscriptPushError
+	if errors.As(err, &typed) {
+		return typed
+	}
 	switch {
 	case errors.Is(err, keiruntime.ErrTranscriptCaptureDisabled):
 		return pushPermanent(http.StatusConflict, "transcript_capture_disabled", "transcript capture is not enabled")
@@ -71,7 +75,7 @@ func classifyCaptureError(err error) error {
 func (s *PushSource) RedactTranscript(_ context.Context, payload []byte) ([]byte, string, error) {
 	var request pushRequest
 	if err := json.Unmarshal(payload, &request); err != nil || request.RunID == "" || (len(request.Records) == 0 && !request.SessionClosed) {
-		return nil, "", errors.New("invalid SDK transcript push payload")
+		return nil, "", pushPermanent(http.StatusBadRequest, "invalid_transcript_request", "transcript push payload is invalid")
 	}
 	var out pushRequest
 	out.RunID = request.RunID
@@ -81,7 +85,7 @@ func (s *PushSource) RedactTranscript(_ context.Context, payload []byte) ([]byte
 	for _, record := range request.Records {
 		redacted := transcripts.RedactTranscript(record)
 		if redacted.RuntimeTokenLeak || !json.Valid(redacted.Content) {
-			return nil, "", errors.New("SDK transcript redaction failed closed")
+			return nil, "", pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "transcript record failed redaction validation")
 		}
 		out.Records = append(out.Records, redacted.Content)
 		out.Redactions = append(out.Redactions, redacted.Counts)
@@ -96,16 +100,16 @@ func (s *PushSource) RedactTranscript(_ context.Context, payload []byte) ([]byte
 func (s *PushSource) AppendTranscriptCapture(ctx context.Context, captured []byte) error {
 	var capture keiruntime.TranscriptCaptureRecord
 	if err := json.Unmarshal(captured, &capture); err != nil || capture.Schema != keiruntime.TranscriptCaptureRecordSchema || capture.Epoch == 0 || capture.RedactionVersion == "" || !json.Valid(capture.Payload) {
-		return errors.New("invalid epoch-fenced SDK transcript capture")
+		return pushPermanent(http.StatusBadRequest, "invalid_transcript_capture", "transcript capture record is invalid")
 	}
 	var request pushRequest
 	if err := json.Unmarshal(capture.Payload, &request); err != nil || (len(request.Records) == 0 && !request.SessionClosed) || len(request.Redactions) != len(request.Records) {
-		return errors.New("invalid redacted SDK transcript capture payload")
+		return pushPermanent(http.StatusBadRequest, "invalid_transcript_capture", "redacted transcript capture payload is invalid")
 	}
 	for _, counts := range request.Redactions {
 		for reason, count := range counts {
 			if reason == "" || count < 0 {
-				return errors.New("invalid SDK transcript redaction metadata")
+				return pushPermanent(http.StatusBadRequest, "invalid_transcript_capture", "transcript redaction metadata is invalid")
 			}
 		}
 	}

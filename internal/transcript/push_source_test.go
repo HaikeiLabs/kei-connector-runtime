@@ -227,6 +227,11 @@ func TestPushSourceChargesSpoolAgainstBacklogCap(t *testing.T) {
 	record := json.RawMessage(`{"trace":{"agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":` + string(encoded) + `}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err == nil {
 		t.Fatal("expected spool cap overflow")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != 503 || !pushErr.Retryable {
+			t.Fatalf("spool cap error=%T %v, want retryable 503", err, err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("overflow left spool file: %v", err)
@@ -391,6 +396,14 @@ func TestPushSourceDeletesClosedExactFullChunkAfterSealedCoverage(t *testing.T) 
 	}
 	if item.Metadata.RecordCount != MaxChunkRecords || item.Metadata.Tail {
 		t.Fatalf("full chunk metadata=%+v", item.Metadata)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2001, "after close")}); err == nil {
+		t.Fatal("closed session accepted a new record")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != 409 || pushErr.Retryable {
+			t.Fatalf("closed-session error=%T %v, want permanent 409", err, err)
+		}
 	}
 }
 

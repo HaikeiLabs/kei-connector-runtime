@@ -65,6 +65,37 @@ func (u *sealedOnlyUpload) BatchCreate(_ context.Context, items []transcript.Upl
 	return transcript.BatchResponse{Results: results}, nil
 }
 
+func TestTranscriptSocketRedactionLeakIsPermanent400(t *testing.T) {
+	backlogDir := filepath.Join(t.TempDir(), "backlog")
+	backlog, err := transcript.NewDurableBacklog(backlogDir, 1<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := transcript.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := runtime.NewTranscriptCaptureCoordinator(1)
+	if err := capture.ApplyConfig(context.Background(), runtime.TranscriptCaptureConfig{State: runtime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(capture)
+	local := runtime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	local.SetTranscriptPushSource(source)
+	h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body := `{"agent_run_id":"` + pipelineRunID + `","records":[{"v":1,"trace":{"trace_session_id":"` + pipelineSessionID + `","agent_run_id":"` + pipelineRunID + `","parent_agent_run_id":null,"linkage":"none"},"record_seq":1,"harness_kind":"codex","role":"agent","kind":"message","native":{"text":"KEI_RUNTIME_TOKEN=example-runtime-token-123"}}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("token leak response status=%d retry-after=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(backlogDir, "sdk", pipelineRunID+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("token-bearing source was spooled: %v", err)
+	}
+}
+
 func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t *testing.T) {
 	backlogDir := filepath.Join(t.TempDir(), "backlog")
 	backlog, err := transcript.NewDurableBacklog(backlogDir, 1<<20, false, nil)
