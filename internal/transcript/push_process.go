@@ -77,25 +77,21 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		if pipeline.Now != nil {
 			now = pipeline.Now()
 		}
-		if cursor.LastTailRecordSeq != 0 && cursor.LastTailRecordSeq >= cursor.LastAcceptedRecordSeq {
-			if !cursor.Closed && now.Sub(cursor.LastRecordAt) < pushSourceIdleRetireAfter {
-				return nil
-			}
-			if cursor.Closed {
-				return s.coordinatorCommit(settings.Epoch, func() error {
-					s.mu.Lock()
-					defer s.mu.Unlock()
-					latest, err := s.loadPushCursor(runID)
-					if err != nil {
-						return err
-					}
-					if latest.Epoch != settings.Epoch || latest.LastTailRecordSeq < latest.LastAcceptedRecordSeq {
-						return errors.New("SDK transcript cursor changed before closed-source cleanup")
-					}
-					return s.deleteClosedSource(runID)
-				})
-			}
+		if cursor.Closed && cursor.LastSealedRecordSeq >= cursor.LastAcceptedRecordSeq {
+			return s.coordinatorCommit(settings.Epoch, func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				latest, err := s.loadPushCursor(runID)
+				if err != nil {
+					return err
+				}
+				if latest.Epoch != settings.Epoch || !latest.Closed || latest.LastSealedRecordSeq < latest.LastAcceptedRecordSeq {
+					return errors.New("SDK transcript cursor changed before closed-source cleanup")
+				}
+				return s.deleteClosedSource(runID)
+			})
 		}
+
 		read, err := s.readPushChunk(ctx, runID, cursor, settings.Epoch, pipeline.Canonical, pipeline.Sealer.DigestKey, pipeline.Sealer.DigestKeyID)
 		if errors.Is(err, errPushCanonicalPending) {
 			return s.handleCanonicalPending(runID, settings.Epoch, now)
@@ -167,19 +163,45 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		idleRetirement := false
 		if chunk.Tail {
 			idleFor := now.Sub(cursor.LastRecordAt)
-			idleRetirement = idleFor >= pushSourceIdleRetireAfter
-			if read.More || (!cursor.Closed && idleFor < pushSourceTailIdleInterval) || (!cursor.Closed && !idleRetirement && !cursor.LastTailUploadAt.IsZero() && now.Sub(cursor.LastTailUploadAt) < pushSourceTailInterval) {
+			idleRetirement = !cursor.Closed && (cursor.IdleRetiring || idleFor >= pushSourceIdleRetireAfter)
+			if read.More || (!cursor.Closed && !idleRetirement && idleFor < pushSourceTailIdleInterval) || (!cursor.Closed && !idleRetirement && !cursor.LastTailUploadAt.IsZero() && now.Sub(cursor.LastTailUploadAt) < pushSourceTailInterval) {
 				return nil
 			}
 			if !cursor.Closed && !idleRetirement && cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
 				return nil
 			}
-			if idleRetirement {
-				chunk.Tail = false
+			if idleRetirement && !cursor.IdleRetiring {
+				if err := s.coordinatorCommit(settings.Epoch, func() error {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					latest, err := s.loadPushCursor(runID)
+					if err != nil {
+						return err
+					}
+					info, err := os.Stat(filepath.Join(s.backlog.dir, "sdk", runID+".jsonl"))
+					if err != nil {
+						return err
+					}
+					if latest.Epoch != settings.Epoch || latest.Offset != cursor.Offset || latest.LastAcceptedRecordSeq != cursor.LastAcceptedRecordSeq || info.Size() != read.EndOffset {
+						return errors.New("SDK source changed before idle retirement could be fenced")
+					}
+					latest.IdleRetiring = true
+					if err := s.savePushCursor(runID, latest); err != nil {
+						return err
+					}
+					cursor.IdleRetiring = true
+					return nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
+		finalizeTail := chunk.Tail && (cursor.Closed || idleRetirement)
+		if finalizeTail {
+			chunk.Tail = false
+		}
 		chunkSeq := cursor.NextChunkSeq
-		if idleRetirement && cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
+		if finalizeTail && cursor.LastTailRecordSeq >= chunk.LastRecordSeq {
 			chunkSeq++
 		}
 		binding := pipeline.Binding
@@ -454,6 +476,14 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 				return pushChunkRead{}, fmt.Errorf("canonical-session gate unavailable: %w", err)
 			}
 			if !ready {
+				if len(pending) > 0 {
+					out.Chunk, err = buildPushChunk(pending, false, digestKey, digestKeyID)
+					if err != nil {
+						return pushChunkRead{}, err
+					}
+					out.HasChunk, out.More = true, true
+					return out, nil
+				}
 				return pushChunkRead{}, errPushCanonicalPending
 			}
 		} else {
@@ -462,6 +492,14 @@ func (s *PushSource) readPushChunk(ctx context.Context, runID string, cursor pus
 				return pushChunkRead{}, fmt.Errorf("canonical-session gate unavailable: %w", gateErr)
 			}
 			if !ready {
+				if len(pending) > 0 {
+					out.Chunk, err = buildPushChunk(pending, false, digestKey, digestKeyID)
+					if err != nil {
+						return pushChunkRead{}, err
+					}
+					out.HasChunk, out.More = true, true
+					return out, nil
+				}
 				return pushChunkRead{}, errPushCanonicalPending
 			}
 		}

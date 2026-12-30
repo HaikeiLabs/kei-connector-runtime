@@ -40,6 +40,7 @@ type pushSourceCheckpoint struct {
 	CanonicalWaitAttempts  uint32    `json:"canonical_wait_attempts,omitempty"`
 	Closed                 bool      `json:"closed,omitempty"`
 	IdleClosed             bool      `json:"idle_closed,omitempty"`
+	IdleRetiring           bool      `json:"idle_retiring,omitempty"`
 	CompactionPending      bool      `json:"compaction_pending,omitempty"`
 	CompactionTailSize     int64     `json:"compaction_tail_size,omitempty"`
 	CompactionTailHMAC     string    `json:"compaction_tail_hmac,omitempty"`
@@ -58,6 +59,7 @@ type pushSourceCursor struct {
 	CanonicalWaitAttempts  uint32            `json:"canonical_wait_attempts,omitempty"`
 	Closed                 bool              `json:"closed,omitempty"`
 	IdleClosed             bool              `json:"idle_closed,omitempty"`
+	IdleRetiring           bool              `json:"idle_retiring,omitempty"`
 	ReplayDigests          map[uint64]string `json:"replay_digests,omitempty"`
 	CompactionPending      bool              `json:"compaction_pending,omitempty"`
 	CompactionTailSize     int64             `json:"compaction_tail_size,omitempty"`
@@ -73,13 +75,20 @@ func (s *PushSource) checkpointPath(runID string) string {
 }
 
 func checkpointFromCursor(cursor pushSourceCursor) pushSourceCheckpoint {
+	if cursor.Closed && cursor.Offset == 0 && len(cursor.ReplayDigests) == 0 && cursor.LastSealedRecordSeq >= cursor.LastAcceptedRecordSeq && !cursor.CompactionPending {
+		return pushSourceCheckpoint{
+			Epoch: cursor.Epoch, LastAcceptedRecordSeq: cursor.LastAcceptedRecordSeq,
+			LastSealedRecordSeq: cursor.LastSealedRecordSeq, NextChunkSeq: cursor.NextChunkSeq,
+			Closed: true, IdleClosed: cursor.IdleClosed,
+		}
+	}
 	return pushSourceCheckpoint{
 		Epoch: cursor.Epoch, Offset: cursor.Offset,
 		LastAcceptedRecordSeq: cursor.LastAcceptedRecordSeq, LastSealedRecordSeq: cursor.LastSealedRecordSeq,
 		NextChunkSeq: cursor.NextChunkSeq, LastTailRecordSeq: cursor.LastTailRecordSeq,
 		LastTailUploadAt: cursor.LastTailUploadAt, LastRecordAt: cursor.LastRecordAt,
 		CanonicalWaitStartedAt: cursor.CanonicalWaitStartedAt, CanonicalWaitAttempts: cursor.CanonicalWaitAttempts,
-		Closed: cursor.Closed, IdleClosed: cursor.IdleClosed,
+		Closed: cursor.Closed, IdleClosed: cursor.IdleClosed, IdleRetiring: cursor.IdleRetiring,
 		CompactionPending: cursor.CompactionPending, CompactionTailSize: cursor.CompactionTailSize,
 		CompactionTailHMAC: cursor.CompactionTailHMAC,
 	}
@@ -92,7 +101,7 @@ func cursorFromCheckpoint(checkpoint pushSourceCheckpoint) pushSourceCursor {
 		NextChunkSeq: checkpoint.NextChunkSeq, LastTailRecordSeq: checkpoint.LastTailRecordSeq,
 		LastTailUploadAt: checkpoint.LastTailUploadAt, LastRecordAt: checkpoint.LastRecordAt,
 		CanonicalWaitStartedAt: checkpoint.CanonicalWaitStartedAt, CanonicalWaitAttempts: checkpoint.CanonicalWaitAttempts,
-		Closed: checkpoint.Closed, IdleClosed: checkpoint.IdleClosed,
+		Closed: checkpoint.Closed, IdleClosed: checkpoint.IdleClosed, IdleRetiring: checkpoint.IdleRetiring,
 		CompactionPending: checkpoint.CompactionPending, CompactionTailSize: checkpoint.CompactionTailSize,
 		CompactionTailHMAC: checkpoint.CompactionTailHMAC,
 	}
@@ -816,6 +825,15 @@ func (s *PushSource) deleteClosedSource(runID string) error {
 	}
 	cursor.Offset = 0
 	cursor.ReplayDigests = nil
+	cursor.LastSealedRecordSeq = cursor.LastAcceptedRecordSeq
+	cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+	cursor.LastRecordAt = time.Time{}
+	cursor.CanonicalWaitStartedAt = time.Time{}
+	cursor.CanonicalWaitAttempts = 0
+	cursor.IdleRetiring = false
+	cursor.CompactionPending = false
+	cursor.CompactionTailSize = 0
+	cursor.CompactionTailHMAC = ""
 	if err := s.savePushCursor(runID, cursor); err != nil {
 		return err
 	}

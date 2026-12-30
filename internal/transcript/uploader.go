@@ -27,14 +27,15 @@ import (
 )
 
 const (
-	DefaultTranscriptBudget   = 2 << 20 // bytes per minute
-	DefaultTranscriptBurst    = 8 << 20
-	DefaultTranscriptBacklog  = 50 << 20
-	MemoryTranscriptBacklog   = 8 << 20
-	DefaultTranscriptFlush    = 5 * time.Second
-	DefaultTranscriptScan     = 5 * time.Minute
-	MaxTranscriptRequestBytes = 16 << 20
-	transcriptEndpoint        = "/api/v1/runtime/transcript-chunks:batchCreate"
+	DefaultTranscriptBudget     = 2 << 20 // bytes per minute
+	DefaultTranscriptBurst      = 8 << 20
+	DefaultTranscriptBacklog    = 50 << 20
+	MemoryTranscriptBacklog     = 8 << 20
+	maxTranscriptChunkOvershoot = MaxChunkBytes + MaxChunkBytes/2 + (256 << 10)
+	DefaultTranscriptFlush      = 5 * time.Second
+	DefaultTranscriptScan       = 5 * time.Minute
+	MaxTranscriptRequestBytes   = 16 << 20
+	transcriptEndpoint          = "/api/v1/runtime/transcript-chunks:batchCreate"
 )
 
 // UploadMetadata is the C6 batchCreate metadata part. Trace contains the
@@ -248,7 +249,10 @@ func (b *DurableBacklog) AddSealedChunk(chunk SealedChunk, metadata UploadMetada
 // AddSealedChunkWithSourceCommit reserves the space released by a non-tail
 // source prefix and holds the backlog lock until the caller commits that
 // prefix. This prevents an uploader from observing the chunk before its source
-// cursor has advanced, and prevents eviction of another run's sealed item.
+// cursor has advanced, and prevents eviction of another run's sealed item. A
+// finalized chunk may exceed the cap by one bounded item when its JSON upload
+// encoding is larger than the source bytes it releases; no second overshoot is
+// admitted before the uploader drains that item.
 func (b *DurableBacklog) AddSealedChunkWithSourceCommit(chunk SealedChunk, metadata UploadMetadata, sourceReleaseBytes int64, commit func() error) error {
 	if sourceReleaseBytes < 0 || commit == nil {
 		return errors.New("source release bytes and commit callback are required")
@@ -305,9 +309,9 @@ func (b *DurableBacklog) addInternal(item UploadItem, sourceReleaseBytes int64, 
 		replaceName = entry.name
 		break
 	}
-	if int64(len(encoded)) > b.capBytes {
+	if int64(len(encoded)) > b.capBytes && (sourceCommit == nil || int64(len(encoded)) > b.capBytes+maxTranscriptChunkOvershoot) {
 		b.recordDropLocked("backlog_overflow", 1)
-		return errors.New("sealed transcript chunk exceeds backlog cap")
+		return errors.New("sealed transcript chunk exceeds backlog cap and one-chunk allowance")
 	}
 	if sourceCommit != nil {
 		entries, total, err := b.entriesLocked()
@@ -329,8 +333,13 @@ func (b *DurableBacklog) addInternal(item UploadItem, sourceReleaseBytes int64, 
 				}
 			}
 		}
-		if total+int64(len(encoded))+spoolBytes-sourceReleaseBytes > b.capBytes {
-			return errors.New("sealed transcript chunk exceeds backlog cap after source release")
+		currentTotal := total + spoolBytes
+		projected := currentTotal - sourceReleaseBytes + int64(len(encoded))
+		if projected > b.capBytes {
+			overshoot := projected - b.capBytes
+			if currentTotal > b.capBytes || currentTotal-sourceReleaseBytes > b.capBytes || overshoot > maxTranscriptChunkOvershoot {
+				return errors.New("sealed transcript chunk exceeds backlog cap after source release and one-chunk allowance")
+			}
 		}
 	}
 	name := replaceName
@@ -446,7 +455,9 @@ func (b *DurableBacklog) enforceCapLocked(protectedName string) error {
 
 // CanonicalReferences reports IDs referenced by pending SDK source and sealed
 // backlog data. It returns an error on malformed or unreadable data; callers
-// must not prune registry entries when this scan fails.
+// must not prune registry entries when this scan fails. An incomplete reference
+// scan could erase a still-active run/session mapping and permit a later flush
+// to bind that tenant's transcript to a different canonical identity.
 func (b *DurableBacklog) CanonicalReferences(ctx context.Context) (keiruntime.CanonicalRegistryReferences, error) {
 	references := keiruntime.CanonicalRegistryReferences{Sessions: make(map[string]struct{}), Runs: make(map[string]struct{})}
 	b.mu.Lock()
@@ -713,12 +724,14 @@ func (b *DurableBacklog) purgeSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		}
 		cursor, found, cursorErr := loadFenceCursorState(dir, runID)
 		if cursorErr != nil || !found {
-			cursor = pushSourceCursor{Epoch: cfg.Epoch, LastAcceptedRecordSeq: ^uint64(0), Closed: true}
+			cursor = pushSourceCursor{Epoch: cfg.Epoch, LastAcceptedRecordSeq: ^uint64(0), LastSealedRecordSeq: ^uint64(0), Closed: true}
 		} else {
 			wasExplicitlyClosed := cursor.Closed && !cursor.IdleClosed
 			cursor.Epoch, cursor.Offset = cfg.Epoch, 0
 			cursor.ReplayDigests = nil
 			cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+			cursor.CanonicalWaitStartedAt, cursor.CanonicalWaitAttempts = time.Time{}, 0
+			cursor.IdleRetiring = false
 			cursor.Closed, cursor.IdleClosed = wasExplicitlyClosed, false
 		}
 		for _, path := range []string{
@@ -739,6 +752,27 @@ func (b *DurableBacklog) purgeSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		cleanupErrs = append(cleanupErrs, fmt.Errorf("sync SDK transcript purge: %w", err))
 	}
 	return errors.Join(cleanupErrs...)
+}
+
+func (b *DurableBacklog) quarantineCorruptSDKRun(dir, runID string, epoch uint64, reason string) error {
+	for _, path := range []string{
+		filepath.Join(dir, runID+".jsonl"),
+		filepath.Join(dir, runID+".jsonl.compact.tmp"),
+		filepath.Join(dir, runID+".jsonl.compact.bak"),
+	} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	cursor := pushSourceCursor{Epoch: epoch, LastAcceptedRecordSeq: ^uint64(0), LastSealedRecordSeq: ^uint64(0), Closed: true}
+	if err := writePushCursorFiles(dir, runID, cursor); err != nil {
+		return err
+	}
+	if err := syncDirectory(dir); err != nil {
+		return err
+	}
+	b.recordDropLocked(reason, 1)
+	return nil
 }
 
 // repairSDKTornTail truncates an incomplete final JSONL record. Complete
@@ -798,6 +832,7 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 	if err != nil {
 		return err
 	}
+	seenSourceRuns := make(map[string]struct{})
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -807,12 +842,16 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		}
 		path := filepath.Join(dir, file.Name())
 		runID := strings.TrimSuffix(file.Name(), ".jsonl")
+		seenSourceRuns[runID] = struct{}{}
 		if _, err := repairSDKTornTail(path); err != nil {
 			return fmt.Errorf("repair SDK transcript source %s: %w", runID, err)
 		}
 		cursor, haveCursor, cursorErr := loadFenceCursorState(dir, runID)
 		if cursorErr != nil {
-			return cursorErr
+			if err := b.quarantineCorruptSDKRun(dir, runID, cfg.Epoch, "corrupt_sdk_checkpoint"); err != nil {
+				return fmt.Errorf("quarantine corrupt SDK transcript run %s: %w", runID, err)
+			}
+			continue
 		}
 		sameEpochCursor := haveCursor && cursor.Epoch == cfg.Epoch
 		input, err := os.Open(path)
@@ -876,6 +915,8 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 				cursor.Epoch, cursor.Offset = cfg.Epoch, 0
 				cursor.ReplayDigests = nil
 				cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+				cursor.CanonicalWaitStartedAt, cursor.CanonicalWaitAttempts = time.Time{}, 0
+				cursor.IdleRetiring = false
 				cursor.Closed, cursor.IdleClosed = false, false
 				if err := writePushCursorFiles(dir, runID, cursor); err != nil {
 					return err
@@ -897,7 +938,7 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 					return err
 				}
 			}
-			cursor = pushSourceCursor{Epoch: cfg.Epoch, LastAcceptedRecordSeq: ^uint64(0), Closed: true}
+			cursor = pushSourceCursor{Epoch: cfg.Epoch, LastAcceptedRecordSeq: ^uint64(0), LastSealedRecordSeq: ^uint64(0), Closed: true}
 			if err := writePushCursorFiles(dir, runID, cursor); err != nil {
 				return err
 			}
@@ -921,6 +962,8 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		cursor.Epoch, cursor.Offset = cfg.Epoch, 0
 		cursor.ReplayDigests = nil
 		cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+		cursor.CanonicalWaitStartedAt, cursor.CanonicalWaitAttempts = time.Time{}, 0
+		cursor.IdleRetiring = false
 		cursor.Closed, cursor.IdleClosed = false, false
 		if err := writePushCursorFiles(dir, runID, cursor); err != nil {
 			return err
@@ -930,6 +973,20 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			reason = "malformed_source_record"
 		}
 		b.recordDropLocked(reason, dropped)
+	}
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".checkpoint.json") {
+			continue
+		}
+		runID := strings.TrimSuffix(file.Name(), ".checkpoint.json")
+		if _, hasSource := seenSourceRuns[runID]; hasSource {
+			continue
+		}
+		if _, _, err := loadFenceCursorState(dir, runID); err != nil {
+			if err := b.quarantineCorruptSDKRun(dir, runID, cfg.Epoch, "corrupt_sdk_checkpoint"); err != nil {
+				return fmt.Errorf("quarantine corrupt SDK transcript checkpoint %s: %w", runID, err)
+			}
+		}
 	}
 	// Closed replay barriers have no plaintext source to fence. Keep their
 	// durable epoch/high-water state unchanged and rebase only when a new

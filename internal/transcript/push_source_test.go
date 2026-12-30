@@ -661,6 +661,10 @@ func TestPushSourceCanonicalWaitResetsWhenSessionBecomesCanonical(t *testing.T) 
 	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
 		t.Fatal(err)
 	}
+	first, _, err := backlog.Oldest()
+	if err != nil || first.Metadata.FirstRecordSeq != 1 || first.Metadata.LastRecordSeq != 1 || first.Metadata.Tail {
+		t.Fatalf("canonical prefix was not sealed before pending suffix: metadata=%+v err=%v", first.Metadata, err)
+	}
 	cursor, err := source.loadPushCursor(pushTestRun)
 	if err != nil || cursor.CanonicalWaitStartedAt.IsZero() {
 		t.Fatalf("canonical wait not recorded: cursor=%+v err=%v", cursor, err)
@@ -693,14 +697,74 @@ func TestPushSourceCanonicalWaitResetsWhenSessionBecomesCanonical(t *testing.T) 
 	}
 	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
 	entries, err := source.ReadPushSourceEntries(pushTestRun)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("new canonical wait expired earlier records: entries=%d err=%v", len(entries), err)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("new canonical wait did not retain only its pending suffix: entries=%d err=%v", len(entries), err)
+	}
+	var pending Record
+	if err := json.Unmarshal(entries[0].Record, &pending); err != nil || pending.RecordSeq != 3 {
+		t.Fatalf("unexpected canonical-wait suffix record: record=%+v err=%v", pending, err)
+	}
+	queued, _, err := backlog.entriesLocked()
+	if err != nil || len(queued) < 2 {
+		t.Fatalf("earlier canonical records were not sealed: queued=%d err=%v", len(queued), err)
 	}
 	if got := backlog.DropCounts()["canonical_session_timeout"]; got != 0 {
 		t.Fatalf("fresh canonical wait was counted as expired: %d", got)
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("source was removed during fresh canonical wait: %v", err)
+	}
+}
+
+func TestCanonicalTimeoutDropsOnlySuffixAfterEarlierCanonicalRecord(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	session1 := "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
+	session2 := "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71"
+	makeRecord := func(seq uint64, session string) json.RawMessage {
+		var record Record
+		if err := json.Unmarshal(pushTestRecord(seq, "canonical suffix test"), &record); err != nil {
+			t.Fatal(err)
+		}
+		record.Trace = json.RawMessage(`{"trace_session_id":"` + session + `","agent_run_id":"` + pushTestRun + `","linkage":"none"}`)
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	canonical := blockedSessionCanonical{blocked: map[string]bool{session2: true}}
+	pipeline := pushPipelineForTest(t, 1)
+	pipeline.Canonical = canonical
+	clock := time.Now().UTC()
+	pipeline.Now = func() time.Time { return clock }
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{makeRecord(1, session1), makeRecord(2, session2)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(pushCanonicalWaitTimeout + time.Second)
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := backlog.Oldest()
+	if err != nil || item.Metadata.FirstRecordSeq != 1 || item.Metadata.LastRecordSeq != 1 {
+		t.Fatalf("canonical prefix was lost when suffix timed out: metadata=%+v err=%v", item.Metadata, err)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("canonical timeout retained pending suffix: entries=%d err=%v", len(entries), err)
+	}
+	if got := backlog.DropCounts()["canonical_session_timeout"]; got != 1 {
+		t.Fatalf("timeout drop count=%d, want one suffix record", got)
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || cursor.LastAcceptedRecordSeq != 2 || cursor.LastSealedRecordSeq != 1 || cursor.NextChunkSeq != 1 {
+		t.Fatalf("canonical timeout lost prefix/high-water barriers: cursor=%+v err=%v", cursor, err)
 	}
 }
 
@@ -1168,6 +1232,61 @@ func TestPushSourceFullCapCommitAccountsReleasedPrefixAndDoesNotDuplicate(t *tes
 	}
 }
 
+func TestClosedSmallChunkGetsOneBoundedOvershootAndDrains(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 1<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "tiny closed source")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.PushTranscriptSession(context.Background(), pushTestRun, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	backlog.mu.Lock()
+	_, queueBytes, err := backlog.entriesLocked()
+	spoolBytes, spoolErr := backlog.sdkSpoolBytesLocked()
+	if err == nil && spoolErr == nil {
+		backlog.capBytes = queueBytes + spoolBytes
+	}
+	backlog.mu.Unlock()
+	if err != nil || spoolErr != nil {
+		t.Fatalf("measure closed small source: queue=%v spool=%v", err, spoolErr)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pushPipelineForTest(t, 1)); err != nil {
+		t.Fatalf("close-only small chunk did not drain through bounded overshoot: %v", err)
+	}
+	item, path, err := backlog.Oldest()
+	if err != nil || item.Metadata.Tail || item.Metadata.ChunkSeq != 0 {
+		t.Fatalf("explicit close did not finalize as non-tail: metadata=%+v err=%v", item.Metadata, err)
+	}
+	backlog.mu.Lock()
+	_, queueBytes, err = backlog.entriesLocked()
+	spoolBytes, spoolErr = backlog.sdkSpoolBytesLocked()
+	capBytes := backlog.capBytes
+	backlog.mu.Unlock()
+	if err != nil || spoolErr != nil || queueBytes+spoolBytes > capBytes+maxTranscriptChunkOvershoot {
+		t.Fatalf("one-chunk overshoot was not bounded: queue=%d spool=%d cap=%d errors=%v/%v", queueBytes, spoolBytes, capBytes, err, spoolErr)
+	}
+	if err := backlog.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	backlog.mu.Lock()
+	_, queueBytes, err = backlog.entriesLocked()
+	spoolBytes, spoolErr = backlog.sdkSpoolBytesLocked()
+	backlog.mu.Unlock()
+	if err != nil || spoolErr != nil || queueBytes+spoolBytes > capBytes {
+		t.Fatalf("metadata-only closed marker did not shrink below cap after drain: queue=%d spool=%d cap=%d errors=%v/%v", queueBytes, spoolBytes, capBytes, err, spoolErr)
+	}
+	for _, suffix := range []string{".cursor.json", ".checkpoint.json"} {
+		info, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+suffix))
+		if err != nil || info.Size() > 512 {
+			t.Fatalf("closed marker %s did not shrink: info=%v err=%v", suffix, info, err)
+		}
+	}
+}
+
 func TestPushSourceIdleRetirementFinalizesAndResumesAtNextSequences(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
 	if err != nil {
@@ -1186,6 +1305,22 @@ func TestPushSourceIdleRetirementFinalizesAndResumesAtNextSequences(t *testing.T
 	tail, _, err := backlog.Oldest()
 	if err != nil || !tail.Metadata.Tail || tail.Metadata.ChunkSeq != 0 {
 		t.Fatalf("initial tail=%+v err=%v", tail.Metadata, err)
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor.IdleRetiring = true // persisted intent simulates a crash before final chunk commit.
+	if err := source.savePushCursor(pushTestRun, cursor); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "must not change retiring chunk")}); err == nil {
+		t.Fatal("append changed a source whose idle finalization was pending")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("retiring append error=%T %v, want retryable 503", err, err)
+		}
 	}
 	clock = time.Now().Add(pushSourceIdleRetireAfter + time.Minute)
 	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
@@ -1226,9 +1361,45 @@ func TestPushSourceIdleRetirementFinalizesAndResumesAtNextSequences(t *testing.T
 	if err != nil || len(items) != 3 {
 		t.Fatalf("resumed run items=%d err=%v", len(items), err)
 	}
-	cursor, err := source.loadPushCursor(pushTestRun)
+	cursor, err = source.loadPushCursor(pushTestRun)
 	if err != nil || cursor.NextChunkSeq != 2 || cursor.LastAcceptedRecordSeq != 2 {
 		t.Fatalf("resumed cursor=%+v err=%v", cursor, err)
+	}
+}
+
+func TestExplicitCloseAfterIdleWindowStaysPermanentlyClosed(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	pipeline := pushPipelineForTest(t, 1)
+	clock := time.Now().Add(2 * time.Minute)
+	pipeline.Now = func() time.Time { return clock }
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "explicit close is final")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.PushTranscriptSession(context.Background(), pushTestRun, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(pushSourceIdleRetireAfter + time.Minute)
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || !cursor.Closed || cursor.IdleClosed {
+		t.Fatalf("explicit close became idle-reopenable: cursor=%+v err=%v", cursor, err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "must stay closed")}); err == nil {
+		t.Fatal("explicitly closed run accepted a later record")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != http.StatusConflict {
+			t.Fatalf("closed append error=%T %v, want permanent 409", err, err)
+		}
 	}
 }
 

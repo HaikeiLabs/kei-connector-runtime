@@ -286,12 +286,25 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 	if err != nil {
 		return pushRetryable(err)
 	}
+	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
-		if cursor.Closed && cursor.IdleClosed && len(records) > 0 {
+		_, statErr := os.Stat(path)
+		noSource := errors.Is(statErr, os.ErrNotExist)
+		if !noSource && statErr != nil {
+			return pushRetryable(statErr)
+		}
+		if noSource && (!cursor.Closed || cursor.IdleClosed) {
 			cursor.Epoch = epoch
+			cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+			cursor.CanonicalWaitStartedAt = time.Time{}
+			cursor.CanonicalWaitAttempts = 0
+			cursor.IdleRetiring = false
 		} else {
 			return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
 		}
+	}
+	if cursor.IdleRetiring && len(records) > 0 {
+		return pushRetryable(errors.New("transcript session is being durably retired; retry after finalization"))
 	}
 	if cursor.Closed && len(records) > 0 {
 		hasNewRecords := false
@@ -312,13 +325,13 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		if hasNewRecords {
 			cursor.Closed = false
 			cursor.IdleClosed = false
+			cursor.IdleRetiring = false
 			cursor.Offset = 0
 			cursor.LastTailRecordSeq = 0
 			cursor.LastTailUploadAt = time.Time{}
 		}
 	}
 	cursor.Epoch = epoch
-	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
 	if err := s.repairTornTailLocked(runID); err != nil {
 		return pushRetryable(err)
 	}
@@ -451,7 +464,20 @@ func (s *PushSource) closeSourceLocked(runID string, epoch uint64) error {
 		return pushRetryable(err)
 	}
 	if cursor.Epoch != 0 && cursor.Epoch != epoch {
-		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+		path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+		_, statErr := os.Stat(path)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return pushRetryable(statErr)
+		}
+		if errors.Is(statErr, os.ErrNotExist) && (!cursor.Closed || cursor.IdleClosed) {
+			cursor.Epoch = epoch
+			cursor.LastTailRecordSeq, cursor.LastTailUploadAt = 0, time.Time{}
+			cursor.CanonicalWaitStartedAt = time.Time{}
+			cursor.CanonicalWaitAttempts = 0
+			cursor.IdleRetiring = false
+		} else {
+			return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+		}
 	}
 	cursor.Epoch, cursor.Closed, cursor.IdleClosed = epoch, true, false
 	if err := s.savePushCursor(runID, cursor); err != nil {

@@ -484,6 +484,109 @@ func TestCanonicalReferencesKeepSourceAndQueuedTranscriptIDs(t *testing.T) {
 	}
 }
 
+func TestCursorRebasesAfterPurgeWithoutSourceButKeepsReplayBarrier(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	enabledOne := keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := coordinator.ApplyConfig(context.Background(), enabledOne, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
+	closeRunUUID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeRun := closeRunUUID.String()
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "before purge")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), closeRun, []json.RawMessage{pushTestRecordFor(closeRun, 1, "close after purge")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCapturePurging, Epoch: 2, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 3, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "old replay")}); err == nil {
+		t.Fatal("old replay succeeded after epoch rebase")
+	} else {
+		var pushErr *keiruntime.TranscriptPushError
+		if !errors.As(err, &pushErr) || pushErr.Status != http.StatusConflict {
+			t.Fatalf("old replay error=%T %v, want permanent 409", err, err)
+		}
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "new epoch record")}); err != nil {
+		t.Fatalf("new record did not rebase a no-source cursor: %v", err)
+	}
+	if err := source.PushTranscriptSession(context.Background(), closeRun, nil, true); err != nil {
+		t.Fatalf("close did not rebase a no-source cursor: %v", err)
+	}
+	pushCursor, err := source.loadPushCursor(pushTestRun)
+	if err != nil || pushCursor.Epoch != 3 || pushCursor.LastAcceptedRecordSeq != 2 {
+		t.Fatalf("rebased push cursor=%+v err=%v", pushCursor, err)
+	}
+	closeCursor, err := source.loadPushCursor(closeRun)
+	if err != nil || closeCursor.Epoch != 3 || closeCursor.LastAcceptedRecordSeq != 1 || !closeCursor.Closed || closeCursor.IdleClosed {
+		t.Fatalf("rebased close cursor=%+v err=%v", closeCursor, err)
+	}
+}
+
+func TestEnabledFenceQuarantinesOnlyCorruptCheckpointRun(t *testing.T) {
+	backlog := testBacklog(t, 4<<20)
+	cfg := keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+	if err := coordinator.ApplyConfig(context.Background(), cfg, backlog); err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.SetCaptureCoordinator(coordinator)
+	goodID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodRun := goodID.String()
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "corrupt checkpoint run")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), goodRun, []json.RawMessage{pushTestRecordFor(goodRun, 1, "healthy run")}); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := filepath.Join(backlog.dir, "sdk", pushTestRun+".checkpoint.json")
+	if err := os.WriteFile(checkpoint, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backlog.mu.Lock()
+	backlog.lastFenceKnown = false
+	backlog.mu.Unlock()
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatalf("one corrupt checkpoint blocked enabled fence: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt source was not quarantined: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", goodRun+".jsonl")); err != nil {
+		t.Fatalf("healthy source was removed: %v", err)
+	}
+	if counts := backlog.DropCounts(); counts["corrupt_sdk_checkpoint"] != 1 {
+		t.Fatalf("corrupt checkpoint drop was not counted: %+v", counts)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), goodRun, []json.RawMessage{pushTestRecordFor(goodRun, 2, "healthy run continues")}); err != nil {
+		t.Fatalf("healthy run stopped accepting records: %v", err)
+	}
+}
+
 func TestDisabledFenceRemovesSourcesWithMissingOrCorruptCheckpointPerRun(t *testing.T) {
 	backlog := testBacklog(t, 4<<20)
 	sdkDir := filepath.Join(backlog.dir, "sdk")
