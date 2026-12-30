@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
@@ -23,6 +24,13 @@ const (
 	// firstIdentityRetry is the wait after the first identity request that
 	// got no answer. It doubles with each further one.
 	firstIdentityRetry = 2 * time.Second
+	// firstBundleRetry is the middle of the wait after the first refused
+	// bundle request of a runtime without a valid bundle. It doubles with each
+	// further one.
+	firstBundleRetry = 2 * time.Second
+	// identityReuse is how long such a repeat goes without asking for the
+	// identity again.
+	identityReuse = 30 * time.Second
 )
 
 // PolicyRefresher keeps the persisted bundle current inside `kei-proxy serve`
@@ -34,6 +42,11 @@ const (
 // Until the control plane has answered the first identity request, decisions
 // deny for lack of an assigned agent. So that request is repeated after 2 s,
 // 4 s and so on, up to the poll interval.
+//
+// Without a valid bundle they deny too: none yet, or an expired one. While that
+// is so, a bundle request that got a 429, 502, 503 or 504 is repeated after
+// about 2 s, 4 s and so on, up to the poll interval, and not before the
+// answer's Retry-After.
 type PolicyRefresher struct {
 	cfg     PolicyConfig
 	timeout time.Duration
@@ -51,6 +64,9 @@ type PolicyRefresher struct {
 	After func(time.Duration) <-chan time.Time
 	// Jitter is the jitter function applied to each poll interval. Exported for testing.
 	Jitter func(time.Duration) time.Duration
+	// Spread returns a random time from 0 to d. It is added to the wait for a
+	// valid bundle. Exported for testing.
+	Spread func(d time.Duration) time.Duration
 	// CheckRevocation tests whether an identity error is a revocation.
 	CheckRevocation func(error) bool
 	// RevokeState clears the local policy state on revocation.
@@ -72,6 +88,9 @@ type PolicyRefresher struct {
 	// revocation included. identityRetry is the last wait before that.
 	answered      bool
 	identityRetry time.Duration
+	// bundleRetry is the middle of the last wait for a valid bundle, 0 when
+	// the last wait was a normal one.
+	bundleRetry time.Duration
 	// stateDirClaimed means the caller already holds the refresher lock
 	// through ClaimStateDir, so Run must not take it again.
 	stateDirClaimed bool
@@ -90,6 +109,7 @@ func NewPolicyRefresher(cfg PolicyConfig, whoami IdentityFunc, sync SyncBundleFu
 		RevokeState:     revokeState,
 		After:           time.After,
 		Jitter:          PolicyJitter,
+		Spread:          func(d time.Duration) time.Duration { return rand.N(d + 1) },
 	}
 }
 
@@ -133,28 +153,24 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 		r.OnIdentity(identity)
 	}
 
+	var askedAt time.Time
 	for {
-		// Always try whoami as a refresh, but tolerate failure when we
-		// already have a fallback identity seeded from the persisted state.
-		refreshed, err := r.whoami()
-		switch {
-		case err == nil && refreshed != nil:
-			identity = refreshed
-			r.answered = true
-			if r.OnIdentity != nil {
-				r.OnIdentity(identity)
-			}
-		case r.CheckRevocation != nil && r.CheckRevocation(err):
-			r.RevokeState()
-			r.notify(ErrInstallationRevoked)
-			identity = nil
-			r.answered = true
-		case ctx.Err() == nil && identity == nil:
-			slog.Warn("policy refresher identity unavailable; runtime stays deny-only until it resolves", "error", err)
+		// Only a fast repeat for a valid bundle goes without the identity.
+		ask := r.bundleRetry == 0 || time.Since(askedAt) >= identityReuse
+		if ask {
+			askedAt = time.Now()
+			identity = r.refreshIdentity(ctx, identity)
 		}
+		var syncErr error
 		if identity != nil {
 			beforeState := store.State()
 			err := r.sync(identity)
+			syncErr = err
+			if !ask && err == nil && hasValidBundle(store) {
+				// The known identity is from before the repeats, and so is its
+				// list of agents.
+				identity = r.refreshIdentity(ctx, identity)
+			}
 			if !r.bootstrapDone {
 				r.bootstrapDone = true
 				if r.OnBootstrap != nil {
@@ -174,24 +190,85 @@ func (r *PolicyRefresher) Run(ctx context.Context) {
 					r.HarnessResync.BundleRefreshed(bundleKey(store))
 				}
 			}
-			r.notify(err)
+			if identity != nil { // else a revocation has been notified
+				r.notify(err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.After(r.Jitter(r.nextWait(PollInterval(store, identity)))):
+		case <-r.After(r.nextWait(store, identity, syncErr)):
 		}
 	}
 }
 
-// nextWait returns how long to wait before the next identity request: poll, or
-// less while no request of this run got an answer.
-func (r *PolicyRefresher) nextWait(poll time.Duration) time.Duration {
-	if r.answered {
-		return poll
+// refreshIdentity asks for the identity and returns it. It tolerates a failure
+// when there is a known one, from an earlier answer or the persisted state, and
+// returns that. After a revocation it returns nil.
+func (r *PolicyRefresher) refreshIdentity(ctx context.Context, known *Identity) *Identity {
+	refreshed, err := r.whoami()
+	switch {
+	case err == nil && refreshed != nil:
+		r.answered = true
+		if r.OnIdentity != nil {
+			r.OnIdentity(refreshed)
+		}
+		return refreshed
+	case r.CheckRevocation != nil && r.CheckRevocation(err):
+		r.RevokeState()
+		r.notify(ErrInstallationRevoked)
+		r.answered = true
+		return nil
+	case ctx.Err() == nil && known == nil:
+		slog.Warn("policy refresher identity unavailable; runtime stays deny-only until it resolves", "error", err)
 	}
-	r.identityRetry = min(max(2*r.identityRetry, firstIdentityRetry), poll)
-	return r.identityRetry
+	return known
+}
+
+// nextWait returns how long to wait before the next requests: the poll
+// interval, or less while no identity request of this run got an answer, or
+// while there is no valid bundle and the last request for one was refused for
+// now.
+func (r *PolicyRefresher) nextWait(store *policybundle.Store, identity *Identity, syncErr error) time.Duration {
+	poll := PollInterval(store, identity)
+	if !r.answered {
+		r.identityRetry = min(max(2*r.identityRetry, firstIdentityRetry), poll)
+		return r.Jitter(r.identityRetry)
+	}
+	retryAfter, refused := refusedForNow(syncErr)
+	if !refused || hasValidBundle(store) {
+		r.bundleRetry = 0
+		return r.Jitter(poll)
+	}
+	retryAfter = min(retryAfter, maxPolicyPollInterval)
+	r.bundleRetry = min(max(2*r.bundleRetry, firstBundleRetry), poll)
+	if r.bundleRetry == poll {
+		return max(r.Jitter(poll), retryAfter+r.Spread(poll/10))
+	}
+	// The wide spread keeps runtimes that started together apart.
+	return max(r.bundleRetry/2, retryAfter) + r.Spread(r.bundleRetry)
+}
+
+// refusedForNow reports whether the answer to a bundle request says to try
+// again later, and its Retry-After, 0 without one. A gateway answers 502 or 504
+// while the service behind it restarts.
+func refusedForNow(err error) (retryAfter time.Duration, refused bool) {
+	var bre *bundleRefreshError
+	if !errors.As(err, &bre) {
+		return 0, false
+	}
+	switch bre.HTTPStatus {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return bre.retryAfter, true
+	}
+	return 0, false
+}
+
+// hasValidBundle is false when every decision denies for lack of a bundle: it
+// is missing, expired or unusable. A stale one still decides.
+func hasValidBundle(store *policybundle.Store) bool {
+	status, err := store.Status(time.Now().UTC())
+	return err != nil || status.State == policybundle.Active || status.State == policybundle.Stale
 }
 
 // seedIdentityFromStore tries to build an Identity from the persisted policy

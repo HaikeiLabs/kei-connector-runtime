@@ -23,7 +23,23 @@ issue a new bundle; it will not report the old bundle as a successful refresh.
 
 The refresher polls at the bundle's `refresh.poll_interval_seconds` (the
 catalog sends 60), clamped to 30–300 seconds with ±10% jitter. When no bundle
-is active it polls every 60 seconds. It does not read `Retry-After`.
+is active it polls every 60 seconds.
+
+A runtime without a valid bundle denies every call. So while the state is
+neither `active` nor `stale_but_valid` and the bundle request gets a `429`,
+`502`, `503` or `504`, the refresher asks again sooner: after about 2, 4, 8, 16
+and 32 seconds, each time random between half and one and a half times that
+value, so that runtimes that start together do not come back together. After
+that it asks every 60 seconds with the normal ±10% jitter; the interval in an
+expired bundle no longer counts. If the answer has a `Retry-After`, the
+refresher waits at least that long, up to 5 minutes, plus a random part of at
+most 32 seconds. These repeats do not ask for the identity again within 30
+seconds. When a repeat without it brings a bundle, the refresher asks for the
+identity right after, so that its list of agents is current. With a valid
+bundle, also a stale one, or after any other answer, it waits for the normal
+interval and does not use `Retry-After`. If the bundle expires during a wait,
+that wait stays as it is; the next refused request is the first to be repeated
+sooner.
 
 Each poll first asks for the runtime's identity (`whoami`). If the control
 plane does not answer that request after a start, the refresher tries again
@@ -38,7 +54,7 @@ the first answer, a failed request waits for the normal interval.
 | `304` | Confirms the ETag and version header against the active bundle, then records a successful refresh (`last_success`). | None |
 | `409` | Records a failed check (`reason_code: refresh_failed`). The stored bundle is kept and nothing else changes. | `policy bundle not ready (409); the active bundle stays until it expires`, on every poll |
 | `401`, `403` | Records a failed check. The stored bundle is kept and the error goes to the refresher. | `policy bundle authorization denied`, then the refresher's failure line |
-| Other status (for example `5xx`) | Records a failed check. The stored bundle is kept. | `policy bundle fetch failed`, then the refresher's failure line |
+| Other status (for example `5xx`) | Records a failed check. The stored bundle is kept. Without a valid bundle, a `429`, `502`, `503` or `504` is retried sooner, see above. | `policy bundle fetch failed`, then the refresher's failure line |
 | Network or TLS error | Records a failed check. The stored bundle is kept. | The refresher's failure line only |
 
 A `401` or `403` from the bundle endpoint alone does not revoke the runtime.

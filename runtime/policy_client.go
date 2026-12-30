@@ -161,6 +161,7 @@ type bundleRefreshError struct {
 	HTTPStatus int
 	Reason     string
 	Detail     string
+	retryAfter time.Duration
 	wrapped    error
 }
 
@@ -218,6 +219,7 @@ func parseBundleErrorResponse(resp *http.Response) *bundleRefreshError {
 
 	bre := &bundleRefreshError{
 		HTTPStatus: resp.StatusCode,
+		retryAfter: ParseHeartbeatRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 	}
 
 	// Try JSON first.
