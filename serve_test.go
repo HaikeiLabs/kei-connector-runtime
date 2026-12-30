@@ -21,8 +21,45 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/collector"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statedir"
+	transcriptupload "github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
+
+func TestServeTranscriptPushIsUnavailableWhenCanonicalRegistryIsCorrupt(t *testing.T) {
+	stateDir := t.TempDir()
+	registryPath := filepath.Join(stateDir, "transcripts", "canonical-sessions.json")
+	if err := os.MkdirAll(filepath.Dir(registryPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(registryPath, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if registry, err := keiruntime.OpenCanonicalSessionRegistry(stateDir); err == nil || registry != nil {
+		t.Fatalf("corrupt registry opened: registry=%v err=%v", registry, err)
+	}
+	backlog, err := transcriptupload.NewDurableBacklog(filepath.Join(stateDir, "transcripts", "backlog"), 1<<20, false, nil)
+	if err != nil {
+		t.Fatalf("backlog init failed unexpectedly: %v", err)
+	}
+	pushSource, err := transcriptupload.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := keiruntime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	setServeTranscriptPushSource(local, pushSource, false)
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body := `{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","records":[{"trace":{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"}}]}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body)))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "30" || !strings.Contains(response.Body.String(), "transcript_capture_unavailable") {
+		t.Fatalf("unavailable transcript push status=%d retry-after=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+	spoolPath := filepath.Join(stateDir, "transcripts", "backlog", "sdk", "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70.jsonl")
+	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
+		t.Fatalf("transcript route accepted durable source without registry: %v", err)
+	}
+}
 
 func TestRuntimeHTTPHandlerHealthAndReadiness(t *testing.T) {
 	handler := newRuntimeHTTPHandler(Config{}, nil)

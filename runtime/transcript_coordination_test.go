@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,17 +52,51 @@ func TestCanonicalSessionGateDoesNotRequireRunAcknowledgement(t *testing.T) {
 	}
 }
 
-func TestCanonicalRegistryTrimsOldestUUIDv7EntriesToBound(t *testing.T) {
-	ids := map[string]string{
-		coordSessionA:                          coordSessionA,
-		coordSessionB:                          coordSessionB,
-		"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50": "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50",
+func TestCanonicalRegistryNoopFlushDoesNotPersist(t *testing.T) {
+	registry, err := OpenCanonicalSessionRegistry(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if removed := trimCanonicalIDs(ids, 2); removed != 1 {
-		t.Fatalf("removed=%d, want 1", removed)
+	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionB}, CanonicalIDs{}); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := ids[coordSessionA]; ok || len(ids) != 2 {
-		t.Fatalf("registry IDs after trim=%v, want oldest evicted", ids)
+	registry.mu.Lock()
+	registry.path = filepath.Join(t.TempDir(), "missing", "registry.json")
+	registry.mu.Unlock()
+	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionB}, CanonicalIDs{}); err != nil {
+		t.Fatalf("no-op flush attempted persistence: %v", err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), coordSessionA); err != nil || !ok {
+		t.Fatalf("no-op flush changed registry health: canonical=%v err=%v", ok, err)
+	}
+}
+
+func TestCanonicalRegistryPurgingLifecycleClearsAcknowledgedIDs(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionB}, CanonicalIDs{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.ClearAfterTranscriptPurge(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{coordSessionA, coordSessionB} {
+		if ok, err := registry.IsCanonicalSession(context.Background(), id); err != nil || ok {
+			t.Fatalf("purged session %s remains canonical=%v err=%v", id, ok, err)
+		}
+	}
+}
+
+func TestCanonicalRegistryCapacityRetainsExistingIDsAndRejectsNew(t *testing.T) {
+	ids := make(map[string]string, canonicalRegistryMaxIDs)
+	for i := 0; i < canonicalRegistryMaxIDs; i++ {
+		key := fmt.Sprintf("id-%d", i)
+		ids[key] = key
+	}
+	if changed, full := setCanonicalMapping(ids, "new-id", "new-id"); changed || !full || len(ids) != canonicalRegistryMaxIDs {
+		t.Fatalf("new mapping changed=%v full=%v len=%d", changed, full, len(ids))
+	}
+	if changed, full := setCanonicalMapping(ids, "id-1", "canonical-id"); !changed || full || ids["id-1"] != "canonical-id" {
+		t.Fatalf("existing mapping update changed=%v full=%v value=%q", changed, full, ids["id-1"])
 	}
 }
 

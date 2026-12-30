@@ -302,6 +302,9 @@ type HeartbeatLoop struct {
 	// heartbeat response. HeartbeatClient remains the catalog transport seam.
 	TranscriptCaptureCoordinator *TranscriptCaptureCoordinator
 	TranscriptCaptureBacklog     TranscriptCaptureBacklog
+	// OnTranscriptCaptureConfig runs only after the backlog epoch fence and
+	// coordinator transition both succeed.
+	OnTranscriptCaptureConfig func(TranscriptCaptureConfig)
 }
 
 func (l *HeartbeatLoop) retryDelay() time.Duration {
@@ -398,7 +401,13 @@ func (l *HeartbeatLoop) applyTranscriptCaptureResponse(ctx context.Context, resp
 		State: feature.State, Epoch: feature.CaptureEpoch,
 		ExpiresAt: l.Now().Add(freshFor),
 	}
-	return l.TranscriptCaptureCoordinator.ApplyConfig(ctx, config, l.TranscriptCaptureBacklog)
+	if err := l.TranscriptCaptureCoordinator.ApplyConfig(ctx, config, l.TranscriptCaptureBacklog); err != nil {
+		return err
+	}
+	if l.OnTranscriptCaptureConfig != nil {
+		l.OnTranscriptCaptureConfig(config)
+	}
+	return nil
 }
 
 func (l *HeartbeatLoop) Record(failure *HeartbeatFailure, next time.Duration) {

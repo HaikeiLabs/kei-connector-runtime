@@ -121,8 +121,8 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		transcriptBacklog = nil
 	} else {
 		pushSource.SetCaptureCoordinator(transcriptCapture)
-		local.SetTranscriptPushSource(pushSource)
 	}
+	setServeTranscriptPushSource(local, pushSource, canonicalSessions != nil)
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
 	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)
@@ -276,7 +276,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog}))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog, Registry: canonicalSessions}))
 		if canonicalSessions != nil && pushSource != nil && transcriptBacklog != nil {
 			children.Go("transcript worker", func(ctx context.Context) error {
 				return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
@@ -301,6 +301,28 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 type serveTranscriptCapture struct {
 	Coordinator *keiruntime.TranscriptCaptureCoordinator
 	Backlog     keiruntime.TranscriptCaptureBacklog
+	Registry    *keiruntime.CanonicalSessionRegistry
+}
+
+type unavailableTranscriptPushSource struct{}
+
+func (unavailableTranscriptPushSource) AppendTranscriptRecords(context.Context, string, []json.RawMessage) error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
+}
+
+func (unavailableTranscriptPushSource) PushTranscriptSession(context.Context, string, []json.RawMessage, bool) error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
+}
+
+func setServeTranscriptPushSource(local *keiruntime.LocalPDP, source keiruntime.TranscriptPushSource, canonicalReady bool) {
+	if local == nil {
+		return
+	}
+	if source == nil || !canonicalReady {
+		local.SetTranscriptPushSource(unavailableTranscriptPushSource{})
+		return
+	}
+	local.SetTranscriptPushSource(source)
 }
 
 func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder, capture ...serveTranscriptCapture) func(context.Context) error {
@@ -330,6 +352,15 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 		loop.Warn = os.Stderr
 		if features != nil {
 			loop.OnResponse = func(r *keiruntime.HeartbeatResponse) { features.Set(r.ContractFeatures) }
+		}
+		if len(capture) > 0 && capture[0].Registry != nil {
+			loop.OnTranscriptCaptureConfig = func(config keiruntime.TranscriptCaptureConfig) {
+				if config.State == keiruntime.TranscriptCapturePurging {
+					if err := capture[0].Registry.ClearAfterTranscriptPurge(); err != nil {
+						slog.Warn("canonical transcript registry purge cleanup failed", "error", err)
+					}
+				}
+			}
 		}
 		loop.PolicyBundle = func() *policybundlehealth.Health {
 			id := identity()

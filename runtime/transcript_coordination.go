@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
@@ -92,30 +91,33 @@ func OpenCanonicalSessionRegistry(stateDir string) (*CanonicalSessionRegistry, e
 	if state.Runs != nil {
 		r.runs = state.Runs
 	}
-	trimCanonicalIDs(r.sessions, canonicalRegistryMaxIDs)
-	trimCanonicalIDs(r.runs, canonicalRegistryMaxIDs)
+	if len(r.sessions) > canonicalRegistryMaxIDs || len(r.runs) > canonicalRegistryMaxIDs {
+		return nil, errors.New("canonical session registry exceeds its ID limit")
+	}
 	return r, nil
 }
 
-func trimCanonicalIDs(ids map[string]string, limit int) int {
-	if limit < 0 || len(ids) <= limit {
-		return 0
+func (r *CanonicalSessionRegistry) ClearAfterTranscriptPurge() error {
+	if r == nil {
+		return errors.New("canonical transcript registry unavailable")
 	}
-	keys := make([]string, 0, len(ids))
-	for key := range ids {
-		keys = append(keys, key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sessions) == 0 && len(r.runs) == 0 {
+		return nil
 	}
-	sort.Strings(keys)
-	remove := len(keys) - limit
-	for _, key := range keys[:remove] {
-		delete(ids, key)
+	previousSessions, previousRuns := r.sessions, r.runs
+	r.sessions, r.runs = make(map[string]string), make(map[string]string)
+	if err := r.saveLocked(); err != nil {
+		r.sessions, r.runs = previousSessions, previousRuns
+		r.persistErr = err
+		return err
 	}
-	return remove
+	r.persistErr = nil
+	return nil
 }
 
 func (r *CanonicalSessionRegistry) saveLocked() error {
-	trimCanonicalIDs(r.sessions, canonicalRegistryMaxIDs)
-	trimCanonicalIDs(r.runs, canonicalRegistryMaxIDs)
 	if r.path == "" {
 		return nil
 	}
@@ -168,51 +170,77 @@ func (r *CanonicalSessionRegistry) ObserveFlush(submitted []string, ids Canonica
 	return r.ObserveTraceFlush(submitted, nil, ids)
 }
 
+func setCanonicalMapping(target map[string]string, submitted, canonical string) (changed, full bool) {
+	if existing, ok := target[submitted]; ok {
+		if existing == canonical {
+			return false, false
+		}
+		target[submitted] = canonical
+		return true, false
+	}
+	if len(target) >= canonicalRegistryMaxIDs {
+		return false, true
+	}
+	target[submitted] = canonical
+	return true, false
+}
+
 // ObserveTraceFlush retains IDs from a successfully acknowledged audit batch,
 // applying any first-wins aliases returned by the catalog. The submitted lists
 // contain only records accepted by that successful flush; IDs omitted from the
-// response are canonical as submitted.
+// response are canonical as submitted. Capacity exhaustion retains existing
+// entries and fails closed for new IDs; no age expiry is inferred from IDs.
 func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submittedRuns []string, ids CanonicalIDs) error {
 	if r == nil {
 		return errors.New("canonical transcript session registry unavailable")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// A successful flush acknowledges each submitted ID. The response only
-	// includes pairs when Catalog remapped an ID, so ordinary accepted IDs must
-	// be retained as self-canonical here.
-	for _, id := range submittedSessions {
-		if _, err := traceref.ParseID(id); err == nil {
-			r.sessions[id] = id
-		}
-	}
-	for _, id := range submittedRuns {
-		if _, err := traceref.ParseID(id); err == nil {
-			r.runs[id] = id
-		}
-	}
-	for _, pair := range ids.Sessions {
+	changed, capacityReached := false, false
+	addPair := func(target map[string]string, pair CanonicalID) {
 		if _, err := traceref.ParseID(pair.Submitted); err != nil {
-			continue
+			return
 		}
 		if _, err := traceref.ParseID(pair.Canonical); err != nil {
-			continue
+			return
 		}
-		r.sessions[pair.Submitted] = pair.Canonical
-		r.sessions[pair.Canonical] = pair.Canonical
+		updated, full := setCanonicalMapping(target, pair.Submitted, pair.Canonical)
+		changed, capacityReached = changed || updated, capacityReached || full
+		updated, full = setCanonicalMapping(target, pair.Canonical, pair.Canonical)
+		changed, capacityReached = changed || updated, capacityReached || full
+	}
+	// Apply explicit Catalog pairs first so an existing alias is never
+	// overwritten by the self-canonical default for a later successful flush.
+	for _, pair := range ids.Sessions {
+		addPair(r.sessions, pair)
 	}
 	for _, pair := range ids.Runs {
-		if _, err := traceref.ParseID(pair.Submitted); err != nil {
-			continue
-		}
-		if _, err := traceref.ParseID(pair.Canonical); err != nil {
-			continue
-		}
-		r.runs[pair.Submitted] = pair.Canonical
-		r.runs[pair.Canonical] = pair.Canonical
+		addPair(r.runs, pair)
 	}
-	r.persistErr = r.saveLocked()
-	return r.persistErr
+	addAccepted := func(target map[string]string, accepted []string) {
+		for _, id := range accepted {
+			if _, err := traceref.ParseID(id); err != nil {
+				continue
+			}
+			if _, exists := target[id]; exists {
+				continue
+			}
+			updated, full := setCanonicalMapping(target, id, id)
+			changed, capacityReached = changed || updated, capacityReached || full
+		}
+	}
+	addAccepted(r.sessions, submittedSessions)
+	addAccepted(r.runs, submittedRuns)
+	if changed {
+		r.persistErr = r.saveLocked()
+		if r.persistErr != nil {
+			return r.persistErr
+		}
+	}
+	if capacityReached {
+		return errors.New("canonical transcript registry reached its ID limit; existing entries were retained")
+	}
+	return nil
 }
 
 // IsCanonicalSession implements the transcript uploader gate. It returns false
