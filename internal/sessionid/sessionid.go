@@ -96,6 +96,10 @@ type Resolver struct {
 	seq      uint64 // snapshots taken, guarded by mu
 	uses     uint64 // uses counted, guarded by mu
 
+	// takeMu lets one caller at a time take a mark away (see mintState). Take
+	// it before mu and writeMu.
+	takeMu sync.Mutex
+
 	// writeMu serializes file writes, which run outside mu so a write never
 	// blocks Resolve. written is the seq of the last snapshot written.
 	writeMu sync.Mutex
@@ -130,7 +134,30 @@ type entry struct {
 	// keeps its ks key. Source alone does not say so: a pid session merged
 	// into an SDK session leaves it SourceKS, so that it stays persisted.
 	harnessKeyed bool
+	minted       mintState
+	// taker is the harness session that takes over this one (mintTaking).
+	taker harnessKey
 }
+
+// mintState says whether a harness session may take over an SDK session's
+// trace session ID. It may only if this Resolver minted the ID and no answer
+// from the catalog has named it: any other ID can belong to a harness session
+// of another state directory, or to one this Resolver has forgotten.
+type mintState uint8
+
+const (
+	// notMinted: the ID came from the catalog or from another session, or
+	// where it came from is not known. It is never taken over.
+	notMinted mintState = iota
+	// mintedHere is saved in the file, so that a restart keeps it.
+	mintedHere
+	// mintTaking: the file is being saved with the session as taker's.
+	mintTaking
+	// mintUnsaved: the mark is gone, but the file could not be written and may
+	// still have it. The ID is not taken over, and an answer that names it
+	// waits until the file is written.
+	mintUnsaved
+)
 
 // New returns an empty in-memory Resolver: nothing is persisted and entries
 // never expire. Use Open in the daemon.
@@ -146,20 +173,128 @@ func New() *Resolver {
 // Resolve returns the trace session for req, minting a UUIDv7 the first time
 // its key is seen.
 //
-// With a harness session ID, the harness key decides. The ks key is then
-// pointed at that session only if it is unmapped or maps to a session with no
-// harness key, so two harness sessions that share one ks_ token stay two
-// sessions. Without a harness session ID, the ks key decides.
+// Without a harness session ID, the ks key decides. With one, the harness key
+// decides. If the harness key is new, but its ks key names an SDK session (one
+// with no harness key), the harness session takes over that session: it keeps
+// the trace session ID the SDK was given. It does so only if this Resolver
+// minted the ID and the catalog has not named it in an answer (see mintState).
+// An ID from anywhere else can already belong to another harness session, so
+// the new one gets an ID of its own.
+//
+// The ks key is pointed at a harness session only if it is unmapped or maps to
+// a session with no harness key, so two harness sessions that share one ks_
+// token stay two sessions. A session known by its parent pid takes nothing
+// over.
 //
 // When a key is added, a persisted Resolver signals its background writer
-// and returns without waiting for file I/O; see Err for write failures.
+// and returns without waiting for file I/O; see Err for write failures. A
+// takeover is the exception: it happens at most once for an SDK session, and
+// waits until the file has it. If that write fails, the harness session gets an
+// ID of its own.
 func (r *Resolver) Resolve(req Request) (Session, error) {
 	s, changed, err := r.resolve(req)
+	if errors.Is(err, errTakeOver) {
+		s, changed, err = r.takeOver(req)
+	}
 	if changed {
 		r.signal()
 	}
 	return s, err
 }
+
+// errTakeOver is resolve's answer when req can take over an SDK session. The
+// file has to be written first, which resolve cannot do because it holds mu.
+var errTakeOver = errors.New("sessionid: an SDK session can be taken over")
+
+// takeOver makes the SDK session of req's token the harness session req names:
+// first in the file, and then in memory. So the ID is never used before a
+// restart is sure to keep it with this harness session. If the file cannot be
+// written, the harness session gets an ID of its own.
+func (r *Resolver) takeOver(req Request) (Session, bool, error) {
+	r.takeMu.Lock()
+	defer r.takeMu.Unlock()
+	s, changed, err := r.resolve(req)
+	if !errors.Is(err, errTakeOver) {
+		return s, changed, err // another caller was first
+	}
+	hk := harnessKey{kind: req.HarnessKind, native: req.HarnessSessionID}
+	kk := ksKey(sha256.Sum256([]byte(req.KSToken)))
+	r.mu.Lock()
+	e := r.sessions[r.ks[kk]]
+	if e == nil || e.minted != mintedHere {
+		r.mu.Unlock()
+		return r.resolve(req)
+	}
+	e.minted, e.taker = mintTaking, hk
+	r.touch(e, r.now())
+	r.mu.Unlock()
+
+	saveErr := r.Save()
+
+	r.mu.Lock()
+	if saveErr != nil {
+		e.minted = mintUnsaved
+	} else {
+		e.minted = notMinted
+		e.session = e.takenOver()
+		e.harnessKeyed = true
+		if r.sessions[e.session.TraceSessionID] == e {
+			r.harness[hk] = e.session.TraceSessionID
+		}
+	}
+	r.mu.Unlock()
+	return r.resolve(req)
+}
+
+// takenOver is e's session as its taker's.
+func (e *entry) takenOver() Session {
+	return Session{
+		TraceSessionID: e.session.TraceSessionID, Kind: e.taker.kind,
+		HarnessSessionID: e.taker.native, Source: SourceHarness,
+	}
+}
+
+// releaseForAnswer takes the marks of the sessions that an answer names off the
+// file. If it reports false, the answer must not be used: after a restart the
+// file would offer an ID, and a root run, that another session has by then. The
+// catalog gives the same answer to the next record.
+func (r *Resolver) releaseForAnswer(submitted, canonical uuid.UUID) bool {
+	r.mu.Lock()
+	from := r.sessions[submitted]
+	marked := from != nil && (from.minted != notMinted || r.sessions[canonical].isMarked())
+	r.mu.Unlock()
+	if !marked {
+		return true
+	}
+	r.takeMu.Lock()
+	defer r.takeMu.Unlock()
+	r.mu.Lock()
+	entries := []*entry{r.sessions[submitted], r.sessions[canonical]}
+	marked = false
+	for _, e := range entries {
+		if e.isMarked() {
+			e.minted, marked = mintUnsaved, true
+		}
+	}
+	r.mu.Unlock()
+	if !marked {
+		return true // a harness session took it over meanwhile
+	}
+	if r.Save() != nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range entries {
+		if e != nil {
+			e.minted = notMinted
+		}
+	}
+	return true
+}
+
+// isMarked reports whether the file has, or may have, e as minted here.
+func (e *entry) isMarked() bool { return e != nil && e.minted != notMinted }
 
 // resolve does the map work of Resolve and reports whether a key was added
 // that must be persisted.
@@ -183,6 +318,7 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 			return e.session, false, nil
 		}
 		e := r.mint(Session{Kind: kindCustom, HarnessSessionID: ksRef(kk), Source: SourceKS}, now)
+		e.minted = mintedHere
 		r.ks[kk] = e.session.TraceSessionID
 		return e.session, true, nil
 	}
@@ -190,22 +326,11 @@ func (r *Resolver) resolve(req Request) (s Session, changed bool, err error) {
 	hk := harnessKey{kind: req.HarnessKind, native: req.HarnessSessionID}
 	e := r.live(r.harness[hk], now)
 	if e == nil && req.KSToken != "" && !req.PIDFallback {
-		// The harness key is unbound, but the token already names a live
-		// session without a harness key — minted by GET /v1/session for an
-		// SDK caller reading its position before the collector's first
-		// stamped record. Adopt that session as the harness session instead
-		// of minting a second one: minting would move the token to the new
-		// session and orphan a harness the SDK spawned from the old one.
-		// The harness key decides which session a record lands in either
-		// way; adoption only keeps the ID the SDK saw.
-		if cur := r.live(r.ks[kk], now); cur != nil && !cur.harnessKeyed {
-			cur.session.Kind = req.HarnessKind
-			cur.session.HarnessSessionID = req.HarnessSessionID
-			cur.session.Source = SourceHarness
-			cur.harnessKeyed = true
-			r.harness[hk] = cur.session.TraceSessionID
-			r.touch(cur, now)
-			return cur.session, true, nil
+		// The token can name a session that GET /v1/session minted for an SDK
+		// caller before the first harness record was stamped. A second ID
+		// would leave a harness the SDK spawned from the first one alone.
+		if cur := r.live(r.ks[kk], now); cur != nil && !cur.harnessKeyed && (cur.minted == mintedHere || cur.minted == mintTaking) {
+			return Session{}, false, errTakeOver
 		}
 	}
 	if e == nil {
@@ -408,13 +533,15 @@ func ksRef(k ksKey) string { return "ks:" + hex.EncodeToString(k[:16]) }
 // resolves to canonical afterwards, and the session's runs move with it. If
 // canonical is already in the map, the two entries merge: canonical's runs
 // win, runs it lacks are kept, and a harness session merged into one that has
-// no native harness ID makes it that harness session. It reports whether
+// no native harness ID makes it that harness session. An SDK session that could
+// still be taken over (see mintState) first loses its mark in the file, which
+// waits for one write; if that fails, nothing changes. It reports whether
 // anything changed.
 func (r *Resolver) AdoptSession(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	return r.signalIf(r.adoptSession(submitted, canonical, false))
+	return r.releaseForAnswer(submitted, canonical) && r.signalIf(r.adoptSession(submitted, canonical, false))
 }
 
 // AdoptSDKSession is AdoptSession for an answer to a record that names no
@@ -426,7 +553,7 @@ func (r *Resolver) AdoptSDKSession(submitted, canonical uuid.UUID) bool {
 	if submitted == canonical || canonical == uuid.Nil {
 		return false
 	}
-	return r.signalIf(r.adoptSession(submitted, canonical, true))
+	return r.releaseForAnswer(submitted, canonical) && r.signalIf(r.adoptSession(submitted, canonical, true))
 }
 
 // signalIf signals the background writer if changed, and returns changed.
@@ -444,6 +571,9 @@ func (r *Resolver) adoptSession(submitted, canonical uuid.UUID, sdkOnly bool) bo
 	if !ok || sdkOnly && e.harnessKeyed {
 		return false
 	}
+	// The catalog has named canonical, so it can be another session's by now,
+	// also when it was minted here.
+	e.minted = notMinted
 	delete(r.sessions, submitted)
 	if into, ok := r.sessions[canonical]; ok {
 		for k, v := range e.runs {
@@ -459,6 +589,7 @@ func (r *Resolver) adoptSession(submitted, canonical uuid.UUID, sdkOnly bool) bo
 		}
 		into.used = max(into.used, e.used)
 		into.harnessKeyed = into.harnessKeyed || e.harnessKeyed
+		into.minted = notMinted
 		if e.session.Source == SourceHarness && into.session.Source != SourceHarness {
 			into.session = e.session
 			into.session.TraceSessionID = canonical

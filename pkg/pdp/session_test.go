@@ -79,6 +79,325 @@ func TestSessionGroupsAreCopiedAtCreateAndGet(t *testing.T) {
 	}
 }
 
+func TestSelectSnapshotMinimizesActiveSubjectBeforeEnd(t *testing.T) {
+	s := NewSessions()
+	id, err := s.Create(Subject{
+		AgentID: "agent-snapshot", SubjectKind: "user", UserID: "u-snapshot",
+		Email: "snapshot@example.test", Source: "discord", ExternalID: "external-snapshot",
+		Status: StatusUnlinked, Token: "private-token",
+		Groups: []string{"original"}, Enrollment: []byte(`{"code":"original"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, ok := s.selectSnapshot(id)
+	if !ok || snapshot.AgentID != "agent-snapshot" || snapshot.SubjectKind != "user" || snapshot.UserID != "u-snapshot" ||
+		snapshot.Email != "snapshot@example.test" || snapshot.Source != "discord" || snapshot.ExternalID != "external-snapshot" ||
+		snapshot.Status != StatusUnlinked || len(snapshot.Groups) != 1 || snapshot.Groups[0] != "original" {
+		t.Fatalf("selectSnapshot omitted included fields: %+v, %t", snapshot, ok)
+	}
+	if snapshot.Token != "" || snapshot.Enrollment != nil {
+		t.Fatalf("selector returned private fields: token=%q enrollment=%q", snapshot.Token, snapshot.Enrollment)
+	}
+	snapshot.Groups[0] = "mutated"
+	second, ok := s.selectSnapshot(id)
+	if !ok || second.Status != StatusUnlinked || second.Token != "" || second.Enrollment != nil || second.Groups[0] != "original" {
+		t.Fatalf("snapshot mutation changed stored subject or fields leaked: %+v, live=%t", second, ok)
+	}
+	stored, ok := s.Get(id)
+	if !ok || stored.Token != "private-token" || string(stored.Enrollment) != `{"code":"original"}` || stored.Groups[0] != "original" {
+		t.Fatalf("selector changed stored subject: %+v, live=%t", stored, ok)
+	}
+	if !s.EndID(id) {
+		t.Fatal("EndID did not end selected entry")
+	}
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected an entry after EndID")
+	}
+}
+
+func TestSelectSnapshotRejectsRevokedAndRunsEndHookOutsideLocks(t *testing.T) {
+	s := NewSessions()
+	id, err := s.Create(Subject{UserID: "u-revoked", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.revokeIf(func(Subject) bool { return true })
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected a revoked session")
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	s.OnEnd(func(got string) {
+		if got != id {
+			t.Errorf("end hook id %q, want %q", got, id)
+		}
+		close(entered)
+		<-release
+	})
+	done := make(chan bool, 1)
+	go func() { done <- s.EndID(id) }()
+	<-entered
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected while the end hook was blocked")
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("EndID did not end revoked entry")
+	}
+}
+
+func TestSelectSnapshotExpiryPreservesRecycleMarker(t *testing.T) {
+	s := NewSessions()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return now })
+	id, err := s.Create(Subject{UserID: "u-expired", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(SessionMaxAge)
+	if _, ok := s.selectSnapshot(id); ok {
+		t.Fatal("selected a max-age-expired session")
+	}
+	if !s.ConsumeRecycled(id) || s.ConsumeRecycled(id) {
+		t.Fatal("max-age recycle marker was not one-shot")
+	}
+}
+
+// pauseNextSelection uses the supported clock injection point, which
+// selectSnapshot calls after acquiring both lifecycle and entry locks.
+func pauseNextSelection(t *testing.T, s *Sessions) (<-chan struct{}, func()) {
+	t.Helper()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	clock := s.now
+	var once sync.Once
+	releaseSelection := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseSelection)
+	var selectionOnce sync.Once
+	s.SetNow(func() time.Time {
+		selectionOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+		return clock()
+	})
+	return entered, releaseSelection
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestSelectSnapshotLifecycleInterleavings(t *testing.T) {
+	// In selector-first cases, the barrier proves selectSnapshot owns both
+	// locks; competitor goroutine start is not independently proven. Reverse
+	// order cases below are deliberately sequential, not concurrent races.
+	t.Run("selection precedes EndID", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "selected-generation", Status: StatusLinked})
+		entered, release := pauseNextSelection(t, s)
+		type result struct {
+			sub Subject
+			ok  bool
+		}
+		selected := make(chan result, 1)
+		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
+		waitForSignal(t, entered, "selector barrier")
+		ended := make(chan bool, 1)
+		go func() { ended <- s.EndID(id) }()
+		release()
+		got := <-selected
+		if !got.ok || got.sub.UserID != "selected-generation" || !<-ended {
+			t.Fatalf("selection-first results = %+v, end=%v", got, s.Exists(id))
+		}
+	})
+
+	t.Run("EndID precedes selection", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "ended-generation", Status: StatusLinked})
+		if !s.EndID(id) {
+			t.Fatal("EndID failed")
+		}
+		if _, ok := s.selectSnapshot(id); ok {
+			t.Fatal("selected after EndID")
+		}
+	})
+
+	t.Run("selection precedes replacement", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "old-generation", Status: StatusLinked})
+		oldValue, _ := s.byID.Load(id)
+		old := oldValue.(*idSession)
+		entered, release := pauseNextSelection(t, s)
+		type result struct {
+			sub Subject
+			ok  bool
+		}
+		selected := make(chan result, 1)
+		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
+		waitForSignal(t, entered, "selector barrier")
+		replacementNow := time.Now().UnixNano()
+		replacement := &idSession{sub: Subject{UserID: "new-generation", Status: StatusLinked}, startedAt: replacementNow}
+		replacement.lastUsed.Store(replacementNow)
+		replaced := make(chan struct{})
+		go func() { s.insert(id, replacement); close(replaced) }()
+		release()
+		got := <-selected
+		<-replaced
+		current, exists := s.byID.Load(id)
+		if !got.ok || got.sub.UserID != "old-generation" || !exists || current != replacement || current == old {
+			t.Fatalf("selection/replacement generations = %+v, current=%+v", got, current)
+		}
+	})
+
+	t.Run("replacement precedes selection", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "old-generation", Status: StatusLinked})
+		replacement := &idSession{sub: Subject{UserID: "new-generation", Status: StatusLinked}, startedAt: s.now().UnixNano()}
+		replacement.lastUsed.Store(s.now().UnixNano())
+		s.insert(id, replacement)
+		got, ok := s.selectSnapshot(id)
+		if !ok || got.UserID != "new-generation" {
+			t.Fatalf("selected %+v, %t", got, ok)
+		}
+	})
+
+	t.Run("selection precedes revoke", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "u-race", Status: StatusLinked})
+		entered, release := pauseNextSelection(t, s)
+		type result struct {
+			sub Subject
+			ok  bool
+		}
+		selected := make(chan result, 1)
+		go func() { sub, ok := s.selectSnapshot(id); selected <- result{sub, ok} }()
+		waitForSignal(t, entered, "selector barrier")
+		revoked := make(chan struct{})
+		go func() { s.revokeIf(func(Subject) bool { return true }); close(revoked) }()
+		release()
+		got := <-selected
+		<-revoked
+		if !got.ok || got.sub.Status != StatusLinked {
+			t.Fatalf("selection-first result = %+v", got)
+		}
+		if got, ok := s.selectSnapshot(id); ok || got.Status != "" {
+			t.Fatalf("post-revoke selection = %+v, %t", got, ok)
+		}
+	})
+
+	t.Run("revoke precedes selection", func(t *testing.T) {
+		s := NewSessions()
+		id, _ := s.Create(Subject{UserID: "u-race", Status: StatusLinked})
+		s.revokeIf(func(Subject) bool { return true })
+		if _, ok := s.selectSnapshot(id); ok {
+			t.Fatal("selected after revoke")
+		}
+	})
+}
+
+func TestSelectSnapshotExpiryMarkerAndHooksAreDeterministic(t *testing.T) {
+	t.Run("expiry while selector owns locks publishes exact marker", func(t *testing.T) {
+		s := NewSessions()
+		var now atomic.Int64
+		now.Store(time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC).UnixNano())
+		s.SetNow(func() time.Time { return time.Unix(0, now.Load()) })
+		id, _ := s.Create(Subject{UserID: "expired-generation", Status: StatusLinked})
+		entryValue, _ := s.byID.Load(id)
+		entry := entryValue.(*idSession)
+		entered, release := pauseNextSelection(t, s)
+		endedHook, recycledHook := make(chan struct{}), make(chan struct{})
+		s.OnEnd(func(got string) {
+			if got != id {
+				t.Errorf("onEnd id=%q", got)
+			}
+			close(endedHook)
+		})
+		s.OnRecycle(func(got string) {
+			if got != id {
+				t.Errorf("onRecycle id=%q", got)
+			}
+			close(recycledHook)
+		})
+		result := make(chan bool, 1)
+		go func() { _, ok := s.selectSnapshot(id); result <- ok }()
+		waitForSignal(t, entered, "selector barrier")
+		now.Add(int64(SessionMaxAge))
+		recycleResult := make(chan bool, 1)
+		go func() { recycleResult <- s.recycle(id, entry) }()
+		release()
+		if <-result {
+			t.Fatal("selected max-age-expired generation")
+		}
+		if <-recycleResult {
+			t.Fatal("losing recycle removed an already recycled generation")
+		}
+		waitForSignal(t, endedHook, "end hook")
+		waitForSignal(t, recycledHook, "recycle hook")
+		if !s.ConsumeRecycled(id) || s.ConsumeRecycled(id) {
+			t.Fatal("expected one exact recycle marker")
+		}
+	})
+
+	t.Run("replacement clears old marker and selected replacement is exact", func(t *testing.T) {
+		s := NewSessions()
+		now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+		s.SetNow(func() time.Time { return now })
+		id, _ := s.Create(Subject{UserID: "expired-generation", Status: StatusLinked})
+		now = now.Add(SessionMaxAge)
+		if _, ok := s.selectSnapshot(id); ok {
+			t.Fatal("selected expired generation")
+		}
+		replacement := &idSession{sub: Subject{UserID: "replacement-generation", Status: StatusLinked}, startedAt: now.UnixNano()}
+		replacement.lastUsed.Store(now.UnixNano())
+		s.insert(id, replacement)
+		got, ok := s.selectSnapshot(id)
+		if !ok || got.UserID != "replacement-generation" || s.ConsumeRecycled(id) {
+			t.Fatalf("replacement selection=%+v, %t; stale marker survived", got, ok)
+		}
+	})
+
+	t.Run("selector expiry hooks reenter after locks and marker publication", func(t *testing.T) {
+		s := NewSessions()
+		now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+		s.SetNow(func() time.Time { return now })
+		id, _ := s.Create(Subject{UserID: "expired-generation", Status: StatusLinked})
+		now = now.Add(SessionMaxAge)
+		onEnd, onRecycle := make(chan struct{}), make(chan struct{})
+		s.OnEnd(func(got string) {
+			if got != id || !s.ConsumeRecycled(id) {
+				t.Errorf("onEnd did not observe published marker for %q", got)
+			}
+			close(onEnd)
+		})
+		s.OnRecycle(func(got string) {
+			if got != id {
+				t.Errorf("onRecycle id=%q", got)
+			}
+			if _, ok := s.selectSnapshot(id); ok {
+				t.Error("reentrant hook selected removed entry")
+			}
+			close(onRecycle)
+		})
+		if _, ok := s.selectSnapshot(id); ok {
+			t.Fatal("selected expired generation")
+		}
+		<-onEnd
+		<-onRecycle
+		if s.ConsumeRecycled(id) {
+			t.Fatal("hook did not consume the one-shot marker")
+		}
+	})
+}
+
 func TestSessionsDoNotStoreEmptyDefaultSession(t *testing.T) {
 	s := NewSessions()
 	if err := s.Start(Subject{UserID: "u-default", Status: StatusLinked}); err == nil {

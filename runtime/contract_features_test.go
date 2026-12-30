@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -33,6 +35,36 @@ func TestCatalogFeatures(t *testing.T) {
 		go func() { defer wg.Done(); _ = f.Has(FeatureOutcomeV1) }()
 	}
 	wg.Wait()
+}
+
+// Only an answer changes the features, and each answer replaces all of them.
+func TestCatalogFeaturesUpdateFrom(t *testing.T) {
+	var f CatalogFeatures
+	var answer *Identity
+	var refused error
+	ask := f.UpdateFrom(func(context.Context) (*Identity, error) { return answer, refused })
+	for _, step := range []struct {
+		name    string
+		answer  *Identity
+		refused error
+		want    []string
+	}{
+		{"an answer", &Identity{ContractFeatures: []string{FeatureTraceRefV1}}, nil, []string{FeatureTraceRefV1}},
+		{"no answer", nil, errors.New("429"), []string{FeatureTraceRefV1}},
+		{"an answer without an identity", nil, nil, []string{FeatureTraceRefV1}},
+		{"another list", &Identity{ContractFeatures: []string{FeatureOutcomeV1}}, nil, []string{FeatureOutcomeV1}},
+		{"an empty list", &Identity{}, nil, nil},
+	} {
+		answer, refused = step.answer, step.refused
+		if id, err := ask(t.Context()); id != step.answer || err != step.refused {
+			t.Errorf("%s: got (%v, %v), want it passed on", step.name, id, err)
+		}
+		for _, name := range []string{FeatureTraceRefV1, FeatureOutcomeV1} {
+			if got, want := f.Has(name), slices.Contains(step.want, name); got != want {
+				t.Errorf("after %s: %s = %v, want %v", step.name, name, got, want)
+			}
+		}
+	}
 }
 
 func TestWhoAmIDecodesContractFeatures(t *testing.T) {

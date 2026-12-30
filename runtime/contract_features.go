@@ -1,6 +1,9 @@
 package runtime
 
-import "sync/atomic"
+import (
+	"context"
+	"sync/atomic"
+)
 
 // Catalog contract features. A catalog advertises the features
 // it accepts on GET /api/v1/runtime/whoami and in heartbeat responses; the
@@ -42,6 +45,23 @@ func (f *CatalogFeatures) Set(features []string) {
 		m[name] = struct{}{}
 	}
 	f.set.Store(&m)
+}
+
+// UpdateFrom wraps ask, a request for the identity to the control plane: the
+// features of each answer replace the ones before, an empty list and the answer
+// after a move to another workspace included. No answer changes nothing.
+//
+// Send every identity request through it, and set the features from no other
+// identity. The one stored with the policy bundle names no features, and the
+// refresher can pass it on after the first answer.
+func (f *CatalogFeatures) UpdateFrom(ask func(context.Context) (*Identity, error)) func(context.Context) (*Identity, error) {
+	return func(ctx context.Context) (*Identity, error) {
+		identity, err := ask(ctx)
+		if err == nil && identity != nil {
+			f.Set(identity.ContractFeatures)
+		}
+		return identity, err
+	}
 }
 
 // Has reports whether feature was in the last advertised list.

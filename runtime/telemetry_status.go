@@ -12,6 +12,10 @@ type firstPartyDeliveryStatusProvider interface {
 	DeliveryStatus() diagnostics.FirstPartyDeliveryStatus
 }
 
+type piRunSpanStatusProvider interface {
+	PiRunSpanStatus() diagnostics.PiRunSpanDeliveryStatus
+}
+
 type telemetryStatusResponse = diagnostics.FirstPartyTelemetryStatus
 
 func (l *LocalPDP) SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured bool) {
@@ -72,6 +76,10 @@ func (l *LocalPDP) handleTelemetryStatus(w http.ResponseWriter) {
 		status.Delivery = provider.DeliveryStatus()
 	} else {
 		status.Delivery = diagnostics.FirstPartyDeliveryStatus{LastResult: "unavailable"}
+	}
+	status.RunSpans = diagnostics.PiRunSpanDeliveryStatus{Configured: l.piRunLifecycle != nil, LastResult: "unavailable"}
+	if provider, ok := l.piRunLifecycle.(piRunSpanStatusProvider); ok {
+		status.RunSpans = provider.PiRunSpanStatus()
 	}
 
 	w.Header().Set("Content-Type", "application/json")

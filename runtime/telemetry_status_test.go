@@ -16,10 +16,11 @@ func TestTelemetryStatusIsSocketOnlyAndTracksValidReceipts(t *testing.T) {
 	local.identity.Store(&Identity{FirstPartyDiagnosticsEnabled: true, DiagnosticsPolicyFetchedAt: time.Now().UTC()})
 	local.SetFirstPartyTelemetryConfig(false, true)
 	local.SetFirstPartyDiagnosticsRecorder(&recordingFirstPartyDiagnostics{})
+	local.SetPiRunLifecycleRecorder(diagnostics.NewPiRunSpanExporter(func() bool { return true }, "", "fake-token"))
 	socketHandler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
 
 	status := readTelemetryStatus(t, socketHandler)
-	if status.State != "enabled" || status.Eligibility != "enabled" || !status.RelayConfigured || status.RecordsReceived != 0 {
+	if status.State != "enabled" || status.Eligibility != "enabled" || !status.RelayConfigured || status.RecordsReceived != 0 || !status.RunSpans.Configured || status.RunSpans.LastResult != "none" {
 		t.Fatalf("initial status = %+v", status)
 	}
 
@@ -32,6 +33,15 @@ func TestTelemetryStatusIsSocketOnlyAndTracksValidReceipts(t *testing.T) {
 	status = readTelemetryStatus(t, socketHandler)
 	if status.RecordsReceived != 1 || status.LastRecordReceivedAt == nil {
 		t.Fatalf("receipt missing from status: %+v", status)
+	}
+	runResponse := httptest.NewRecorder()
+	socketHandler.ServeHTTP(runResponse, firstPartyDiagnosticRequest(diagnostics.PiRunLifecyclePath, piRunBody))
+	if runResponse.Code != http.StatusNoContent {
+		t.Fatalf("run lifecycle status=%d body=%q", runResponse.Code, runResponse.Body.String())
+	}
+	status = readTelemetryStatus(t, socketHandler)
+	if status.RunSpans.EventsReceived != 1 || status.RunSpans.StartsAccepted != 1 || status.RunSpans.PendingStarts != 1 || status.RunSpans.EventsRejected != 0 {
+		t.Fatalf("run span status missing lifecycle counts: %+v", status.RunSpans)
 	}
 	if strings.Contains(response.Body.String(), "bash") {
 		t.Fatalf("status route leaked event data: %q", response.Body.String())

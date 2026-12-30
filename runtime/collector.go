@@ -37,8 +37,10 @@ type DecisionFlushResult struct {
 	// CatalogRejection is the catalog's error for the last rejected record
 	// (status, reason, message). It never carries record contents.
 	CatalogRejection string
+	// Unsent lists the records that are too large for a request.
+	Unsent []UnsentRecord
 	// Canonical lists the trace sessions and agent runs the catalog kept in
-	// place of the ones submitted (first wins, ADR-054 §2).
+	// place of the ones submitted (the first accepted IDs win).
 	Canonical CanonicalIDs
 }
 
@@ -133,9 +135,10 @@ func decisionFlushResponseError(resp *http.Response) error {
 // and its 400 body names the failed check, not the record at fault (the
 // audit_records handler answers "invalid request body" without pointing at a
 // record), so one record the catalog will never accept — for example an empty
-// invoking_subject on an older catalog build — would hold the spool forever
-// (HAI-928). A batch the catalog rejects is therefore split in halves until
-// each rejected record stands alone and is quarantined; the rest ship.
+// invoking_subject on an older catalog build — would hold the spool forever.
+// A batch the catalog rejects is therefore split in halves until
+// each rejected record stands alone and is quarantined, or listed in Unsent if
+// it is too large; the rest ship.
 func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (DecisionFlushResult, error) {
 	var res DecisionFlushResult
 	if err := c.flushIsolatingRejects(ctx, records, &res); err != nil {
@@ -146,7 +149,8 @@ func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (D
 
 // flushIsolatingRejects sends records and, when the catalog rejects their
 // contents, bisects them until each rejected record stands alone and is
-// quarantined. Errors that are not record rejections are returned unchanged.
+// quarantined, or kept if it is too large. Errors that are not record
+// rejections are returned unchanged.
 func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []DecisionEvent, res *DecisionFlushResult) error {
 	n, canonical, err := c.flushChunk(ctx, records)
 	if err == nil {
@@ -159,6 +163,16 @@ func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []D
 		return err
 	}
 	if len(records) == 1 {
+		if answer := tooLarge(err); answer != "" {
+			// The record as it would have been sent: a line in an application's
+			// own format can hold plain arguments, and the file is never deleted.
+			raw, err := json.Marshal(records[0])
+			if err != nil {
+				return fmt.Errorf("marshal large decision: %w", err)
+			}
+			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer, Record: raw})
+			return nil
+		}
 		res.quarantine(quarantineCatalogRejected, 1)
 		res.CatalogRejection = fmt.Sprintf("status %d %s", httpErr.statusCode, httpErr.detail())
 		return nil
@@ -728,7 +742,7 @@ type Collector struct {
 	HarnessAuditClient HarnessAuditFlushClient
 	CredentialClient   CredentialFlushClient
 	// trace stamps decision and harness_tool records with their trace
-	// session (ADR-054). Nil in the standalone `kei-proxy collector`, which
+	// session. Nil in the standalone `kei-proxy collector`, which
 	// does not own the state directory; see EnableTraceStamping.
 	trace *TraceStamper
 	// Owner, when set, keeps records of another installation from being sent.
@@ -1150,6 +1164,7 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 				"path", c.jsonlPath, "reason", reason, "records", res.Quarantined[reason], "catalog_error", res.CatalogRejection)
 		}
 		skipped.addDecisionQuarantined(res.Quarantined)
+		skipped.unsent = append(skipped.unsent, res.Unsent...)
 		if err := c.observeCanonicalSessionsDecision(b.decisions, res.Canonical); err != nil {
 			return 0, fmt.Errorf("persist canonical decision session acknowledgements: %w", err)
 		}
