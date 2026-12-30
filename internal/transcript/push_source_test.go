@@ -2,7 +2,10 @@ package transcript
 
 import (
 	"context"
+	"crypto/mldsa"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
+	"github.com/HaikeiLabs/kei-connector-runtime/seal"
 )
 
 const pushTestRun = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"
@@ -146,6 +150,37 @@ func TestPushSourceEpochFenceDropsStaleAndDisabledSpoolEntries(t *testing.T) {
 	}
 }
 
+func TestEnabledEpochFenceSkipsUnchangedScanAndQuarantinesMalformedLine(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(backlog.dir, "sdk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	if err := os.WriteFile(path, []byte("{torn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatalf("unchanged epoch rescanned spool: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unchanged epoch changed source: %v", err)
+	}
+	cfg.Epoch = 2
+	if err := backlog.DiscardStaleTranscriptCapture(context.Background(), cfg); err != nil {
+		t.Fatalf("malformed source disabled capture during epoch fence: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("malformed source line was not quarantined: %v", err)
+	}
+}
+
 func TestPushSourceRejectsRuntimeTokenLeakBeforeSpool(t *testing.T) {
 	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4096, false, nil)
 	if err != nil {
@@ -189,11 +224,198 @@ func TestPushSourceChargesSpoolAgainstBacklogCap(t *testing.T) {
 	}
 	source := enabledPushSource(t, backlog, 1)
 	encoded, _ := json.Marshal(string(make([]byte, 100)))
-	record := json.RawMessage(`{"trace":{"agent_run_id":"` + pushTestRun + `"},"native":{"text":` + string(encoded) + `}}`)
+	record := json.RawMessage(`{"trace":{"agent_run_id":"` + pushTestRun + `"},"record_seq":1,"native":{"text":` + string(encoded) + `}}`)
 	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{record}); err == nil {
 		t.Fatal("expected spool cap overflow")
 	}
 	if _, err := os.Stat(filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("overflow left spool file: %v", err)
+	}
+}
+
+func pushPipelineForTest(t *testing.T, epoch uint64) PushPipeline {
+	t.Helper()
+	public, _, err := seal.GenerateRecipientKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := seal.EncodeRecipientPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := seal.ParseRecipientPublicKey("push-recipient", encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	signer, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := keiruntime.NewCanonicalSessionRegistry()
+	if err := registry.ObserveTraceFlush(nil, nil, keiruntime.CanonicalIDs{Sessions: []keiruntime.CanonicalID{{Submitted: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", Canonical: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"}}}); err != nil {
+		t.Fatal(err)
+	}
+	return PushPipeline{
+		Settings:   func() EffectiveSettings { return EffectiveSettings{Known: true, Enabled: true, Epoch: epoch} },
+		Canonical:  registry,
+		Sealer:     Sealer{PipelineVersion: PipelineVersion, DigestKeyID: "dk_test", DigestKey: []byte("push-digest-key"), SignerKeyID: "sk_test", Signer: signer},
+		Binding:    seal.Binding{InstallationID: "installation_test", OrgID: "org_test", WorkspaceID: "workspace_test"},
+		Recipients: []seal.RecipientPublicKey{recipient},
+		Now:        func() time.Time { return time.Now().Add(2 * time.Minute) },
+	}
+}
+
+func pushTestRecord(seq uint64, text string) json.RawMessage {
+	return json.RawMessage(`{"v":1,"trace":{"trace_session_id":"0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e","agent_run_id":"` + pushTestRun + `","parent_agent_run_id":null,"linkage":"none"},"source_id":"sdk:` + pushTestRun + `","record_seq":` + fmt.Sprint(seq) + `,"harness_kind":"sdk","role":"agent","kind":"message","native":{"text":"` + text + `"}}`)
+}
+
+func TestPushSourceRecordSeqRetryIsIdempotentAndTornTailIsQuarantined(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	first := pushTestRecord(1, "first")
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "different retry payload")}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(backlog.dir, "sdk", pushTestRun+".jsonl")
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"epoch":1,"record":`); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "second")}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := source.ReadPushSourceEntries(pushTestRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("spool entries=%d, want two unique record_seq values", len(entries))
+	}
+	if got := backlog.DropCounts()["torn_source_record"]; got != 1 {
+		t.Fatalf("torn source drop count=%d, want 1", got)
+	}
+	if strings.Contains(string(entries[0].Record), "different retry payload") {
+		t.Fatal("duplicate record_seq replaced the original record")
+	}
+}
+
+func TestPushSourceTailIntervalAndReplacement(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	pipeline := pushPipelineForTest(t, 1)
+	clock := time.Now().Add(2 * time.Minute)
+	pipeline.Now = func() time.Time { return clock }
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(1, "first")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, []json.RawMessage{pushTestRecord(2, "second")}); err != nil {
+		t.Fatal(err)
+	}
+	clock = time.Now().Add(5 * time.Minute)
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	stillFirst, _, err := backlog.Oldest()
+	if err != nil || stillFirst.Metadata.ContentDigest != first.Metadata.ContentDigest {
+		t.Fatalf("tail changed before 10-minute interval: item=%+v err=%v", stillFirst.Metadata, err)
+	}
+	clock = time.Now().Add(12 * time.Minute)
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := backlog.entriesLocked()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("tail backlog entries=%d err=%v; want one replaceable tail", len(items), err)
+	}
+	updated, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Metadata.LastRecordSeq != 2 || updated.Metadata.ContentDigest == first.Metadata.ContentDigest {
+		t.Fatalf("tail was not replaced with new records: %+v", updated.Metadata)
+	}
+}
+
+func TestPushSourceCursorProcessesLargeFilesInBoundedChunksAndSkipsConsumedTail(t *testing.T) {
+	backlog, err := NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 16<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := enabledPushSource(t, backlog, 1)
+	pipeline := pushPipelineForTest(t, 1)
+	for start := uint64(1); start <= 2100; start += 100 {
+		end := start + 100
+		if end > 2101 {
+			end = 2101
+		}
+		batch := make([]json.RawMessage, 0, end-start)
+		for seq := start; seq < end; seq++ {
+			batch = append(batch, pushTestRecord(seq, "payload"))
+		}
+		if err := source.AppendTranscriptRecords(context.Background(), pushTestRun, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := backlog.entriesLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("sealed backlog chunks=%d, want a 2,000-record chunk and one tail", len(items))
+	}
+	first, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Metadata.RecordCount != MaxChunkRecords || first.Metadata.ChunkSeq != 0 || first.Metadata.Tail {
+		t.Fatalf("first chunk metadata=%+v", first.Metadata)
+	}
+	if err := backlog.Remove(filepath.Join(backlog.dir, items[0].name)); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := backlog.Oldest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Metadata.RecordCount != 100 || second.Metadata.ChunkSeq != 1 || !second.Metadata.Tail {
+		t.Fatalf("tail chunk metadata=%+v", second.Metadata)
+	}
+	if err := backlog.Remove(filepath.Join(backlog.dir, items[1].name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ProcessPushSource(context.Background(), pushTestRun, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := backlog.Oldest(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("consumed records were re-enqueued: %v", err)
 	}
 }

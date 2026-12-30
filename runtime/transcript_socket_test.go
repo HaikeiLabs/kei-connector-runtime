@@ -15,6 +15,33 @@ func (f transcriptPushFunc) AppendTranscriptRecords(ctx context.Context, run str
 	return f(ctx, run, records)
 }
 
+func TestTranscriptSocketTypedPushErrorsExposeRetryDisposition(t *testing.T) {
+	local := NewLocalPDP(nil, nil)
+	defer local.Close()
+	pushErr := &TranscriptPushError{Status: http.StatusBadRequest, Code: "invalid_record", Message: "record is invalid"}
+	local.SetTranscriptPushSource(transcriptPushFunc(func(context.Context, string, []json.RawMessage) error { return pushErr }))
+	h := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body, err := json.Marshal(map[string]any{"agent_run_id": "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70", "records": []any{map[string]any{"trace": map[string]any{"agent_run_id": "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(string(body)))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	permanent := request()
+	if permanent.Code != http.StatusBadRequest || permanent.Header().Get("Retry-After") != "" {
+		t.Fatalf("permanent response status=%d retry-after=%q", permanent.Code, permanent.Header().Get("Retry-After"))
+	}
+	pushErr = &TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "backlog_busy", Message: "retry later", Retryable: true}
+	retryable := request()
+	if retryable.Code != http.StatusServiceUnavailable || retryable.Header().Get("Retry-After") != "30" {
+		t.Fatalf("retryable response status=%d retry-after=%q body=%s", retryable.Code, retryable.Header().Get("Retry-After"), retryable.Body.String())
+	}
+}
+
 func TestTranscriptSocketRouteAuthenticatesBoundsAndEnforcesRun(t *testing.T) {
 	local := NewLocalPDP(nil, nil)
 	defer local.Close()

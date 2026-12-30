@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -24,6 +27,7 @@ import (
 type PushSource struct {
 	backlog     *DurableBacklog
 	coordinator *keiruntime.TranscriptCaptureCoordinator
+	mu          sync.Mutex
 }
 
 type pushSourceEntry struct {
@@ -33,9 +37,10 @@ type pushSourceEntry struct {
 }
 
 type pushRequest struct {
-	RunID      string            `json:"run_id"`
-	Records    []json.RawMessage `json:"records"`
-	Redactions []map[string]int  `json:"redactions,omitempty"`
+	RunID         string            `json:"run_id"`
+	Records       []json.RawMessage `json:"records"`
+	Redactions    []map[string]int  `json:"redactions,omitempty"`
+	SessionClosed bool              `json:"session_closed,omitempty"`
 }
 
 // SetCaptureCoordinator makes socket admissions share the heartbeat's epoch
@@ -44,13 +49,33 @@ func (s *PushSource) SetCaptureCoordinator(coordinator *keiruntime.TranscriptCap
 	s.coordinator = coordinator
 }
 
+func pushPermanent(status int, code, message string) error {
+	return &keiruntime.TranscriptPushError{Status: status, Code: code, Message: message}
+}
+
+func pushRetryable(_ error) error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_spool_unavailable", Message: "transcript spool append failed", Retryable: true}
+}
+
+func classifyCaptureError(err error) error {
+	switch {
+	case errors.Is(err, keiruntime.ErrTranscriptCaptureDisabled):
+		return pushPermanent(http.StatusConflict, "transcript_capture_disabled", "transcript capture is not enabled")
+	case errors.Is(err, keiruntime.ErrTranscriptCaptureStale):
+		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+	default:
+		return pushRetryable(err)
+	}
+}
+
 func (s *PushSource) RedactTranscript(_ context.Context, payload []byte) ([]byte, string, error) {
 	var request pushRequest
-	if err := json.Unmarshal(payload, &request); err != nil || request.RunID == "" || len(request.Records) == 0 {
+	if err := json.Unmarshal(payload, &request); err != nil || request.RunID == "" || (len(request.Records) == 0 && !request.SessionClosed) {
 		return nil, "", errors.New("invalid SDK transcript push payload")
 	}
 	var out pushRequest
 	out.RunID = request.RunID
+	out.SessionClosed = request.SessionClosed
 	out.Records = make([]json.RawMessage, 0, len(request.Records))
 	out.Redactions = make([]map[string]int, 0, len(request.Records))
 	for _, record := range request.Records {
@@ -74,7 +99,7 @@ func (s *PushSource) AppendTranscriptCapture(ctx context.Context, captured []byt
 		return errors.New("invalid epoch-fenced SDK transcript capture")
 	}
 	var request pushRequest
-	if err := json.Unmarshal(capture.Payload, &request); err != nil || len(request.Records) == 0 || len(request.Redactions) != len(request.Records) {
+	if err := json.Unmarshal(capture.Payload, &request); err != nil || (len(request.Records) == 0 && !request.SessionClosed) || len(request.Redactions) != len(request.Records) {
 		return errors.New("invalid redacted SDK transcript capture payload")
 	}
 	for _, counts := range request.Redactions {
@@ -84,7 +109,7 @@ func (s *PushSource) AppendTranscriptCapture(ctx context.Context, captured []byt
 			}
 		}
 	}
-	return s.appendRedactedRecords(ctx, request.RunID, request.Records, request.Redactions, capture.Epoch)
+	return s.appendRedactedRecords(ctx, request.RunID, request.Records, request.Redactions, capture.Epoch, request.SessionClosed)
 }
 
 func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
@@ -98,51 +123,106 @@ func NewPushSource(backlog *DurableBacklog) (*PushSource, error) {
 }
 
 func (s *PushSource) AppendTranscriptRecords(ctx context.Context, runID string, records []json.RawMessage) error {
+	return s.PushTranscriptSession(ctx, runID, records, false)
+}
+
+// PushTranscriptSession appends a final batch and optionally records the SDK's
+// close signal. Duplicate record_seq values already on disk are ignored.
+func (s *PushSource) PushTranscriptSession(ctx context.Context, runID string, records []json.RawMessage, closed bool) error {
 	if s.coordinator == nil {
-		return errors.New("transcript capture coordinator unavailable")
+		return pushRetryable(errors.New("transcript capture coordinator unavailable"))
 	}
 	parsedRunID, err := uuid.Parse(runID)
-	if err != nil || parsedRunID.String() != runID || len(records) == 0 {
-		return errors.New("canonical run ID and records are required")
+	if err != nil || parsedRunID.String() != runID || (len(records) == 0 && !closed) {
+		return pushPermanent(http.StatusBadRequest, "invalid_transcript_request", "canonical run ID and records are required")
 	}
+	var lastSeq uint64
 	for _, record := range records {
 		var envelope struct {
 			Trace struct {
 				AgentRunID string `json:"agent_run_id"`
 			} `json:"trace"`
+			RecordSeq uint64 `json:"record_seq"`
 		}
-		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID {
-			return errors.New("invalid, oversized, or mismatched transcript record")
+		if len(record) == 0 || len(record) > keiruntime.MaxTranscriptSocketRequestBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID || envelope.RecordSeq == 0 || envelope.RecordSeq <= lastSeq {
+			return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "records must be valid, ordered, and belong to agent_run_id")
 		}
+		lastSeq = envelope.RecordSeq
+	}
+	if len(records) == 0 {
+		admission, err := s.coordinator.AdmitSession()
+		if err != nil {
+			return classifyCaptureError(err)
+		}
+		return s.coordinator.CommitCapture(admission.Epoch, func() error { return s.closeSourceLocked(runID, admission.Epoch) })
 	}
 	admission, err := s.coordinator.AdmitSession()
 	if err != nil {
-		return err
+		return classifyCaptureError(err)
 	}
-	payload, err := json.Marshal(pushRequest{RunID: runID, Records: records})
+	payload, err := json.Marshal(pushRequest{RunID: runID, Records: records, SessionClosed: closed})
 	if err != nil {
-		return err
+		return pushRetryable(err)
 	}
-	return s.coordinator.Capture(ctx, admission, payload, s, s)
+	if err := s.coordinator.Capture(ctx, admission, payload, s, s); err != nil {
+		return classifyCaptureError(err)
+	}
+	return nil
 }
 
-func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, records []json.RawMessage, redactions []map[string]int, epoch uint64) error {
+func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, records []json.RawMessage, redactions []map[string]int, epoch uint64, closed bool) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return pushRetryable(err)
 	}
 	parsedRunID, err := uuid.Parse(runID)
-	if err != nil || parsedRunID.String() != runID || len(records) == 0 || epoch == 0 {
-		return errors.New("canonical run ID, capture epoch, and records are required")
+	if err != nil || parsedRunID.String() != runID || epoch == 0 {
+		return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "canonical run ID and capture epoch are required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cursor, err := s.loadPushCursor(runID)
+	if err != nil {
+		return pushRetryable(err)
+	}
+	if cursor.Epoch != 0 && cursor.Epoch != epoch {
+		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+	}
+	if cursor.Closed && len(records) > 0 {
+		for _, raw := range records {
+			var record struct {
+				RecordSeq uint64 `json:"record_seq"`
+			}
+			if json.Unmarshal(raw, &record) != nil || record.RecordSeq > cursor.LastAcceptedRecordSeq {
+				return pushPermanent(http.StatusConflict, "transcript_session_closed", "transcript session is already closed")
+			}
+		}
+	}
+	cursor.Epoch = epoch
+	path := filepath.Join(s.backlog.dir, "sdk", runID+".jsonl")
+	if err := s.repairTornTailLocked(runID); err != nil {
+		return pushRetryable(err)
+	}
+	lastSeq, err := lastPushRecordSeq(path)
+	if err != nil {
+		return pushRetryable(err)
+	}
+	if lastSeq > cursor.LastAcceptedRecordSeq {
+		cursor.LastAcceptedRecordSeq = lastSeq
 	}
 	var encoded strings.Builder
+	accepted := cursor.LastAcceptedRecordSeq
 	for i, record := range records {
 		var envelope struct {
 			Trace struct {
 				AgentRunID string `json:"agent_run_id"`
 			} `json:"trace"`
+			RecordSeq uint64 `json:"record_seq"`
 		}
-		if len(record) == 0 || len(record) > MaxRecordInputBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID {
-			return errors.New("invalid or mismatched redacted transcript record")
+		if len(record) == 0 || len(record) > keiruntime.MaxTranscriptSocketRequestBytes || !json.Valid(record) || json.Unmarshal(record, &envelope) != nil || envelope.Trace.AgentRunID != runID || envelope.RecordSeq == 0 {
+			return pushPermanent(http.StatusBadRequest, "invalid_transcript_record", "redacted transcript record is invalid or mismatched")
+		}
+		if envelope.RecordSeq <= accepted {
+			continue
 		}
 		var counts map[string]int
 		if len(redactions) == len(records) {
@@ -150,52 +230,79 @@ func (s *PushSource) appendRedactedRecords(ctx context.Context, runID string, re
 		}
 		entry, err := json.Marshal(pushSourceEntry{Epoch: epoch, Record: record, Redactions: counts})
 		if err != nil {
-			return errors.New("could not encode redacted transcript record")
+			return pushRetryable(err)
 		}
 		encoded.Write(entry)
 		encoded.WriteByte('\n')
+		accepted = envelope.RecordSeq
 	}
 	b := s.backlog
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, total, err := b.entriesLocked()
-	if err != nil {
-		return err
+	if encoded.Len() > 0 {
+		_, total, err := b.entriesLocked()
+		if err != nil {
+			return pushRetryable(err)
+		}
+		spoolBytes, err := b.sdkSpoolBytesLocked()
+		if err != nil {
+			return pushRetryable(err)
+		}
+		if total+spoolBytes+int64(encoded.Len()) > b.capBytes {
+			return pushRetryable(errors.New("transcript backlog cap exceeded"))
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return pushRetryable(err)
+		}
+		if err := file.Chmod(0600); err != nil {
+			file.Close()
+			return pushRetryable(err)
+		}
+		writer := bufio.NewWriter(file)
+		if _, err := writer.WriteString(encoded.String()); err != nil {
+			file.Close()
+			return pushRetryable(err)
+		}
+		if err := writer.Flush(); err != nil {
+			file.Close()
+			return pushRetryable(err)
+		}
+		if err := file.Sync(); err != nil {
+			file.Close()
+			return pushRetryable(err)
+		}
+		if err := file.Close(); err != nil {
+			return pushRetryable(err)
+		}
+		cursor.LastAcceptedRecordSeq = accepted
+		cursor.LastRecordAt = time.Now().UTC()
 	}
-	spoolBytes, err := b.sdkSpoolBytesLocked()
-	if err != nil {
-		return err
+	if closed {
+		cursor.Closed = true
 	}
-	if total+spoolBytes+int64(encoded.Len()) > b.capBytes {
-		return errors.New("transcript backlog cap exceeded")
-	}
-	path := filepath.Join(b.dir, "sdk", runID+".jsonl")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if err := file.Chmod(0600); err != nil {
-		file.Close()
-		return err
-	}
-	writer := bufio.NewWriter(file)
-	if _, err := writer.WriteString(encoded.String()); err != nil {
-		file.Close()
-		return err
-	}
-	if err := writer.Flush(); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
+	if err := s.savePushCursor(runID, cursor); err != nil {
+		return pushRetryable(err)
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("transcript spool append canceled after durable write: %w", err)
+		return pushRetryable(fmt.Errorf("transcript source durably appended: %w", err))
+	}
+	return nil
+}
+
+func (s *PushSource) closeSourceLocked(runID string, epoch uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cursor, err := s.loadPushCursor(runID)
+	if err != nil {
+		return pushRetryable(err)
+	}
+	if cursor.Epoch != 0 && cursor.Epoch != epoch {
+		return pushPermanent(http.StatusConflict, "transcript_capture_epoch_stale", "transcript capture epoch is stale")
+	}
+	cursor.Epoch, cursor.Closed = epoch, true
+	if err := s.savePushCursor(runID, cursor); err != nil {
+		return pushRetryable(err)
 	}
 	return nil
 }
@@ -208,6 +315,7 @@ type PushPipeline struct {
 	Sealer     Sealer
 	Binding    seal.Binding
 	Recipients []seal.RecipientPublicKey
+	Now        func() time.Time
 }
 
 type CanonicalTraceResolver interface {
@@ -216,7 +324,7 @@ type CanonicalTraceResolver interface {
 
 // ProcessPushSource scans the durable SDK file source through the ordinary
 // redactor/chunker, sealer and sealed-only backlog handoff.
-func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeline PushPipeline) error {
+func (s *PushSource) processPushSourceWholeFile(ctx context.Context, runID string, pipeline PushPipeline) error {
 	if pipeline.Settings == nil || pipeline.Canonical == nil || pipeline.Sealer.Signer == nil || pipeline.Sealer.SignerKeyID == "" || pipeline.Sealer.DigestKeyID == "" || len(pipeline.Sealer.DigestKey) == 0 || len(pipeline.Recipients) == 0 {
 		return errors.New("transcript source, settings, canonical identity, signing key, digest key and recipients are required")
 	}

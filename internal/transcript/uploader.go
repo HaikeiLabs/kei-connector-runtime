@@ -55,6 +55,7 @@ type UploadMetadata struct {
 	Redactions      map[string]int    `json:"redactions,omitempty"`
 	HarnessKind     string            `json:"harness_kind"`
 	PipelineVersion string            `json:"pipeline_version"`
+	CaptureEpoch    uint64            `json:"capture_epoch"`
 }
 
 // UploadItem is ciphertext plus C6 metadata. Construct items with
@@ -197,11 +198,14 @@ func writeMIMEPart(w *multipart.Writer, id, contentType string, data []byte) err
 // DurableBacklog is a file-backed FIFO. Files contain sealed envelopes and
 // metadata only; each insertion/deletion is atomic with respect to the queue.
 type DurableBacklog struct {
-	mu         sync.Mutex
-	dir        string
-	capBytes   int64
-	dropped    func(reason string, count int64)
-	dropCounts map[string]int64
+	mu             sync.Mutex
+	dir            string
+	capBytes       int64
+	dropped        func(reason string, count int64)
+	dropCounts     map[string]int64
+	lastFenceState keiruntime.TranscriptCaptureState
+	lastFenceEpoch uint64
+	lastFenceKnown bool
 }
 
 func NewDurableBacklog(dir string, capBytes int64, memoryBacked bool, dropped func(string, int64)) (*DurableBacklog, error) {
@@ -211,14 +215,20 @@ func NewDurableBacklog(dir string, capBytes int64, memoryBacked bool, dropped fu
 	if capBytes <= 0 {
 		capBytes = DefaultTranscriptBacklog
 	}
-	if memoryBacked && capBytes > MemoryTranscriptBacklog {
-		capBytes = MemoryTranscriptBacklog
-	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	if err := os.Chmod(dir, 0700); err != nil {
 		return nil, err
+	}
+	detectedMemoryBacked := isMemoryBackedFilesystem(dir)
+	if memoryBacked || detectedMemoryBacked {
+		if capBytes > MemoryTranscriptBacklog {
+			capBytes = MemoryTranscriptBacklog
+		}
+		if detectedMemoryBacked {
+			logMemoryBacklogCap(dir)
+		}
 	}
 	return &DurableBacklog{dir: dir, capBytes: capBytes, dropped: dropped, dropCounts: make(map[string]int64)}, nil
 }
@@ -246,6 +256,7 @@ func (b *DurableBacklog) add(item UploadItem) error {
 	if err != nil {
 		return err
 	}
+	replaceName := ""
 	for _, entry := range entries {
 		data, err := os.ReadFile(filepath.Join(b.dir, entry.name))
 		if err != nil {
@@ -255,15 +266,26 @@ func (b *DurableBacklog) add(item UploadItem) error {
 		if err := json.Unmarshal(data, &existing); err != nil {
 			return fmt.Errorf("decode durable transcript backlog during deduplication: %w", err)
 		}
-		if sameUploadIdentity(existing.Metadata, item.Metadata) && existing.Metadata.ContentDigest == item.Metadata.ContentDigest {
+		if !sameUploadIdentity(existing.Metadata, item.Metadata) {
+			continue
+		}
+		if existing.Metadata.ContentDigest == item.Metadata.ContentDigest {
 			return nil
 		}
+		if !item.Metadata.Tail || !existing.Metadata.Tail {
+			return errors.New("conflicting sealed transcript chunk identity in backlog")
+		}
+		replaceName = entry.name
+		break
 	}
 	if int64(len(encoded)) > b.capBytes {
 		b.recordDropLocked("backlog_overflow", 1)
-		return nil
+		return errors.New("sealed transcript chunk exceeds backlog cap")
 	}
-	name := fmt.Sprintf("%020d-%x.json", time.Now().UnixNano(), hashName(encoded))
+	name := replaceName
+	if name == "" {
+		name = fmt.Sprintf("%020d-%x.json", time.Now().UnixNano(), hashName(encoded))
+	}
 	tmp, err := os.CreateTemp(b.dir, ".queue-*")
 	if err != nil {
 		return err
@@ -427,19 +449,39 @@ func (b *DurableBacklog) DiscardStaleTranscriptCapture(ctx context.Context, cfg 
 	if cfg.Epoch == 0 {
 		return errors.New("transcript capture epoch is required to fence backlog")
 	}
+	if b.lastFenceKnown && b.lastFenceState == cfg.State && b.lastFenceEpoch == cfg.Epoch {
+		return nil
+	}
 	entries, _, err := b.entriesLocked()
 	if err != nil {
 		return err
 	}
-	if cfg.State != keiruntime.TranscriptCaptureEnabled {
-		for _, entry := range entries {
-			if err := os.Remove(filepath.Join(b.dir, entry.name)); err != nil {
+	for _, entry := range entries {
+		path := filepath.Join(b.dir, entry.name)
+		remove := cfg.State != keiruntime.TranscriptCaptureEnabled
+		if !remove {
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			var item UploadItem
+			if err := json.Unmarshal(data, &item); err != nil {
+				return fmt.Errorf("decode transcript backlog during epoch fence: %w", err)
+			}
+			remove = item.Metadata.CaptureEpoch != cfg.Epoch
+		}
+		if remove {
+			if err := os.Remove(path); err != nil {
 				return err
 			}
-			b.recordDropLocked("disabled", 1)
+			b.recordDropLocked("stale_epoch", 1)
 		}
 	}
-	return b.fenceSDKSpoolLocked(ctx, cfg)
+	if err := b.fenceSDKSpoolLocked(ctx, cfg); err != nil {
+		return err
+	}
+	b.lastFenceKnown, b.lastFenceState, b.lastFenceEpoch = true, cfg.State, cfg.Epoch
+	return nil
 }
 
 // fenceSDKSpoolLocked removes all pre-seal SDK records for disabled/purging
@@ -461,10 +503,12 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			continue
 		}
 		path := filepath.Join(dir, file.Name())
+		cursorPath := filepath.Join(dir, strings.TrimSuffix(file.Name(), ".jsonl")+".cursor.json")
 		if cfg.State != keiruntime.TranscriptCaptureEnabled {
 			if err := os.Remove(path); err != nil {
 				return err
 			}
+			_ = os.Remove(cursorPath)
 			b.recordDropLocked("disabled", 1)
 			continue
 		}
@@ -472,20 +516,32 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		if err != nil {
 			return err
 		}
+		info, err := input.Stat()
+		if err != nil {
+			input.Close()
+			return err
+		}
 		scanner := bufio.NewScanner(input)
-		scanner.Buffer(make([]byte, 64<<10), 2<<20)
+		scanner.Buffer(make([]byte, 64<<10), keiruntime.MaxTranscriptSocketRequestBytes+(64<<10))
 		var keep bytes.Buffer
 		var dropped int64
+		var consumed int64
 		for scanner.Scan() {
+			line := scanner.Bytes()
+			consumed += int64(len(line))
+			terminated := consumed < info.Size()
+			if terminated {
+				consumed++
+			}
 			var entry struct {
 				Epoch uint64 `json:"epoch"`
 			}
-			if !json.Valid(scanner.Bytes()) || json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.Epoch == 0 {
-				input.Close()
-				return errors.New("invalid SDK spool entry; refusing epoch cleanup")
+			if !terminated || !json.Valid(line) || json.Unmarshal(line, &entry) != nil || entry.Epoch == 0 {
+				dropped++ // quarantine malformed or torn records without fencing capture.
+				continue
 			}
 			if entry.Epoch == cfg.Epoch {
-				keep.Write(scanner.Bytes())
+				keep.Write(line)
 				keep.WriteByte('\n')
 			} else {
 				dropped++
@@ -502,6 +558,7 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 		if dropped == 0 {
 			continue
 		}
+		_ = os.Remove(cursorPath)
 		tmp, err := os.CreateTemp(dir, ".fence-*")
 		if err != nil {
 			return err
@@ -536,6 +593,39 @@ func (b *DurableBacklog) fenceSDKSpoolLocked(ctx context.Context, cfg keiruntime
 			return err
 		}
 		b.recordDropLocked("stale_epoch", dropped)
+	}
+	if cfg.State != keiruntime.TranscriptCaptureEnabled {
+		for _, file := range files {
+			if strings.HasSuffix(file.Name(), ".cursor.json") {
+				if err := os.Remove(filepath.Join(dir, file.Name())); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+		}
+	} else {
+		for _, file := range files {
+			if !strings.HasSuffix(file.Name(), ".cursor.json") {
+				continue
+			}
+			path := filepath.Join(dir, file.Name())
+			data, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			var cursor pushSourceCursor
+			if json.Unmarshal(data, &cursor) != nil || cursor.Epoch == 0 {
+				return errors.New("invalid SDK transcript cursor during epoch fence")
+			}
+			if cursor.Epoch != cfg.Epoch {
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+				b.recordDropLocked("stale_epoch", 1)
+			}
+		}
 	}
 	if dirHandle, err := os.Open(dir); err == nil {
 		_ = dirHandle.Sync()
@@ -899,7 +989,7 @@ func ValidateSealedUpload(item UploadItem) error {
 	if err != nil {
 		return err
 	}
-	if m.RecordCount < 1 || m.RecordCount > MaxChunkRecords || m.PlainBytes < 1 || m.PlainBytes > MaxChunkBytes || m.FirstRecordSeq == 0 || m.LastRecordSeq < m.FirstRecordSeq || m.HarnessKind == "" || m.PipelineVersion == "" {
+	if m.RecordCount < 1 || m.RecordCount > MaxChunkRecords || m.PlainBytes < 1 || m.PlainBytes > MaxChunkBytes || m.FirstRecordSeq == 0 || m.LastRecordSeq < m.FirstRecordSeq || m.HarnessKind == "" || m.PipelineVersion == "" || m.CaptureEpoch == 0 {
 		return errors.New("transcript metadata is incomplete or out of bounds")
 	}
 	if m.FirstObservedAt != nil && m.LastObservedAt != nil && m.LastObservedAt.Before(*m.FirstObservedAt) {

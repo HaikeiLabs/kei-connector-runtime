@@ -101,8 +101,8 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	defer unregisterAuditYieldGate()
 	canonicalSessions, err := keiruntime.OpenCanonicalSessionRegistry(cfg.RuntimeStateDir)
 	if err != nil {
-		logFatal("transcript_canonical_registry_unavailable", "error", err)
-		return 1
+		slog.Warn("transcript canonical-session registry unavailable; transcript upload remains paused", "error", err)
+		canonicalSessions = nil
 	}
 	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto, auditYieldGate: auditYieldGate})
 	if err != nil {
@@ -277,9 +277,13 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	if cfg.IsRuntime() {
 		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog}))
-		children.Go("transcript worker", func(ctx context.Context) error {
-			return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
-		})
+		if canonicalSessions != nil {
+			children.Go("transcript worker", func(ctx context.Context) error {
+				return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
+			})
+		} else {
+			slog.Warn("transcript worker not started because canonical-session state is unavailable")
+		}
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")

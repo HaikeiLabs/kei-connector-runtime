@@ -144,16 +144,8 @@ func (r *CanonicalSessionRegistry) ObserveTraceFlush(submittedSessions, submitte
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, id := range submittedSessions {
-		if _, err := traceref.ParseID(id); err == nil {
-			r.sessions[id] = id
-		}
-	}
-	for _, id := range submittedRuns {
-		if _, err := traceref.ParseID(id); err == nil {
-			r.runs[id] = id
-		}
-	}
+	// Submitted IDs are not evidence of Catalog acceptance. Only returned
+	// canonical pairs are retained, even when submitted equals canonical.
 	for _, pair := range ids.Sessions {
 		if _, err := traceref.ParseID(pair.Submitted); err != nil {
 			continue
@@ -216,33 +208,30 @@ func (r *CanonicalSessionRegistry) ResolveCanonicalTrace(ctx context.Context, tr
 		return traceref.TraceRef{}, false, fmt.Errorf("canonical session registry persistence failed: %w", r.persistErr)
 	}
 	session, sessionOK := r.sessions[trace.TraceSessionID.String()]
-	run, runOK := r.runs[trace.AgentRunID.String()]
-	if !sessionOK || !runOK {
+	if !sessionOK {
 		return traceref.TraceRef{}, false, nil
 	}
 	trace.TraceSessionID, _ = traceref.ParseID(session)
-	trace.AgentRunID, _ = traceref.ParseID(run)
+	if run, ok := r.runs[trace.AgentRunID.String()]; ok {
+		trace.AgentRunID, _ = traceref.ParseID(run)
+	}
 	if trace.ParentAgentRunID != nil {
-		parent, ok := r.runs[trace.ParentAgentRunID.String()]
-		if !ok {
-			return traceref.TraceRef{}, false, nil
+		if parent, ok := r.runs[trace.ParentAgentRunID.String()]; ok {
+			parsed, err := traceref.ParseID(parent)
+			if err != nil {
+				return traceref.TraceRef{}, false, err
+			}
+			trace.ParentAgentRunID = &parsed
 		}
-		parsed, err := traceref.ParseID(parent)
-		if err != nil {
-			return traceref.TraceRef{}, false, err
-		}
-		trace.ParentAgentRunID = &parsed
 	}
 	if trace.SpawnedByAgentRunID != nil {
-		spawned, ok := r.runs[trace.SpawnedByAgentRunID.String()]
-		if !ok {
-			return traceref.TraceRef{}, false, nil
+		if spawned, ok := r.runs[trace.SpawnedByAgentRunID.String()]; ok {
+			parsed, err := traceref.ParseID(spawned)
+			if err != nil {
+				return traceref.TraceRef{}, false, err
+			}
+			trace.SpawnedByAgentRunID = &parsed
 		}
-		parsed, err := traceref.ParseID(spawned)
-		if err != nil {
-			return traceref.TraceRef{}, false, err
-		}
-		trace.SpawnedByAgentRunID = &parsed
 	}
 	return trace, true, nil
 }

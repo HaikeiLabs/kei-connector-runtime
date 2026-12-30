@@ -71,7 +71,7 @@ func testUploadItemWithChunkSeq(t *testing.T, size int, chunkSeq uint64) UploadI
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata := UploadMetadata{Trace: traceref.TraceRef{TraceSessionID: uuid.MustParse(binding.TraceSessionID), AgentRunID: uuid.MustParse(binding.AgentRunID), Linkage: traceref.LinkageNone}, SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: digest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, PlainBytes: size, FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: PipelineVersion}
+	metadata := UploadMetadata{Trace: traceref.TraceRef{TraceSessionID: uuid.MustParse(binding.TraceSessionID), AgentRunID: uuid.MustParse(binding.AgentRunID), Linkage: traceref.LinkageNone}, SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: digest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, PlainBytes: size, FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: PipelineVersion, CaptureEpoch: 1}
 	returnItem, err := NewUploadItemFromSealedChunk(SealedChunk{Envelope: envelope, PipelineVersion: PipelineVersion, PlainBytes: size, RecordCount: 1, FirstRecordSeq: 1, LastRecordSeq: 1}, metadata)
 	if err != nil {
 		t.Fatal(err)
@@ -402,6 +402,19 @@ func TestShutdownFlushDeadlineKeepsBlockedChunk(t *testing.T) {
 	}
 	if n, _ := b.Bytes(); n == 0 {
 		t.Fatal("blocked upload was removed from durable backlog")
+	}
+}
+
+func TestMemoryFilesystemNamesAreRecognized(t *testing.T) {
+	for _, name := range []string{"tmpfs", "ramfs", "memfs", "mds"} {
+		if !isMemoryFilesystemName(name) {
+			t.Errorf("%q was not recognized as memory-backed", name)
+		}
+	}
+	for _, name := range []string{"apfs", "ext4", "overlay"} {
+		if isMemoryFilesystemName(name) {
+			t.Errorf("%q was incorrectly recognized as memory-backed", name)
+		}
 	}
 }
 

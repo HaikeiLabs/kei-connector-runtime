@@ -122,6 +122,21 @@ func (c canonicalResultClient) Flush(context.Context, []DecisionEvent) (Decision
 	return c.result, nil
 }
 
+func TestCanonicalRegistryPersistenceFailureDoesNotFailCoreAuditFlush(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	registry.path = filepath.Join(t.TempDir(), "missing-parent", "canonical.json")
+	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
+	collector.CanonicalSessions = registry
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Canonical: CanonicalIDs{Sessions: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}}}}
+	trace := &traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionA), AgentRunID: uuid.MustParse(coordSessionA), Linkage: traceref.LinkageNone}
+	if _, err := collector.flushBatch(context.Background(), parsedBatch{decisions: []DecisionEvent{{Trace: trace}}}, &skippedRecords{}); err != nil {
+		t.Fatalf("optional transcript registry failure failed the audit flush: %v", err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), coordSessionA); err == nil || ok {
+		t.Fatalf("registry failure did not remain fail-closed: canonical=%v err=%v", ok, err)
+	}
+}
+
 func TestCollectorHandsSuccessfulCanonicalFlushToTranscriptRegistry(t *testing.T) {
 	submittedSession := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e")
 	canonicalSession := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4f")

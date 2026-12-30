@@ -278,6 +278,24 @@ func (c *TranscriptCaptureCoordinator) setUnknownLocked() {
 	c.emitLifecycleLocked(c.config)
 }
 
+// CommitCapture runs a durable handoff while holding the coordinator's epoch
+// lock. A purge or disable either precedes the handoff (and rejects it) or
+// follows it, so sealed backlog entries cannot cross a completed fence.
+func (c *TranscriptCaptureCoordinator) CommitCapture(epoch uint64, commit func() error) error {
+	if c == nil || commit == nil || epoch == 0 {
+		return ErrTranscriptCaptureUnavailable
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.config.State != TranscriptCaptureEnabled || c.config.Epoch != epoch || !c.config.ExpiresAt.After(c.now()) {
+		return ErrTranscriptCaptureStale
+	}
+	if c.SigningKeyAvailable != nil && !c.SigningKeyAvailable() {
+		return ErrTranscriptSigningKeyUnavailable
+	}
+	return commit()
+}
+
 func (c *TranscriptCaptureCoordinator) fenceUnknown() {
 	c.mu.Lock()
 	c.setUnknownLocked()

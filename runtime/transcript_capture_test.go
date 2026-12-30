@@ -286,6 +286,25 @@ func TestHeartbeatAppliesTypedTranscriptConfigAndEpoch(t *testing.T) {
 	}
 }
 
+func TestTranscriptCaptureCommitRechecksEpochAfterPurge(t *testing.T) {
+	coordinator := NewTranscriptCaptureCoordinator(1)
+	backlog := &transcriptCaptureTestBacklog{}
+	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	if err := coordinator.CommitCapture(1, func() error { committed = true; return nil }); err != nil || !committed {
+		t.Fatalf("current-epoch commit=%v committed=%v", err, committed)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCapturePurging, Epoch: 2, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	committed = false
+	if err := coordinator.CommitCapture(1, func() error { committed = true; return nil }); !errors.Is(err, ErrTranscriptCaptureStale) || committed {
+		t.Fatalf("stale post-purge commit err=%v committed=%v", err, committed)
+	}
+}
+
 func TestHeartbeatWithoutTranscriptFeatureFencesUnknown(t *testing.T) {
 	coordinator := NewTranscriptCaptureCoordinator(1)
 	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCaptureEnabled, Epoch: 12, ExpiresAt: time.Now().Add(time.Minute)}, &transcriptCaptureTestBacklog{}); err != nil {

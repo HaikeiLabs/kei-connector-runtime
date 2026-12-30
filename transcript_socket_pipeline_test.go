@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,7 +31,11 @@ type pushPipelineSocketSource struct {
 }
 
 func (s pushPipelineSocketSource) AppendTranscriptRecords(ctx context.Context, run string, records []json.RawMessage) error {
-	if err := s.source.AppendTranscriptRecords(ctx, run, records); err != nil {
+	return s.PushTranscriptSession(ctx, run, records, false)
+}
+
+func (s pushPipelineSocketSource) PushTranscriptSession(ctx context.Context, run string, records []json.RawMessage, closed bool) error {
+	if err := s.source.PushTranscriptSession(ctx, run, records, closed); err != nil {
 		return err
 	}
 	return s.source.ProcessPushSource(ctx, run, s.config)
@@ -61,7 +66,8 @@ func (u *sealedOnlyUpload) BatchCreate(_ context.Context, items []transcript.Upl
 }
 
 func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t *testing.T) {
-	backlog, err := transcript.NewDurableBacklog(filepath.Join(t.TempDir(), "backlog"), 1<<20, false, nil)
+	backlogDir := filepath.Join(t.TempDir(), "backlog")
+	backlog, err := transcript.NewDurableBacklog(backlogDir, 1<<20, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,12 +116,13 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 		Sealer:     transcript.Sealer{PipelineVersion: transcript.PipelineVersion, DigestKeyID: "digest_test", DigestKey: []byte("digest-key-material"), SignerKeyID: "signer_test", Signer: signer},
 		Binding:    seal.Binding{InstallationID: "installation_test", OrgID: "org_test", WorkspaceID: "workspace_test"},
 		Recipients: []seal.RecipientPublicKey{recipient},
+		Now:        func() time.Time { return time.Now().Add(2 * time.Minute) },
 	}
 	local := runtime.NewLocalPDP(nil, nil)
 	defer local.Close()
 	local.SetTranscriptPushSource(pushPipelineSocketSource{source: source, config: pipeline})
 	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer runtime-test" })
-	body := `{"agent_run_id":"` + pipelineRunID + `","records":[{"v":1,"trace":{"trace_session_id":"` + pipelineSessionID + `","agent_run_id":"` + pipelineRunID + `","parent_agent_run_id":null,"linkage":"none"},"source_id":"sdk:` + pipelineRunID + `","record_seq":1,"observed_at":null,"harness_kind":"codex","role":"agent","kind":"message","native":{"text":"eyJhbGciOiJIUzI1NiJ9.payload.signature"}}]}`
+	body := `{"agent_run_id":"` + pipelineRunID + `","session_closed":false,"records":[{"v":1,"trace":{"trace_session_id":"` + pipelineSessionID + `","agent_run_id":"` + pipelineRunID + `","parent_agent_run_id":null,"linkage":"none"},"source_id":"sdk:` + pipelineRunID + `","record_seq":1,"observed_at":null,"harness_kind":"codex","role":"agent","kind":"message","native":{"text":"eyJhbGciOiJIUzI1NiJ9.payload.signature"}}]}`
 	request := httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer runtime-test")
 	response := httptest.NewRecorder()
@@ -152,12 +159,16 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 		t.Fatalf("redaction not preserved in sealed plaintext: %s", plain)
 	}
 
-	// Simulate a process restart and lost source cursor: reread the same file,
-	// re-run the C8b/C8c path, and compare stable source/chunk identity/digest.
+	// Lose the cursor and replay the source. Deterministic identity/digest plus
+	// backlog deduplication must prevent a second sealed queue entry.
+	if err := os.Remove(filepath.Join(backlogDir, "sdk", pipelineRunID+".cursor.json")); err != nil {
+		t.Fatal(err)
+	}
 	restarted, err := transcript.NewPushSource(backlog)
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.SetCaptureCoordinator(coordinator)
 	if err := restarted.ProcessPushSource(context.Background(), pipelineRunID, pipeline); err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +181,15 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 	}
 	if item1.Metadata.SourceID != item2.Metadata.SourceID || item1.Metadata.ChunkSeq != item2.Metadata.ChunkSeq || item1.Metadata.ContentDigest != item2.Metadata.ContentDigest {
 		t.Fatal("restart replay changed chunk identity or digest")
+	}
+	if err := source.PushTranscriptSession(context.Background(), pipelineRunID, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ProcessPushSource(context.Background(), pipelineRunID, pipeline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(backlogDir, "sdk", pipelineRunID+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("closed source remains after sealed coverage: %v", err)
 	}
 }
 

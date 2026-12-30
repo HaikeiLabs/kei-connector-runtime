@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	"github.com/google/uuid"
 )
 
 const (
@@ -27,7 +30,24 @@ func TestCanonicalSessionRegistryRequiresAcknowledgementAndTracksAlias(t *testin
 	}
 	registry.ObserveFlush([]string{coordSessionB}, CanonicalIDs{})
 	if ok, err := registry.IsCanonicalSession(context.Background(), coordSessionB); err != nil || !ok {
-		t.Fatalf("acknowledged canonical session = %v, %v; want true", ok, err)
+		t.Fatalf("known catalog canonical session = %v, %v; want true", ok, err)
+	}
+	unacknowledged := "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50"
+	registry.ObserveFlush([]string{unacknowledged}, CanonicalIDs{})
+	if ok, err := registry.IsCanonicalSession(context.Background(), unacknowledged); err != nil || ok {
+		t.Fatalf("unreturned submitted session = %v, %v; want false", ok, err)
+	}
+}
+
+func TestCanonicalSessionGateDoesNotRequireRunAcknowledgement(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	if err := registry.ObserveTraceFlush(nil, nil, CanonicalIDs{Sessions: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionB}}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionA), AgentRunID: uuid.MustParse("0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71"), Linkage: traceref.LinkageNone}
+	resolved, ready, err := registry.ResolveCanonicalTrace(context.Background(), trace)
+	if err != nil || !ready || resolved.TraceSessionID.String() != coordSessionB || resolved.AgentRunID != trace.AgentRunID {
+		t.Fatalf("session-only gate resolved=%+v ready=%v err=%v", resolved, ready, err)
 	}
 }
 
@@ -37,7 +57,7 @@ func TestCanonicalSessionRegistryPersistsCatalogAcknowledgements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionA}, CanonicalIDs{}); err != nil {
+	if err := registry.ObserveTraceFlush([]string{coordSessionA}, []string{coordSessionA}, CanonicalIDs{Sessions: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}, Runs: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}}); err != nil {
 		t.Fatal(err)
 	}
 	restarted, err := OpenCanonicalSessionRegistry(dir)

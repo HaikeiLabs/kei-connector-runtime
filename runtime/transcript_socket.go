@@ -13,6 +13,17 @@ import (
 
 const MaxTranscriptSocketRequestBytes = 1 << 20
 
+// TranscriptPushError classifies socket admission failures so clients can
+// distinguish invalid/permanent records from retryable local spool failures.
+type TranscriptPushError struct {
+	Status    int
+	Code      string
+	Message   string
+	Retryable bool
+}
+
+func (e *TranscriptPushError) Error() string { return e.Message }
+
 // TranscriptPushSource durably appends a caller-owned run to the SDK file source.
 type TranscriptPushSource interface {
 	AppendTranscriptRecords(context.Context, string, []json.RawMessage) error
@@ -24,8 +35,9 @@ func (l *LocalPDP) SetTranscriptPushSource(source TranscriptPushSource) {
 }
 
 type transcriptPushRequest struct {
-	AgentRunID string            `json:"agent_run_id"`
-	Records    []json.RawMessage `json:"records"`
+	AgentRunID    string            `json:"agent_run_id"`
+	Records       []json.RawMessage `json:"records"`
+	SessionClosed bool              `json:"session_closed,omitempty"`
 }
 
 func (l *LocalPDP) handleTranscriptRecords(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +63,7 @@ func (l *LocalPDP) handleTranscriptRecords(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	parsedRunID, parseErr := uuid.Parse(request.AgentRunID)
-	if strings.TrimSpace(request.AgentRunID) == "" || parseErr != nil || parsedRunID.String() != request.AgentRunID || len(request.Records) == 0 {
+	if strings.TrimSpace(request.AgentRunID) == "" || parseErr != nil || parsedRunID.String() != request.AgentRunID || (len(request.Records) == 0 && !request.SessionClosed) {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_transcript_request", "canonical agent_run_id and records are required")
 		return
 	}
@@ -66,7 +78,27 @@ func (l *LocalPDP) handleTranscriptRecords(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	if err := l.transcriptPush.AppendTranscriptRecords(r.Context(), request.AgentRunID, request.Records); err != nil {
+	var pushErr error
+	if sessionSource, ok := l.transcriptPush.(interface {
+		PushTranscriptSession(context.Context, string, []json.RawMessage, bool) error
+	}); ok {
+		pushErr = sessionSource.PushTranscriptSession(r.Context(), request.AgentRunID, request.Records, request.SessionClosed)
+	} else if request.SessionClosed {
+		writeRuntimeError(w, http.StatusBadRequest, "transcript_session_close_unsupported", "transcript source does not support session close")
+		return
+	} else {
+		pushErr = l.transcriptPush.AppendTranscriptRecords(r.Context(), request.AgentRunID, request.Records)
+	}
+	if pushErr != nil {
+		var typed *TranscriptPushError
+		if errors.As(pushErr, &typed) {
+			if typed.Retryable {
+				w.Header().Set("Retry-After", "30")
+			}
+			writeRuntimeError(w, typed.Status, typed.Code, typed.Message)
+			return
+		}
+		w.Header().Set("Retry-After", "30")
 		writeRuntimeError(w, http.StatusServiceUnavailable, "transcript_spool_unavailable", "transcript spool append failed")
 		return
 	}
