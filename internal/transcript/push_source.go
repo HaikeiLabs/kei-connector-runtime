@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -209,6 +210,10 @@ type PushPipeline struct {
 	Recipients []seal.RecipientPublicKey
 }
 
+type CanonicalTraceResolver interface {
+	ResolveCanonicalTrace(context.Context, traceref.TraceRef) (traceref.TraceRef, bool, error)
+}
+
 // ProcessPushSource scans the durable SDK file source through the ordinary
 // redactor/chunker, sealer and sealed-only backlog handoff.
 func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeline PushPipeline) error {
@@ -233,6 +238,8 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		}
 	}
 	redactionsBySeq := make(map[uint64]map[string]int, len(entries))
+	canonicalRunID, canonicalSessionID := "", ""
+	resolver, hasResolver := pipeline.Canonical.(CanonicalTraceResolver)
 	for i, entry := range entries {
 		if err := json.Unmarshal(entry.Record, &records[i]); err != nil {
 			return fmt.Errorf("decode SDK transcript source record: %w", err)
@@ -251,25 +258,52 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 		if err != nil || trace.AgentRunID != runID {
 			return errors.New("SDK transcript source run identity mismatch")
 		}
-		records[i].SourceID = "sdk:" + runID
+		if hasResolver {
+			var canonicalTrace traceref.TraceRef
+			if err := json.Unmarshal(records[i].Trace, &canonicalTrace); err != nil {
+				return errors.New("invalid SDK transcript TraceRef")
+			}
+			canonicalTrace, ready, err := resolver.ResolveCanonicalTrace(ctx, canonicalTrace)
+			if err != nil {
+				return fmt.Errorf("canonical-session gate unavailable: %w", err)
+			}
+			if !ready {
+				return errors.New("SDK transcript session or run is not canonical yet")
+			}
+			encodedTrace, err := json.Marshal(canonicalTrace)
+			if err != nil {
+				return fmt.Errorf("encode canonical SDK transcript trace: %w", err)
+			}
+			records[i].Trace = encodedTrace
+		} else {
+			canonical, err := pipeline.Canonical.IsCanonicalSession(ctx, trace.TraceSessionID)
+			if err != nil {
+				return fmt.Errorf("canonical-session gate unavailable: %w", err)
+			}
+			if !canonical {
+				return errors.New("SDK transcript session is not canonical")
+			}
+		}
+		resolved, err := recordTrace(records[i])
+		if err != nil {
+			return err
+		}
+		if canonicalRunID != "" && (canonicalRunID != resolved.AgentRunID || canonicalSessionID != resolved.TraceSessionID) {
+			return errors.New("SDK transcript source resolves to multiple canonical runs")
+		}
+		canonicalRunID, canonicalSessionID = resolved.AgentRunID, resolved.TraceSessionID
+		records[i].SourceID = "sdk:" + canonicalRunID
 	}
 	trace, err := recordTrace(records[0])
 	if err != nil {
 		return err
-	}
-	canonical, err := pipeline.Canonical.IsCanonicalSession(ctx, trace.TraceSessionID)
-	if err != nil {
-		return fmt.Errorf("canonical-session gate unavailable: %w", err)
-	}
-	if !canonical {
-		return errors.New("SDK transcript session is not canonical")
 	}
 	chunks, err := ChunkRecords(records, pipeline.Sealer.DigestKey, pipeline.Sealer.DigestKeyID)
 	if err != nil {
 		return fmt.Errorf("redact and chunk SDK transcript source: %w", err)
 	}
 	binding := pipeline.Binding
-	binding.SourceID, binding.TraceSessionID, binding.AgentRunID = "sdk:"+runID, trace.TraceSessionID, runID
+	binding.SourceID, binding.TraceSessionID, binding.AgentRunID = "sdk:"+canonicalRunID, trace.TraceSessionID, canonicalRunID
 	sealed, err := pipeline.Sealer.Seal(chunks, binding, pipeline.Recipients)
 	if err != nil {
 		return fmt.Errorf("seal SDK transcript source: %w", err)
@@ -305,6 +339,31 @@ func (s *PushSource) ProcessPushSource(ctx context.Context, runID string, pipeli
 
 // ReadPushSource replays records from the durable file source without changing
 // its bytes, so a restart with a lost cursor produces the same input chunks.
+// PendingRunIDs returns the bounded set of SDK spool run IDs in stable order.
+func (s *PushSource) PendingRunIDs() ([]string, error) {
+	files, err := os.ReadDir(filepath.Join(s.backlog.dir, "sdk"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var runs []string
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+			continue
+		}
+		name := strings.TrimSuffix(file.Name(), ".jsonl")
+		id, err := uuid.Parse(name)
+		if err != nil || id.String() != name {
+			return nil, errors.New("invalid SDK transcript spool filename")
+		}
+		runs = append(runs, name)
+	}
+	sort.Strings(runs)
+	return runs, nil
+}
+
 func (s *PushSource) ReadPushSource(runID string) ([]json.RawMessage, error) {
 	entries, err := s.ReadPushSourceEntries(runID)
 	if err != nil {

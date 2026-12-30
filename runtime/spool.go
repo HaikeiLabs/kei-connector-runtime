@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -57,19 +58,50 @@ type spoolSegment struct {
 	size int64
 }
 
-type AuditSpool struct {
-	path     string
-	maxBytes int64
-	dirMode  os.FileMode
-	fileMode os.FileMode
+var auditYieldGates sync.Map // canonical audit path -> *AuditYieldGate
+
+// RegisterAuditYieldGate connects every AuditSpool opened for path to the
+// collector/uploader priority gate. The returned function unregisters it.
+func RegisterAuditYieldGate(path string, gate *AuditYieldGate) func() {
+	key, err := filepath.Abs(path)
+	if err != nil || path == "" || gate == nil {
+		return func() {}
+	}
+	key = filepath.Clean(key)
+	auditYieldGates.Store(key, gate)
+	return func() { auditYieldGates.CompareAndDelete(key, gate) }
 }
+
+func registeredAuditYieldGate(path string) *AuditYieldGate {
+	key, err := filepath.Abs(path)
+	if err != nil {
+		return nil
+	}
+	if value, ok := auditYieldGates.Load(filepath.Clean(key)); ok {
+		gate, _ := value.(*AuditYieldGate)
+		return gate
+	}
+	return nil
+}
+
+type AuditSpool struct {
+	path      string
+	maxBytes  int64
+	dirMode   os.FileMode
+	fileMode  os.FileMode
+	yieldGate *AuditYieldGate
+}
+
+// SetAuditYieldGate connects audit appends to transcript uploader priority.
+// Call before sharing the spool with producers.
+func (s *AuditSpool) SetAuditYieldGate(gate *AuditYieldGate) { s.yieldGate = gate }
 
 func NewAuditSpool(path string, maxBytes int64) *AuditSpool {
 	if maxBytes <= 0 {
 		maxBytes = defaultAuditMaxBytes
 	}
 	maxBytes = min(maxBytes, math.MaxInt64/100) // room for the percentage below
-	return &AuditSpool{path: path, maxBytes: maxBytes, dirMode: 0o755, fileMode: 0o644}
+	return &AuditSpool{path: path, maxBytes: maxBytes, dirMode: 0o755, fileMode: 0o644, yieldGate: registeredAuditYieldGate(path)}
 }
 
 // NewPrivateAuditSpool is an AuditSpool whose directory is created 0700 and
@@ -160,7 +192,14 @@ func (s *AuditSpool) Append(class string, record []byte) error {
 	}
 	line := make([]byte, 0, len(record)+1)
 	line = append(append(line, record...), '\n')
-	return s.withLock(func() error { return s.appendLocked(class, line) })
+	return s.withLock(func() error {
+		// Publish audit priority while holding the same spool lock used by the
+		// collector's drained check, before the append can become visible.
+		if s.yieldGate != nil {
+			s.yieldGate.MarkAuditPending()
+		}
+		return s.appendLocked(class, line)
+	})
 }
 
 func (s *AuditSpool) appendLocked(class string, line []byte) error {

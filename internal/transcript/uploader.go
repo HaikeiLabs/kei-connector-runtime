@@ -242,6 +242,23 @@ func (b *DurableBacklog) add(item UploadItem) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	entries, _, err := b.entriesLocked()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(b.dir, entry.name))
+		if err != nil {
+			return err
+		}
+		var existing UploadItem
+		if err := json.Unmarshal(data, &existing); err != nil {
+			return fmt.Errorf("decode durable transcript backlog during deduplication: %w", err)
+		}
+		if sameUploadIdentity(existing.Metadata, item.Metadata) && existing.Metadata.ContentDigest == item.Metadata.ContentDigest {
+			return nil
+		}
+	}
 	if int64(len(encoded)) > b.capBytes {
 		b.recordDropLocked("backlog_overflow", 1)
 		return nil
@@ -276,6 +293,10 @@ func (b *DurableBacklog) add(item UploadItem) error {
 		_ = dir.Close()
 	}
 	return b.enforceCapLocked()
+}
+
+func sameUploadIdentity(a, b UploadMetadata) bool {
+	return a.SourceID == b.SourceID && a.Trace.TraceSessionID == b.Trace.TraceSessionID && a.Trace.AgentRunID == b.Trace.AgentRunID && a.ChunkSeq == b.ChunkSeq && a.Tail == b.Tail
 }
 
 func hashName(b []byte) uint64 {
@@ -616,7 +637,7 @@ type CanonicalSession interface {
 	IsCanonicalSession(context.Context, string) (bool, error)
 }
 type AuditYield interface {
-	UnderOneFlushBatch(context.Context) (bool, error)
+	BeginTranscriptBatch(context.Context) (release func(), admitted bool, err error)
 }
 type DropCounter func(reason string, count int64)
 
@@ -696,17 +717,22 @@ func (u *Uploader) Flush(ctx context.Context) error {
 		if !canonical {
 			return nil
 		}
-		yield, err := u.Audit.UnderOneFlushBatch(ctx)
+		releaseBatch, admitted, err := u.Audit.BeginTranscriptBatch(ctx)
 		if err != nil {
 			return fmt.Errorf("audit-spool yield gate unavailable: %w", err)
 		}
-		if !yield {
+		if !admitted {
 			return nil
 		}
+		if releaseBatch == nil {
+			return errors.New("audit-spool yield gate returned no batch release")
+		}
 		if !u.takeBudget(settings, int64(len(item.Ciphertext))) {
+			releaseBatch()
 			return nil
 		}
 		resp, err := u.Transport.BatchCreate(ctx, []UploadItem{item})
+		releaseBatch()
 		if err != nil {
 			var httpErr *UploadHTTPError
 			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusForbidden {

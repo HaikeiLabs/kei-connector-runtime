@@ -277,27 +277,38 @@ func (c transcriptSigningHeartbeatClient) Heartbeat(ctx context.Context, token s
 }
 
 func newRuntimeHeartbeatLoop(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration) *keiruntime.HeartbeatLoop {
+	return newRuntimeHeartbeatLoopWithCapture(cfg, client, interval, nil, keiruntime.EmptyTranscriptCaptureBacklog{})
+}
+
+func newTranscriptCaptureCoordinator(cfg Config) *keiruntime.TranscriptCaptureCoordinator {
+	capture := keiruntime.NewTranscriptCaptureCoordinator(defaultTranscriptCaptureMaxInFlight)
+	capture.SetSigningKeyAvailability(func() bool { return TranscriptSigningKeyStatus(cfg.RuntimeStateDir).CaptureAvailable })
+	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
+		return appendLifecycleEvent(cfg.AuditPath, cfg.AuditMaxBytes, e)
+	}
+	return capture
+}
+
+func newRuntimeHeartbeatLoopWithCapture(cfg Config, client keiruntime.HeartbeatClient, interval time.Duration, capture *keiruntime.TranscriptCaptureCoordinator, backlog keiruntime.TranscriptCaptureBacklog) *keiruntime.HeartbeatLoop {
 	if registrar, ok := client.(transcriptSigningKeyRegistrar); ok {
 		client = transcriptSigningHeartbeatClient{HeartbeatClient: client, registrar: registrar, cfg: cfg}
 	}
-	auditPath, auditMax := cfg.AuditPath, cfg.AuditMaxBytes
-	capture := keiruntime.NewTranscriptCaptureCoordinator(defaultTranscriptCaptureMaxInFlight)
-	capture.SetSigningKeyAvailability(func() bool {
-		return TranscriptSigningKeyStatus(cfg.RuntimeStateDir).CaptureAvailable
-	})
-	capture.AppendLifecycle = func(e keiruntime.LifecycleEvent) error {
-		return appendLifecycleEvent(auditPath, auditMax, e)
+	if capture == nil {
+		capture = newTranscriptCaptureCoordinator(cfg)
+	}
+	if backlog == nil {
+		backlog = keiruntime.EmptyTranscriptCaptureBacklog{}
 	}
 	return &keiruntime.HeartbeatLoop{
 		Client:                       client,
 		Token:                        cfg.RuntimeToken,
 		Interval:                     interval,
 		TranscriptCaptureCoordinator: capture,
-		TranscriptCaptureBacklog:     keiruntime.EmptyTranscriptCaptureBacklog{},
+		TranscriptCaptureBacklog:     backlog,
 		Now:                          time.Now,
 		Jitter:                       keiruntime.JitterInterval,
 		AppendLifecycle: func(e keiruntime.LifecycleEvent) error {
-			return appendLifecycleEvent(auditPath, auditMax, e)
+			return appendLifecycleEvent(cfg.AuditPath, cfg.AuditMaxBytes, e)
 		},
 	}
 }

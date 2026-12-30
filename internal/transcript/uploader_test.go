@@ -36,9 +36,14 @@ func (f canonicalFunc) IsCanonicalSession(ctx context.Context, id string) (bool,
 
 type auditFunc func(context.Context) (bool, error)
 
-func (f auditFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }
+func (f auditFunc) BeginTranscriptBatch(ctx context.Context) (func(), bool, error) {
+	admitted, err := f(ctx)
+	return func() {}, admitted, err
+}
 
-func testUploadItem(t *testing.T, size int) UploadItem {
+func testUploadItem(t *testing.T, size int) UploadItem { return testUploadItemWithChunkSeq(t, size, 1) }
+
+func testUploadItemWithChunkSeq(t *testing.T, size int, chunkSeq uint64) UploadItem {
 	t.Helper()
 	pub, _, err := seal.GenerateRecipientKey()
 	if err != nil {
@@ -61,7 +66,7 @@ func testUploadItem(t *testing.T, size int) UploadItem {
 		t.Fatal(err)
 	}
 	digest := "hmac-sha256:dk_01:" + strings.Repeat("a", 64)
-	binding := seal.Binding{AgentRunID: "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70", ChunkSeq: 1, ContentDigest: digest, FirstRecordSeq: 1, InstallationID: "inst_01", LastRecordSeq: 1, OrgID: "org_01", SourceID: "src_01", TraceSessionID: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", WorkspaceID: "ws_01"}
+	binding := seal.Binding{AgentRunID: "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70", ChunkSeq: chunkSeq, ContentDigest: digest, FirstRecordSeq: 1, InstallationID: "inst_01", LastRecordSeq: 1, OrgID: "org_01", SourceID: "src_01", TraceSessionID: "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e", WorkspaceID: "ws_01"}
 	envelope, err := seal.Seal(plain, binding, []seal.RecipientPublicKey{{KeyID: "rk_01", Key: recipient}}, "signer_01", signer)
 	if err != nil {
 		t.Fatal(err)
@@ -95,6 +100,64 @@ func TestHeartbeatSettingsFailClosedAndHonorEnabledSnapshot(t *testing.T) {
 	disabled := SettingsFromHeartbeat(keiruntime.TranscriptCaptureConfig{State: keiruntime.TranscriptCaptureDisabled, Epoch: 3, ExpiresAt: now.Add(time.Minute)}, now)
 	if !disabled.Known || disabled.Enabled {
 		t.Fatalf("disabled settings=%+v", disabled)
+	}
+}
+
+func TestUploaderBatchHoldsYieldLeaseUntilNetworkRequestReturns(t *testing.T) {
+	gate := keiruntime.NewAuditYieldGate()
+	gate.MarkAuditDrained()
+	backlog := testBacklog(t, 1<<20)
+	if err := backlog.add(testUploadItem(t, 64)); err != nil {
+		t.Fatal(err)
+	}
+	started, unblock := make(chan struct{}), make(chan struct{})
+	uploader := Uploader{
+		Backlog: backlog,
+		Settings: func() EffectiveSettings {
+			return EffectiveSettings{Known: true, Enabled: true, BytesPerMinute: DefaultTranscriptBudget, BurstBytes: DefaultTranscriptBurst}
+		},
+		Canonical: canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
+		Audit:     gate,
+		Transport: uploadFunc(func(context.Context, []UploadItem) (BatchResponse, error) {
+			close(started)
+			<-unblock
+			return BatchResponse{Results: []BatchResult{{Index: 0, Status: "created"}}}, nil
+		}),
+	}
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- uploader.Flush(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("transcript upload did not start")
+	}
+	gate.MarkAuditPending()
+	auditStarted := make(chan func(), 1)
+	go func() {
+		release, err := gate.BeginAuditFlush(context.Background())
+		if err != nil {
+			auditStarted <- nil
+			return
+		}
+		auditStarted <- release
+	}()
+	select {
+	case <-auditStarted:
+		t.Fatal("audit flush overlapped an active transcript batch")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(unblock)
+	if err := <-flushDone; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case release := <-auditStarted:
+		if release == nil {
+			t.Fatal("audit flush failed to acquire gate")
+		}
+		release()
+	case <-time.After(time.Second):
+		t.Fatal("audit flush did not acquire gate after transcript batch")
 	}
 }
 
@@ -360,7 +423,7 @@ func TestMemoryBackedBacklogCapsAtEightMiBAndCountsDrops(t *testing.T) {
 	// JSON/base64 storage exceeds the cap after four insertions; old sealed
 	// files are dropped rather than allowing memory-backed storage to grow.
 	for i := 0; i < 6; i++ {
-		if err := b.add(testUploadItem(t, 2<<20)); err != nil {
+		if err := b.add(testUploadItemWithChunkSeq(t, 2<<20, uint64(i+1))); err != nil {
 			t.Fatal(err)
 		}
 	}

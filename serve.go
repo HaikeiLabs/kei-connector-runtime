@@ -96,12 +96,21 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	defer releaseStateDir()
 	auditCrypto := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
-	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto})
+	auditYieldGate := keiruntime.NewAuditYieldGate()
+	unregisterAuditYieldGate := keiruntime.RegisterAuditYieldGate(keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), auditYieldGate)
+	defer unregisterAuditYieldGate()
+	canonicalSessions, err := keiruntime.OpenCanonicalSessionRegistry(cfg.RuntimeStateDir)
+	if err != nil {
+		logFatal("transcript_canonical_registry_unavailable", "error", err)
+		return 1
+	}
+	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto, auditYieldGate: auditYieldGate})
 	if err != nil {
 		logFatal("runtime_credential_release_invalid", "error", err)
 		return 1
 	}
 	defer local.Close()
+	transcriptCapture := newTranscriptCaptureCoordinator(cfg)
 	transcriptBacklog, err := transcriptupload.NewDurableBacklog(filepath.Join(cfg.RuntimeStateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
 	if err != nil {
 		logFatal("transcript_backlog_unavailable", "error", err)
@@ -112,6 +121,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 		logFatal("transcript_push_source_unavailable", "error", err)
 		return 1
 	}
+	pushSource.SetCaptureCoordinator(transcriptCapture)
 	local.SetTranscriptPushSource(pushSource)
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
@@ -258,13 +268,16 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 					return id.ID
 				}
 				return ""
-			}))), keiruntime.WithCatalogFeatures(&features))
+			}))), keiruntime.WithCatalogFeatures(&features), keiruntime.WithCanonicalSessionRegistry(canonicalSessions), keiruntime.WithAuditYieldGate(auditYieldGate))
 	})
 	if sessions != nil {
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, transcriptBacklog, pushSource))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog}))
+		children.Go("transcript worker", func(ctx context.Context) error {
+			return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
+		})
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -279,11 +292,12 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-type transcriptCaptureSourceLink interface {
-	SetCaptureCoordinator(*keiruntime.TranscriptCaptureCoordinator)
+type serveTranscriptCapture struct {
+	Coordinator *keiruntime.TranscriptCaptureCoordinator
+	Backlog     keiruntime.TranscriptCaptureBacklog
 }
 
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder, captureBacklog ...any) func(context.Context) error {
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder, capture ...serveTranscriptCapture) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -299,14 +313,11 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 		if interval <= 0 {
 			interval = defaultRuntimeHeartbeatInterval
 		}
-		loop := newRuntimeHeartbeatLoop(cfg, client, interval)
-		if len(captureBacklog) == 2 {
-			if backlog, ok := captureBacklog[0].(keiruntime.TranscriptCaptureBacklog); ok {
-				loop.TranscriptCaptureBacklog = backlog
-			}
-			if source, ok := captureBacklog[1].(transcriptCaptureSourceLink); ok {
-				source.SetCaptureCoordinator(loop.TranscriptCaptureCoordinator)
-			}
+		var loop *keiruntime.HeartbeatLoop
+		if len(capture) > 0 {
+			loop = newRuntimeHeartbeatLoopWithCapture(cfg, client, interval, capture[0].Coordinator, capture[0].Backlog)
+		} else {
+			loop = newRuntimeHeartbeatLoop(cfg, client, interval)
 		}
 		loop.Report = versionedHeartbeatReport(runID, interval, time.Now(), envelope)
 		loop.Versioned = true
@@ -387,6 +398,7 @@ func saveSessionMap(sessions *sessionid.Resolver, interval time.Duration) func(c
 // recipients fresh.
 type serveSeams struct {
 	auditCrypto       *auditcrypto.Provider
+	auditYieldGate    *keiruntime.AuditYieldGate
 	providerTransport http.RoundTripper
 }
 
@@ -401,11 +413,13 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 		return nil, err
 	}
 	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	auditSpool := keiruntime.NewAuditSpool(auditPath, cfg.AuditMaxBytes)
+	auditSpool.SetAuditYieldGate(seams.auditYieldGate)
 	emitFunc := func(data json.RawMessage) {
 		if auditPath == "" {
 			return
 		}
-		if err := keiruntime.NewAuditSpool(auditPath, cfg.AuditMaxBytes).Append(keiruntime.EventClassDecision, data); err != nil {
+		if err := auditSpool.Append(keiruntime.EventClassDecision, data); err != nil {
 			slog.Error("runtime decision audit append failed", "path", auditPath, "error", err)
 		}
 	}

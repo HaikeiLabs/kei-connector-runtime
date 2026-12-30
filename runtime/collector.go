@@ -22,6 +22,7 @@ import (
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/collector"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 )
 
 type ABACFlushClient interface {
@@ -731,10 +732,14 @@ type Collector struct {
 	// does not own the state directory; see EnableTraceStamping.
 	trace *TraceStamper
 	// Owner, when set, keeps records of another installation from being sent.
-	Owner     *QueueOwner
-	batchSize int
-	logger    *slog.Logger
-	open      func(name string) (*os.File, error)
+	Owner *QueueOwner
+	// CanonicalSessions retains successful audit:flush acknowledgements for the transcript uploader.
+	CanonicalSessions *CanonicalSessionRegistry
+	// AuditYieldGate gives the collector priority over transcript network batches.
+	AuditYieldGate *AuditYieldGate
+	batchSize      int
+	logger         *slog.Logger
+	open           func(name string) (*os.File, error)
 }
 
 func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collector {
@@ -754,6 +759,15 @@ func NewCollector(jsonlPath string, abac ABACFlushClient, batchSize int) *Collec
 }
 
 func (c *Collector) Run(ctx context.Context) (int, error) {
+	releaseAudit := func() {}
+	if c.AuditYieldGate != nil {
+		var err error
+		releaseAudit, err = c.AuditYieldGate.BeginAuditFlush(ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	defer releaseAudit()
 	if ready, err := c.Owner.ready(ctx); err != nil || !ready {
 		return 0, err
 	}
@@ -763,6 +777,9 @@ func (c *Collector) Run(ctx context.Context) (int, error) {
 		st = &collectorState{}
 	}
 	if _, err := os.Stat(filepath.Dir(c.jsonlPath)); os.IsNotExist(err) {
+		if c.AuditYieldGate != nil {
+			c.AuditYieldGate.MarkAuditDrained()
+		}
 		return 0, nil
 	}
 
@@ -796,6 +813,11 @@ func (c *Collector) Run(ctx context.Context) (int, error) {
 		n, err := c.shipSegment(ctx, seg, st, &skipped)
 		sent += n
 		if err != nil {
+			return sent, err
+		}
+	}
+	if c.AuditYieldGate != nil {
+		if err := c.clearYieldIfDrained(ctx); err != nil {
 			return sent, err
 		}
 	}
@@ -1065,6 +1087,56 @@ func (s skippedRecords) log(logger *slog.Logger, path string) {
 	}
 }
 
+func (c *Collector) observeCanonicalSessionsDecision(records []DecisionEvent, ids CanonicalIDs) error {
+	if c.CanonicalSessions == nil {
+		return nil
+	}
+	sessions := make([]string, 0, len(records))
+	runs := make([]string, 0, len(records))
+	for _, record := range records {
+		if record.Trace != nil {
+			sessions = append(sessions, record.Trace.TraceSessionID.String())
+			runs = append(runs, record.Trace.AgentRunID.String())
+		}
+	}
+	return c.CanonicalSessions.ObserveTraceFlush(sessions, runs, ids)
+}
+
+func (c *Collector) observeCanonicalSessionsRaw(records []json.RawMessage, ids CanonicalIDs) error {
+	if c.CanonicalSessions == nil {
+		return nil
+	}
+	sessions := make([]string, 0, len(records))
+	runs := make([]string, 0, len(records))
+	for _, raw := range records {
+		var record struct {
+			Trace *traceref.TraceRef `json:"trace"`
+		}
+		if json.Unmarshal(raw, &record) == nil && record.Trace != nil {
+			sessions = append(sessions, record.Trace.TraceSessionID.String())
+			runs = append(runs, record.Trace.AgentRunID.String())
+		}
+	}
+	return c.CanonicalSessions.ObserveTraceFlush(sessions, runs, ids)
+}
+
+func (c *Collector) clearYieldIfDrained(ctx context.Context) error {
+	return c.spool.withLockContext(ctx, func() error {
+		segments, err := c.spool.segments()
+		if err != nil {
+			return err
+		}
+		activeBytes, err := fileSize(c.jsonlPath)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if len(segments) == 0 && activeBytes == 0 {
+			c.AuditYieldGate.MarkAuditDrained()
+		}
+		return nil
+	})
+}
+
 func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skippedRecords) (int, error) {
 	if len(b.decisions) > 0 && c.FlushClient != nil {
 		payload, _ := json.Marshal(map[string][]DecisionEvent{"records": b.decisions})
@@ -1078,6 +1150,9 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 				"path", c.jsonlPath, "reason", reason, "records", res.Quarantined[reason], "catalog_error", res.CatalogRejection)
 		}
 		skipped.addDecisionQuarantined(res.Quarantined)
+		if err := c.observeCanonicalSessionsDecision(b.decisions, res.Canonical); err != nil {
+			return 0, fmt.Errorf("persist canonical decision session acknowledgements: %w", err)
+		}
 		c.trace.adoptSDK(res.Canonical)
 	}
 	if len(b.lifecycle) > 0 && c.LifecycleClient != nil {
@@ -1107,6 +1182,9 @@ func (c *Collector) flushBatch(ctx context.Context, b parsedBatch, skipped *skip
 		}
 		c.logger.Info("audit collector flush succeeded", "path", c.jsonlPath, "event_class", EventClassHarnessTool, "route", "audit", "records_sent", len(b.harnessTool), "records_upserted", res.Upserted)
 		skipped.unsent = append(skipped.unsent, res.Unsent...)
+		if err := c.observeCanonicalSessionsRaw(b.harnessTool, res.Canonical); err != nil {
+			return len(b.decisions), fmt.Errorf("persist canonical harness session acknowledgements: %w", err)
+		}
 		c.trace.adopt(res.Canonical)
 	}
 	credentialShipped := c.CredentialClient != nil
@@ -1358,6 +1436,16 @@ type CollectorOption func(*Collector)
 // session map has a single writer.
 func WithTraceStamping(s *TraceStamper) CollectorOption {
 	return func(c *Collector) { c.EnableTraceStamping(s) }
+}
+
+// WithCanonicalSessionRegistry retains only sessions acknowledged by a successful audit:flush.
+func WithCanonicalSessionRegistry(registry *CanonicalSessionRegistry) CollectorOption {
+	return func(c *Collector) { c.CanonicalSessions = registry }
+}
+
+// WithAuditYieldGate shares audit priority with the transcript uploader and local audit producers.
+func WithAuditYieldGate(gate *AuditYieldGate) CollectorOption {
+	return func(c *Collector) { c.AuditYieldGate = gate; c.spool.SetAuditYieldGate(gate) }
 }
 
 // collectorRequestTimeout bounds one request of a collector inside a

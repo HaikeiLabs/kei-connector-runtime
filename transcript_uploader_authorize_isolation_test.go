@@ -26,7 +26,10 @@ func (f canonicalSessionFunc) IsCanonicalSession(ctx context.Context, id string)
 
 type auditYieldFunc func(context.Context) (bool, error)
 
-func (f auditYieldFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }
+func (f auditYieldFunc) BeginTranscriptBatch(ctx context.Context) (func(), bool, error) {
+	admitted, err := f(ctx)
+	return func() {}, admitted, err
+}
 
 func uploaderFixture(t *testing.T) (transcript.UploadItem, transcript.UploadMetadata) {
 	t.Helper()

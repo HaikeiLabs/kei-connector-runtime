@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	pipelineRunID     = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"
-	pipelineSessionID = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
+	pipelineRunID              = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"
+	pipelineSessionID          = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e"
+	pipelineCanonicalRunID     = "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71"
+	pipelineCanonicalSessionID = "0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4f"
 )
 
 type pushPipelineSocketSource struct {
@@ -93,11 +95,18 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	canonicalRegistry := runtime.NewCanonicalSessionRegistry()
+	if err := canonicalRegistry.ObserveTraceFlush([]string{pipelineSessionID}, []string{pipelineRunID}, runtime.CanonicalIDs{
+		Sessions: []runtime.CanonicalID{{Submitted: pipelineSessionID, Canonical: pipelineCanonicalSessionID}},
+		Runs:     []runtime.CanonicalID{{Submitted: pipelineRunID, Canonical: pipelineCanonicalRunID}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	pipeline := transcript.PushPipeline{
 		Settings: func() transcript.EffectiveSettings {
 			return transcript.EffectiveSettings{Known: true, Enabled: true, Epoch: 7}
 		},
-		Canonical:  canonicalFunc(func(context.Context, string) (bool, error) { return true, nil }),
+		Canonical:  canonicalRegistry,
 		Sealer:     transcript.Sealer{PipelineVersion: transcript.PipelineVersion, DigestKeyID: "digest_test", DigestKey: []byte("digest-key-material"), SignerKeyID: "signer_test", Signer: signer},
 		Binding:    seal.Binding{InstallationID: "installation_test", OrgID: "org_test", WorkspaceID: "workspace_test"},
 		Recipients: []seal.RecipientPublicKey{recipient},
@@ -156,7 +165,7 @@ func TestTranscriptSocketSpoolRunsRedactSealUploadAndReplaysDeterministically(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item1.Metadata.Trace.AgentRunID != uuid.MustParse(pipelineRunID) || item1.Metadata.Trace.TraceSessionID != uuid.MustParse(pipelineSessionID) {
+	if item1.Metadata.Trace.AgentRunID != uuid.MustParse(pipelineCanonicalRunID) || item1.Metadata.Trace.TraceSessionID != uuid.MustParse(pipelineCanonicalSessionID) {
 		t.Fatalf("trace identity=%+v", item1.Metadata.Trace)
 	}
 	if item1.Metadata.SourceID != item2.Metadata.SourceID || item1.Metadata.ChunkSeq != item2.Metadata.ChunkSeq || item1.Metadata.ContentDigest != item2.Metadata.ContentDigest {
@@ -172,4 +181,7 @@ func (f canonicalFunc) IsCanonicalSession(ctx context.Context, session string) (
 
 type auditFunc func(context.Context) (bool, error)
 
-func (f auditFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }
+func (f auditFunc) BeginTranscriptBatch(ctx context.Context) (func(), bool, error) {
+	admitted, err := f(ctx)
+	return func() {}, admitted, err
+}
