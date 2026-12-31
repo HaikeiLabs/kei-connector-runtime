@@ -36,7 +36,7 @@ type DecisionFlushResult struct {
 	// CatalogRejection is the catalog's error for the last rejected record
 	// (status, reason, message). It never carries record contents.
 	CatalogRejection string
-	// Unsent lists the records that are too large for a request.
+	// Unsent lists the records that were not sent as they are.
 	Unsent []UnsentRecord
 	// Canonical lists the trace sessions and agent runs the catalog kept in
 	// place of the ones submitted (the first accepted IDs win).
@@ -68,67 +68,54 @@ func NewABACFlushClientFromConfig(cfg CollectorConfig, timeout time.Duration) AB
 	}
 }
 
-// decisionFlushHTTPError carries the catalog's non-2xx for the audit:flush
-// route: the status code, the Retry-After hint on a 429, and the AIP error
-// body's status and message. The catalog's messages name the failed check,
-// never a record's values.
-type decisionFlushHTTPError struct {
-	statusCode int
-	retryAfter time.Duration
-	status     string
-	message    string
+// decisionItem is a decision with its encoded wire form.
+type decisionItem struct {
+	rec  DecisionEvent
+	body []byte
+	// full is the wire form with the ciphertext, once that was left out. It is
+	// kept instead of the queued line: a line in an application's own format can
+	// hold plain arguments, and <queue>.unsent is never deleted. answer is the
+	// control plane's, if it was the reason.
+	full   []byte
+	answer string
 }
 
-func (e *decisionFlushHTTPError) Error() string {
-	msg := fmt.Sprintf("flush returned status %d", e.statusCode)
-	if detail := e.detail(); detail != "" {
-		msg += ": " + detail
+func (i decisionItem) wire() []byte { return i.body }
+
+func (i *decisionItem) encode() (err error) {
+	if i.body, err = json.Marshal(i.rec); err != nil {
+		return fmt.Errorf("marshal flush: %w", err)
 	}
-	return msg
+	return nil
 }
 
-func (e *decisionFlushHTTPError) detail() string {
-	switch {
-	case e.status != "" && e.message != "":
-		return e.status + ": " + e.message
-	default:
-		return e.status + e.message
+// dropCiphertext leaves the ciphertext and its recipient keys out. It reports
+// false if there is none to leave out.
+func (i *decisionItem) dropCiphertext(answer string) (bool, error) {
+	if i.rec.ArgsCiphertext == "" {
+		return false, nil
 	}
+	i.full, i.answer = i.body, answer
+	i.rec.ArgsCiphertext, i.rec.RecipientKeyIDs = "", nil
+	return true, i.encode()
 }
 
-// rejectsRecords reports whether the catalog refused the batch's contents, so
-// splitting the batch can isolate the record at fault. Any other status
-// (auth, throttling, outage) says nothing about the records and is retried
-// whole.
-func (e *decisionFlushHTTPError) rejectsRecords() bool {
-	switch e.statusCode {
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-		return true
+// tooLarge is the item to keep because it cannot be sent at all.
+func (i decisionItem) tooLarge(answer string) UnsentRecord {
+	record := i.body
+	if i.full != nil {
+		record = i.full
 	}
-	return false
+	return UnsentRecord{Reason: unsentTooLarge, CatalogError: answer, Record: record}
 }
 
-func decisionFlushResponseError(resp *http.Response) error {
-	e := &decisionFlushHTTPError{statusCode: resp.StatusCode}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		e.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	}
-	var body struct {
-		Error struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, maxCatalogErrorBody)).Decode(&body) == nil {
-		e.status = safeCatalogErrorText(body.Error.Status)
-		e.message = safeCatalogErrorText(body.Error.Message)
-	}
-	return e
-}
-
-// Flush POSTs the batch to the catalog's audit:flush route. Delivery is
-// at-least-once: a failed batch returns an error so the collector retains the
-// spool and retries.
+// Flush POSTs the records to the catalog's audit:flush route, in order and in
+// requests within its record and body limits. Delivery is at-least-once: a
+// failed request returns an error so the collector retains the spool and
+// retries.
+//
+// A record that is too large alone goes without its ciphertext, and if that
+// does not help, not at all. The full record is listed in Unsent.
 //
 // The catalog validates some record-level constraints across the whole batch
 // and its 400 body names the failed check, not the record at fault (the
@@ -136,58 +123,78 @@ func decisionFlushResponseError(resp *http.Response) error {
 // record), so one record the catalog will never accept — for example an empty
 // invoking_subject on an older catalog build — would hold the spool forever.
 // A batch the catalog rejects is therefore split in halves until
-// each rejected record stands alone and is quarantined, or listed in Unsent if
-// it is too large; the rest ship.
+// each rejected record stands alone and is quarantined; the rest ship.
 func (c *abacFlushClient) Flush(ctx context.Context, records []DecisionEvent) (DecisionFlushResult, error) {
 	var res DecisionFlushResult
-	if err := c.flushIsolatingRejects(ctx, records, &res); err != nil {
-		return res, err
+	items := make([]decisionItem, 0, len(records))
+	for _, rec := range records {
+		item := decisionItem{rec: rec}
+		if err := item.encode(); err != nil {
+			return res, err
+		}
+		if !fitsAlone(item) {
+			if _, err := item.dropCiphertext(""); err != nil {
+				return res, err
+			}
+		}
+		if !fitsAlone(item) {
+			res.Unsent = append(res.Unsent, item.tooLarge(""))
+			continue
+		}
+		items = append(items, item)
+	}
+	for len(items) > 0 {
+		n := auditFlushFits(items)
+		if err := c.flushIsolatingRejects(ctx, items[:n], &res); err != nil {
+			return res, err
+		}
+		items = items[n:]
 	}
 	return res, nil
 }
 
-// flushIsolatingRejects sends records and, when the catalog rejects their
-// contents, bisects them until each rejected record stands alone and is
-// quarantined, or kept if it is too large. Errors that are not record
-// rejections are returned unchanged.
-func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, records []DecisionEvent, res *DecisionFlushResult) error {
-	n, canonical, err := c.flushChunk(ctx, records)
+// flushIsolatingRejects sends items and, when the catalog rejects their
+// contents, bisects them until each rejected record stands alone. One that is
+// too large is sent once more without its ciphertext, or kept; any other is
+// quarantined. Errors that are not record rejections are returned unchanged.
+func (c *abacFlushClient) flushIsolatingRejects(ctx context.Context, items []decisionItem, res *DecisionFlushResult) error {
+	n, canonical, err := c.flushChunk(ctx, auditFlushBody(items))
 	if err == nil {
 		res.Upserted += n
 		res.Canonical.add(canonical)
+		for _, item := range items {
+			if item.full != nil {
+				res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentCiphertext, CatalogError: item.answer, Record: item.full})
+			}
+		}
 		return nil
 	}
-	var httpErr *decisionFlushHTTPError
-	if !errors.As(err, &httpErr) || !httpErr.rejectsRecords() {
+	if !errors.Is(err, errRecordsRefused) {
 		return err
 	}
-	if len(records) == 1 {
-		if answer := tooLarge(err); answer != "" {
-			// The record as it would have been sent: a line in an application's
-			// own format can hold plain arguments, and the file is never deleted.
-			raw, err := json.Marshal(records[0])
-			if err != nil {
-				return fmt.Errorf("marshal large decision: %w", err)
+	if len(items) == 1 {
+		if errors.Is(err, errTooLarge) {
+			answer := flushAnswer(err)
+			if dropped, err := items[0].dropCiphertext(answer); err != nil {
+				return err
+			} else if dropped {
+				return c.flushIsolatingRejects(ctx, items, res)
 			}
-			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentTooLarge, CatalogError: answer, Record: raw})
+			res.Unsent = append(res.Unsent, items[0].tooLarge(answer))
 			return nil
 		}
 		res.quarantine(quarantineCatalogRejected, 1)
-		res.CatalogRejection = fmt.Sprintf("status %d %s", httpErr.statusCode, httpErr.detail())
+		res.CatalogRejection = flushAnswer(err)
 		return nil
 	}
-	mid := len(records) / 2
-	if err := c.flushIsolatingRejects(ctx, records[:mid], res); err != nil {
+	mid := len(items) / 2
+	if err := c.flushIsolatingRejects(ctx, items[:mid], res); err != nil {
 		return err
 	}
-	return c.flushIsolatingRejects(ctx, records[mid:], res)
+	return c.flushIsolatingRejects(ctx, items[mid:], res)
 }
 
-func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEvent) (int, CanonicalIDs, error) {
-	body, err := json.Marshal(map[string][]DecisionEvent{"records": records})
-	if err != nil {
-		return 0, CanonicalIDs{}, fmt.Errorf("marshal flush: %w", err)
-	}
+func (c *abacFlushClient) flushChunk(ctx context.Context, body []byte) (int, CanonicalIDs, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+c.path, bytes.NewReader(body))
 	if err != nil {
 		return 0, CanonicalIDs{}, fmt.Errorf("build flush request: %w", err)
@@ -204,7 +211,7 @@ func (c *abacFlushClient) flushChunk(ctx context.Context, records []DecisionEven
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return 0, CanonicalIDs{}, decisionFlushResponseError(resp)
+		return 0, CanonicalIDs{}, flushResponseError(resp)
 	}
 	var out struct {
 		Upserted *int `json:"upserted"`
@@ -297,13 +304,9 @@ func lifecycleRetryDelay(err error) (time.Duration, bool) {
 	if errors.As(err, &lifecycleErr) {
 		return throttleDelay(lifecycleErr.statusCode, lifecycleErr.retryAfter)
 	}
-	var harnessErr *harnessToolFlushHTTPError
-	if errors.As(err, &harnessErr) {
-		return throttleDelay(harnessErr.statusCode, harnessErr.retryAfter)
-	}
-	var decisionErr *decisionFlushHTTPError
-	if errors.As(err, &decisionErr) {
-		return throttleDelay(decisionErr.statusCode, decisionErr.retryAfter)
+	var flushErr *flushHTTPError
+	if errors.As(err, &flushErr) {
+		return throttleDelay(flushErr.statusCode, flushErr.retryAfter)
 	}
 	return 0, false
 }
@@ -472,83 +475,6 @@ type harnessToolFlushClient struct {
 	nextRequest time.Time
 }
 
-type harnessToolFlushHTTPError struct {
-	statusCode int
-	retryAfter time.Duration
-	// status and message come from the catalog's AIP error body. The
-	// catalog's messages name the failed check, never an event's values.
-	status  string
-	message string
-}
-
-func (e *harnessToolFlushHTTPError) Error() string {
-	msg := fmt.Sprintf("harness_tool flush returned status %d", e.statusCode)
-	if detail := e.detail(); detail != "" {
-		msg += ": " + detail
-	}
-	return msg
-}
-
-func (e *harnessToolFlushHTTPError) detail() string {
-	switch {
-	case e.status != "" && e.message != "":
-		return e.status + ": " + e.message
-	default:
-		return e.status + e.message
-	}
-}
-
-// rejectsRecords reports whether the catalog refused the batch's contents, so
-// splitting the batch can isolate the record at fault. Any other status
-// (auth, throttling, outage) says nothing about the records and is retried
-// whole.
-func (e *harnessToolFlushHTTPError) rejectsRecords() bool {
-	switch e.statusCode {
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-		return true
-	}
-	return false
-}
-
-// maxCatalogErrorBody bounds how much of an error response is read.
-const maxCatalogErrorBody = 4 << 10
-
-// maxCatalogErrorText bounds each catalog error field carried into a log.
-const maxCatalogErrorText = 200
-
-func harnessToolFlushResponseError(resp *http.Response) error {
-	e := &harnessToolFlushHTTPError{statusCode: resp.StatusCode}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		e.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	}
-	var body struct {
-		Error struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, maxCatalogErrorBody)).Decode(&body) == nil {
-		e.status = safeCatalogErrorText(body.Error.Status)
-		e.message = safeCatalogErrorText(body.Error.Message)
-	}
-	return e
-}
-
-// safeCatalogErrorText keeps a catalog error field printable and bounded
-// before it reaches a log line.
-func safeCatalogErrorText(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r > 0x7e {
-			return -1
-		}
-		return r
-	}, s)
-	if len(s) > maxCatalogErrorText {
-		s = s[:maxCatalogErrorText]
-	}
-	return s
-}
-
 func NewHarnessToolFlushClientFromConfig(cfg CollectorConfig, timeout time.Duration) HarnessToolFlushClient {
 	if cfg.Token() == "" {
 		return nil
@@ -623,13 +549,12 @@ func (c *harnessToolFlushClient) flushIsolatingRejects(ctx context.Context, even
 		res.Upserted += n
 		return nil
 	}
-	var httpErr *harnessToolFlushHTTPError
-	if !errors.As(err, &httpErr) || !httpErr.rejectsRecords() {
+	if !errors.Is(err, errRecordsRefused) {
 		return err
 	}
 	if len(events) == 1 {
 		res.quarantine(quarantineCatalogRejected, 1)
-		res.CatalogRejection = fmt.Sprintf("status %d %s", httpErr.statusCode, httpErr.detail())
+		res.CatalogRejection = flushAnswer(err)
 		return nil
 	}
 	mid := len(events) / 2
@@ -672,7 +597,7 @@ func (c *harnessToolFlushClient) flushHarnessToolChunk(ctx context.Context, even
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, harnessToolFlushResponseError(resp)
+		return 0, fmt.Errorf("harness_tool %w", flushResponseError(resp))
 	}
 	var out struct {
 		Upserted int `json:"upserted"`

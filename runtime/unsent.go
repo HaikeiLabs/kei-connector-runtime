@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"time"
 )
 
@@ -26,9 +26,42 @@ const (
 	unsentUnknownClass = "unknown_class"
 )
 
-// auditFlushBodyMax is the catalog's limit on the encoded body of an
-// audit:flush request.
-const auditFlushBodyMax = 1 << 20
+// auditFlushBodyMax and auditFlushRecordsMax are the catalog's limits on one
+// audit:flush request: its encoded body, and its records.
+const (
+	auditFlushBodyMax    = 1 << 20
+	auditFlushRecordsMax = 100
+)
+
+const (
+	auditFlushBodyStart = `{"records":[`
+	auditFlushBodyEnd   = `]}`
+)
+
+// wireRecord is a record with its encoded wire form.
+type wireRecord interface{ wire() []byte }
+
+func auditFlushBody[T wireRecord](items []T) []byte {
+	bodies := make([][]byte, len(items))
+	for i := range items {
+		bodies[i] = items[i].wire()
+	}
+	return slices.Concat([]byte(auditFlushBodyStart), bytes.Join(bodies, []byte(",")), []byte(auditFlushBodyEnd))
+}
+
+// auditFlushFits counts the first items that fit one request.
+func auditFlushFits[T wireRecord](items []T) int {
+	size := len(auditFlushBodyStart) + len(auditFlushBodyEnd) - 1 // the first has no comma
+	for n := range items {
+		size += len(items[n].wire()) + 1
+		if n == auditFlushRecordsMax || size > auditFlushBodyMax {
+			return n
+		}
+	}
+	return len(items)
+}
+
+func fitsAlone[T wireRecord](item T) bool { return auditFlushFits([]T{item}) == 1 }
 
 // UnsentRecord is a queued record the control plane will not take as it is. The
 // collector keeps it in <queue>.unsent, counts it by reason, and goes on.
@@ -64,28 +97,18 @@ func addUnsent(unsent []UnsentRecord, add UnsentRecord) []UnsentRecord {
 	return append(unsent, add)
 }
 
-// tooLarge returns the control plane's answer if it was 413, else "". Only size
-// can be blamed on a record. A 400 is the same answer for a bad record and for
-// a request it cannot read at all, so that, like any other error, is retried
-// whole.
-func tooLarge(err error) string {
-	var answer *decisionFlushHTTPError
-	if errors.As(err, &answer) && answer.statusCode == http.StatusRequestEntityTooLarge {
-		return fmt.Sprintf("status %d %s", answer.statusCode, answer.detail())
-	}
-	return ""
-}
-
 // sendSplitting sends items in order. When they are too large it halves them
-// until the large item stands alone, and hands that to alone.
+// until the large item stands alone, and hands that to alone. Only size can be
+// blamed on a record. A 400 is the same answer for a bad record and for a
+// request it cannot read at all, so that, like any other error, is retried
+// whole.
 func sendSplitting[T any](items []T, send func([]T) error, alone func(item T, answer string) error) error {
 	err := send(items)
-	answer := tooLarge(err)
-	if answer == "" {
+	if !errors.Is(err, errTooLarge) {
 		return err
 	}
 	if len(items) == 1 {
-		return alone(items[0], answer)
+		return alone(items[0], flushAnswer(err))
 	}
 	mid := len(items) / 2
 	if err := sendSplitting(items[:mid], send, alone); err != nil {

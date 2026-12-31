@@ -208,7 +208,7 @@ func (c *credentialFlushClient) flushChunk(ctx context.Context, items []credenti
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		return ErrCredentialRouteUnavailable
 	case resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("credential %w", decisionFlushResponseError(resp))
+		return fmt.Errorf("credential %w", flushResponseError(resp))
 	}
 	var out credentialFlushResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {

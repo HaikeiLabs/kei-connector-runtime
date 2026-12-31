@@ -7,11 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -35,10 +35,6 @@ func ResolveAuditPath(auditPath, stateDir string) string {
 	}
 	return HarnessAuditPath(stateDir)
 }
-
-// harnessAuditBatchMax is the catalog's cap on records per
-// /api/v1/runtime/audit:flush request.
-const harnessAuditBatchMax = 100
 
 // HarnessAuditFlushClient ships harness_tool spool records to the audit log.
 type HarnessAuditFlushClient interface {
@@ -213,6 +209,8 @@ type harnessAuditItem struct {
 	body []byte
 }
 
+func (i harnessAuditItem) wire() []byte { return i.body }
+
 func (i *harnessAuditItem) encode() (err error) {
 	i.body, err = json.Marshal(i.rec)
 	return err
@@ -223,31 +221,6 @@ func (i *harnessAuditItem) encode() (err error) {
 func (i *harnessAuditItem) dropCiphertext(status string) error {
 	i.rec.ArgsCiphertext, i.rec.ArgsStatus = "", status
 	return i.encode()
-}
-
-const (
-	harnessAuditBodyStart = `{"records":[`
-	harnessAuditBodyEnd   = `]}`
-)
-
-func harnessAuditBody(items []harnessAuditItem) []byte {
-	bodies := make([][]byte, len(items))
-	for i := range items {
-		bodies[i] = items[i].body
-	}
-	return slices.Concat([]byte(harnessAuditBodyStart), bytes.Join(bodies, []byte(",")), []byte(harnessAuditBodyEnd))
-}
-
-// harnessAuditFits counts the first items that fit one request.
-func harnessAuditFits(items []harnessAuditItem) int {
-	size := len(harnessAuditBodyStart) + len(harnessAuditBodyEnd) - 1 // the first has no comma
-	for n := range items {
-		size += len(items[n].body) + 1
-		if n == harnessAuditBatchMax || size > auditFlushBodyMax {
-			return n
-		}
-	}
-	return len(items)
 }
 
 // FlushHarnessAudit maps each spool record to the contract and POSTs them in
@@ -277,7 +250,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 			return res, fmt.Errorf("marshal harness_tool audit flush: %w", err)
 		}
 		_, badCiphertext := base64.StdEncoding.DecodeString(rec.ArgsCiphertext)
-		if badCiphertext != nil || harnessAuditFits([]harnessAuditItem{item}) == 0 && rec.ArgsCiphertext != "" {
+		if badCiphertext != nil || !fitsAlone(item) && rec.ArgsCiphertext != "" {
 			status := tooLargeStatus
 			if badCiphertext != nil {
 				status = ""
@@ -287,7 +260,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 			}
 			res.Unsent = append(res.Unsent, UnsentRecord{Reason: unsentCiphertext, Record: raw})
 		}
-		if harnessAuditFits([]harnessAuditItem{item}) == 0 {
+		if !fitsAlone(item) {
 			res.Unsent = addUnsent(res.Unsent, UnsentRecord{Reason: unsentTooLarge, Record: raw})
 			continue
 		}
@@ -295,7 +268,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 	}
 
 	post := func(items []harnessAuditItem) error {
-		n, canonical, err := c.flushChunk(ctx, harnessAuditBody(items))
+		n, canonical, err := c.flushChunk(ctx, auditFlushBody(items))
 		if err == nil {
 			res.Upserted += n
 			res.Canonical.add(canonical)
@@ -311,7 +284,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 			}
 			if err := send([]harnessAuditItem{item}); err == nil {
 				reason = unsentCiphertext
-			} else if tooLarge(err) == "" {
+			} else if !errors.Is(err, errTooLarge) {
 				return err
 			}
 		}
@@ -319,7 +292,7 @@ func (c *harnessAuditFlushClient) FlushHarnessAudit(ctx context.Context, records
 		return nil
 	}
 	for len(items) > 0 {
-		n := harnessAuditFits(items)
+		n := auditFlushFits(items)
 		if err := sendSplitting(items[:n], send, alone); err != nil {
 			return res, err
 		}
@@ -357,7 +330,7 @@ func (c *harnessAuditFlushClient) flushChunk(ctx context.Context, body []byte) (
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit %w", decisionFlushResponseError(resp))
+		return 0, CanonicalIDs{}, fmt.Errorf("harness_tool audit %w", flushResponseError(resp))
 	}
 	var res struct {
 		Upserted    int            `json:"upserted"`
