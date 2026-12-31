@@ -53,7 +53,11 @@ func runServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := configFromEnv()
+	cfg, err := applyServeConfigFile(configFromEnv(), os.Geteuid())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error: "+err.Error())
+		return 1
+	}
 	hidePlaceholderFromChildren(cfg)
 	if _, err := newSessionCredentialStore(cfg); err == nil { // else serve ends with this error
 		_, done := useLogFile(os.Stderr)

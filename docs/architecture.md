@@ -190,6 +190,18 @@ credential input. Set it in the runtime environment alongside
 `KEI_RUNTIME_CONTROL_PLANE_URL`. Runtime CLI commands do not accept credential
 flags. The retired `--key` and `--harness-key` inputs are not supported.
 
+`kei-proxy serve` also reads the pair from `<home>/.config/kei.yaml`, the file
+`kei setup` and `kei connect` write, but only when the environment has neither
+`KEI_RUNTIME_TOKEN` nor `KEI_RUNTIME_CONTROL_PLANE_URL` and
+`KEI_RUNTIME_TOKEN_SOURCE` is unset. The environment wins, and serve takes
+both values from the file as a pair — it never mixes one from the environment
+with one from the file. The file must be a regular file the current user owns
+with mode `0600`; anything else, including a file with only one of the two
+values, stops serve with an error that names the file and the fix. No other
+command reads the file. Serve also owns its state directory: it exits non-zero
+when `kei-proxy runtime heartbeat` already holds it, and a heartbeat beside a
+running serve refuses to run.
+
 With `KEI_RUNTIME_TOKEN_SOURCE=openshell` it holds an OpenShell placeholder
 instead of the credential. See [openshell.md](openshell.md).
 
