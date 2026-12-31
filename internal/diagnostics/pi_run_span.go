@@ -18,7 +18,7 @@ import (
 const (
 	PiRunLifecycleSchema   = "kei.first-party-run-lifecycle/v1"
 	PiRunLifecyclePath     = "/v1/diagnostics/run-lifecycle"
-	piRunLifecycleMaxBytes = 512
+	piRunLifecycleMaxBytes = 640
 	piRunPairLimit         = 256
 	piRunPairTTL           = 7 * 24 * time.Hour
 	piRunExportURL         = "https://runtime.haikeilabs.com/v1/traces"
@@ -27,13 +27,15 @@ const (
 var piRunUUIDv7 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 type PiRunEvent struct {
-	Schema         string `json:"schema"`
-	Harness        string `json:"harness"`
-	Event          string `json:"event"`
-	TraceSessionID string `json:"trace_session_id"`
-	AgentRunID     string `json:"agent_run_id"`
-	ObservedAt     string `json:"observed_at"`
-	Outcome        string `json:"outcome,omitempty"`
+	Schema             string            `json:"schema"`
+	Harness            string            `json:"harness"`
+	Event              string            `json:"event"`
+	TraceSessionID     string            `json:"trace_session_id"`
+	AgentRunID         string            `json:"agent_run_id"`
+	ObservedAt         string            `json:"observed_at"`
+	Outcome            string            `json:"outcome,omitempty"`
+	ProcessSpawnHandle string            `json:"process_spawn_handle,omitempty"`
+	Parent             *ProcessParentRef `json:"-"`
 }
 
 func (e PiRunEvent) Valid() bool {
@@ -43,7 +45,7 @@ func (e PiRunEvent) Valid() bool {
 	if e.Event == "start" && e.Outcome != "" {
 		return false
 	}
-	if e.Event == "end" && e.Outcome != "" && e.Outcome != "success" && e.Outcome != "error" && e.Outcome != "unknown" {
+	if e.Event == "end" && (e.ProcessSpawnHandle != "" || (e.Outcome != "" && e.Outcome != "success" && e.Outcome != "error" && e.Outcome != "unknown")) {
 		return false
 	}
 	t, err := time.Parse(time.RFC3339Nano, e.ObservedAt)
@@ -54,9 +56,12 @@ type PiRunLifecycleRecorder interface{ RecordPiRunLifecycle(PiRunEvent) bool }
 
 type piRunPair struct {
 	session, run string
+	traceID      string
+	spanID       string
 	start, end   time.Time
 	receivedAt   time.Time
 	outcome      string
+	parent       *ProcessParentRef
 }
 
 type otlpStringValue struct {
@@ -69,6 +74,7 @@ type otlpKeyValue struct {
 type otlpTraceSpan struct {
 	TraceID           string         `json:"traceId"`
 	SpanID            string         `json:"spanId"`
+	ParentSpanID      string         `json:"parentSpanId,omitempty"`
 	Name              string         `json:"name"`
 	Kind              int            `json:"kind"`
 	StartTimeUnixNano string         `json:"startTimeUnixNano"`
@@ -183,7 +189,24 @@ func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
 			e.mu.Unlock()
 			return false
 		}
-		p = piRunPair{session: event.TraceSessionID, run: event.AgentRunID, start: t, receivedAt: now}
+		var traceID [16]byte
+		var spanID [8]byte
+		if randomNonZero(traceID[:]) != nil || randomNonZero(spanID[:]) != nil {
+			e.delivery.EventsRejected++
+			e.delivery.LastResult = "id_generation_error"
+			e.delivery.LastHTTPStatus = 0
+			e.mu.Unlock()
+			return false
+		}
+		trace := hex.EncodeToString(traceID[:])
+		span := hex.EncodeToString(spanID[:])
+		var parent *ProcessParentRef
+		if event.Parent != nil && event.Parent.TraceID != "" && event.Parent.SpanID != "" {
+			trace = event.Parent.TraceID
+			parentCopy := *event.Parent
+			parent = &parentCopy
+		}
+		p = piRunPair{session: event.TraceSessionID, run: event.AgentRunID, traceID: trace, spanID: span, parent: parent, start: t, receivedAt: now}
 		e.pairs[key] = p
 		e.runScopes[event.AgentRunID] = key
 		e.delivery.StartsAccepted++
@@ -252,7 +275,17 @@ func (e *PiRunSpanExporter) ResolveActivePiRun(traceSessionID, agentRunID string
 	if !ok || pair.session != traceSessionID || pair.run != agentRunID {
 		return TraceRef{}, false
 	}
-	return TraceRef{SessionID: pair.session, AgentRunID: pair.run}, true
+	return TraceRef{SessionID: pair.session, AgentRunID: pair.run, TraceID: pair.traceID, SpanID: pair.spanID}, true
+}
+
+// ResolveProcessParent returns the runtime-minted trace/span pair only while
+// the exact lifecycle pair is active. Callers provide run keys, never span IDs.
+func (e *PiRunSpanExporter) ResolveProcessParent(traceSessionID, agentRunID string) (ProcessParentRef, bool) {
+	ref, ok := e.ResolveActivePiRun(traceSessionID, agentRunID)
+	if !ok || ref.TraceID == "" || ref.SpanID == "" {
+		return ProcessParentRef{}, false
+	}
+	return ProcessParentRef{TraceSessionID: ref.SessionID, AgentRunID: ref.AgentRunID, TraceID: ref.TraceID, SpanID: ref.SpanID}, true
 }
 
 // ExpiredUnmatchedStarts reports the process-local cumulative number of pending
@@ -278,12 +311,8 @@ func (e *PiRunSpanExporter) export(p piRunPair) bool {
 	if !e.eligible() {
 		return e.exportFailure("ineligible", 0)
 	}
-	var traceID [16]byte
-	var spanID [8]byte
-	if err := randomNonZero(traceID[:]); err != nil {
-		return e.exportFailure("id_generation_error", 0)
-	}
-	if err := randomNonZero(spanID[:]); err != nil {
+	traceID, spanID := p.traceID, p.spanID
+	if traceID == "" || spanID == "" {
 		return e.exportFailure("id_generation_error", 0)
 	}
 	statusCode := 0 // UNSET; unknown or missing outcome is not success.
@@ -293,7 +322,10 @@ func (e *PiRunSpanExporter) export(p piRunPair) bool {
 	if p.outcome == "error" {
 		statusCode = 2
 	}
-	span := otlpTraceSpan{TraceID: hex.EncodeToString(traceID[:]), SpanID: hex.EncodeToString(spanID[:]), Name: "agent.run", Kind: 1, StartTimeUnixNano: strconv.FormatInt(p.start.UnixNano(), 10), EndTimeUnixNano: strconv.FormatInt(p.end.UnixNano(), 10), Attributes: []otlpKeyValue{otlpKV("kei.trace_session.id", p.session), otlpKV("kei.agent_run.id", p.run)}}
+	span := otlpTraceSpan{TraceID: traceID, SpanID: spanID, Name: "agent.run", Kind: 1, StartTimeUnixNano: strconv.FormatInt(p.start.UnixNano(), 10), EndTimeUnixNano: strconv.FormatInt(p.end.UnixNano(), 10), Attributes: []otlpKeyValue{otlpKV("kei.trace_session.id", p.session), otlpKV("kei.agent_run.id", p.run)}}
+	if p.parent != nil {
+		span.ParentSpanID = p.parent.SpanID
+	}
 	span.Status.Code = statusCode
 	var request otlpTraceRequest
 	request.ResourceSpans = append(request.ResourceSpans, otlpTraceResourceSpans{})

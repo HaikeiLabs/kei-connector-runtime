@@ -294,6 +294,7 @@ type LocalPDP struct {
 	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
 	firstPartyDecisions            diagnostics.FirstPartyDecisionRecorder
 	piRunLifecycle                 diagnostics.PiRunLifecycleRecorder
+	processSpawnHandles            *diagnostics.ProcessSpawnHandles
 	firstPartyTrace                *sessionid.Resolver
 	firstPartyStatusMu             sync.Mutex
 	firstPartyStartedAt            time.Time
@@ -328,7 +329,7 @@ func (l *LocalPDP) SetCatalogFeatures(fs FeatureSource) {
 }
 
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
-	l := &LocalPDP{cfg: cfg, Sessions: pdp.NewSessions(), emit: emit, stopSweep: make(chan struct{}), firstPartyStartedAt: time.Now().UTC()}
+	l := &LocalPDP{cfg: cfg, Sessions: pdp.NewSessions(), emit: emit, stopSweep: make(chan struct{}), firstPartyStartedAt: time.Now().UTC(), processSpawnHandles: diagnostics.NewProcessSpawnHandles()}
 	if cfg != nil && cfg.ControlPlaneURL() != "" {
 		client := &runtimeClient{baseURL: strings.TrimRight(cfg.ControlPlaneURL(), "/"), client: runtimetoken.NewHTTPClient(15 * time.Second)}
 		l.toolRegistrar = runtimeToolRegistrar{client: client}
@@ -1028,6 +1029,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		// because the mode-0600 socket is the local caller boundary.
 		case r.URL.Path == diagnostics.FirstPartyToolOutcomePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		case r.URL.Path == diagnostics.PiRunLifecyclePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.ProcessSpawnMintPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.ProcessSpawnConsumePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only, never a TCP listener, and always
 		// token-authenticated (not a tokenless owner route).
 		case r.URL.Path == subjectTokenPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -1089,6 +1092,10 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.handleFirstPartyToolOutcome(w, r)
 		case r.URL.Path == diagnostics.PiRunLifecyclePath:
 			l.handlePiRunLifecycle(w, r)
+		case r.URL.Path == diagnostics.ProcessSpawnMintPath:
+			l.handleProcessSpawnMint(w, r)
+		case r.URL.Path == diagnostics.ProcessSpawnConsumePath:
+			l.handleProcessSpawnConsume(w, r)
 		case r.URL.Path == subjectTokenPath:
 			l.handleSubjectToken(w, r)
 		case r.Method == http.MethodPut:
@@ -1145,6 +1152,24 @@ func (l *LocalPDP) handlePiRunLifecycle(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
 		return
+	}
+	if event.ProcessSpawnHandle != "" {
+		// The one-use handle is correlation-only. Consume it before accepting
+		// the lifecycle start, then re-resolve its parent against the exact
+		// active runtime-owned trace/span and current socket session.
+		resolver, resolverOK := l.piRunLifecycle.(diagnostics.ProcessSpawnParentResolver)
+		parent, consumed := diagnostics.ProcessParentRef{}, false
+		if l.processSpawnHandles != nil {
+			parent, consumed = l.processSpawnHandles.Consume(event.ProcessSpawnHandle, session.FromRequest(r))
+		}
+		if resolverOK && consumed {
+			active, activeOK := resolver.ResolveProcessParent(parent.TraceSessionID, parent.AgentRunID)
+			if activeOK && active == parent {
+				event.Parent = &parent
+			}
+		}
+		// Never forward or retain the opaque carrier beyond this boundary.
+		event.ProcessSpawnHandle = ""
 	}
 	if l.FirstPartyDiagnosticsEnabled() && l.piRunLifecycle != nil {
 		l.piRunLifecycle.RecordPiRunLifecycle(event)

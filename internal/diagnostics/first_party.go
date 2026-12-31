@@ -95,13 +95,15 @@ func (e *FirstPartyExporter) DeliveryStatus() FirstPartyDeliveryStatus {
 }
 
 // TraceRef carries the trace IDs the daemon resolved for a record's session.
-// The zero value means unknown and sends nothing. Values are UUID strings the
-// session resolver minted; anything else is dropped attribute by attribute,
-// and a parent run ships only with its own run.
+// The zero value means unknown and sends nothing. IDs are runtime-minted by the
+// session resolver or active Pi lifecycle exporter; callers cannot establish
+// their own parent span.
 type TraceRef struct {
 	SessionID        string
 	AgentRunID       string
 	ParentAgentRunID string
+	TraceID          string
+	SpanID           string
 }
 
 // firstPartyUUIDShape matches the UUID strings the resolver mints. Any other

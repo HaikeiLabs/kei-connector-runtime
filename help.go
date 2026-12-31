@@ -100,6 +100,13 @@ that contains a released credential is redacted. With
 KEI_CREDENTIAL_RELEASE=identity, the serve daemon resolves the credentials
 from the session (--session, default $KEI_SESSION_ID) and starts the child.
 `,
+	"spawn": `Usage: kei-proxy spawn -- <command> [args...]
+
+Start a local child without connector credential resolution or run audit.
+When the serve daemon confirms an active Pi run, propagate correlation through
+an opaque, short-lived, one-use context handle. Missing or invalid context
+leaves the child unlinked and does not prevent it from running.
+`,
 	"harness": `Usage: kei-proxy harness tools sync
 
 Discover tools from every installed harness kind and sync their metadata to

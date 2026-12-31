@@ -12,6 +12,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/daemonstatus"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/hooks"
+	processspawn "github.com/HaikeiLabs/kei-connector-runtime/internal/processspawn"
 	runcommand "github.com/HaikeiLabs/kei-connector-runtime/internal/run"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/runtimetoken"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/session"
@@ -95,6 +96,9 @@ func Main(buildVersion string, args []string) int {
 		code = keiruntime.RunCredential(args[1:], configFromEnv())
 	} else if args[0] == "run" {
 		code = runProxyRun(args[1:])
+	} else if args[0] == "spawn" {
+		cfg := configFromEnv()
+		code = processspawn.Run(args[1:], os.Stdout, os.Stderr, processspawn.Config{SocketPath: runtimeSocketPathFromEnv(), RuntimeToken: cfg.RuntimeToken, SessionID: session.IDFromEnv()})
 	} else if args[0] == "identity" {
 		code = keiruntime.RunIdentity(args[1:], os.Stdout, os.Stderr, configFromEnv(), NewRuntimeClient)
 	} else if args[0] == "runtime" {
@@ -257,7 +261,8 @@ Commands:
   credential   sync connector credentials into the configured secret store
   model        model profile and invocation commands
   hook         report-only harness tool-use hook
-  run          run a child process with connector credentials
+  run          run a child process with connector credentials and audit
+  spawn        run a local child with optional one-use run/span correlation
   identity     link a platform identity, or check its status
   harness      discover tools from all installed harness kinds and sync metadata
   collector    ship pending audit JSONL records to the control plane (idempotent, resumable)
@@ -299,6 +304,8 @@ Environment:
                             /var/lib/kei-proxy; Linux non-root $XDG_STATE_HOME/kei-proxy
                             or $HOME/.local/state/kei-proxy; see docs/policy-bundles.md)
   KEI_PROXY_SPAN_ID         span id for the invocation (stable dedupe key)
+  KEI_PROXY_PROCESS_SPAWN_HANDLE runtime-minted one-use local child context
+  KEI_PROXY_TRACE_SESSION_ID, KEI_PROXY_AGENT_RUN_ID active Pi run keys for spawn
   KEI_PROXY_PARENT_SPAN     parent span id (delegation chain)
   KEI_PROXY_DELEGATION_DEPTH delegation depth (0 = direct)
   KEI_PROXY_AGENT_ID        optional per-call agent id override; harnesses get their
