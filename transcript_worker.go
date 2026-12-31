@@ -2,6 +2,7 @@ package connectorruntime
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -20,65 +21,73 @@ const (
 	transcriptWorkerMaxRunAttempts = 512
 )
 
+type transcriptDrainSweep struct {
+	ContinuationID string
+	Fingerprint    [32]byte
+	PendingCount   int
+	Attempted      int
+}
+
 // drainTranscriptSources alternates bounded source processing and uploader
-// flushes until no work advances or the current worker-cycle budget is spent.
-// continuationID is the next run to attempt and survives later drain cycles.
-func drainTranscriptSources(ctx context.Context, source *transcript.PushSource, backlog *transcript.DurableBacklog, continuationID string, process func(string) error, flush func() error) (more bool, nextContinuationID string, err error) {
-	if source == nil || backlog == nil || process == nil || flush == nil {
-		return false, continuationID, errors.New("transcript drain dependencies are incomplete")
+// flushes. It persists bounded sweep state so blocked runs are retried quickly
+// only until every run in the current stable pending list has been attempted.
+func drainTranscriptSources(ctx context.Context, source *transcript.PushSource, backlog *transcript.DurableBacklog, sweep *transcriptDrainSweep, process func(string) error, flush func() error) (more bool, err error) {
+	if source == nil || backlog == nil || sweep == nil || process == nil || flush == nil {
+		return false, errors.New("transcript drain dependencies are incomplete")
 	}
 	deadline := time.Now().Add(transcriptWorkerDrainBudget)
 	attempts := 0
 	for round := 0; round < transcriptWorkerMaxDrainRounds && attempts < transcriptWorkerMaxRunAttempts; round++ {
 		if err := ctx.Err(); err != nil {
-			return false, continuationID, err
-		}
-		if time.Now().After(deadline) {
-			runs, listErr := source.PendingRunIDs()
-			queued, queueErr := backlog.PendingSealedItems()
-			return len(runs) > 0 || queued > 0, continuationID, errors.Join(listErr, queueErr)
+			return false, err
 		}
 		runs, err := source.PendingRunIDs()
 		if err != nil {
-			return false, continuationID, err
+			return false, err
 		}
-		runs = rotateRunsFrom(runs, continuationID)
+		resetTranscriptSweep(sweep, runs)
 		queued, err := backlog.PendingSealedItems()
 		if err != nil {
-			return false, continuationID, err
+			return false, err
 		}
 		if len(runs) == 0 && queued == 0 {
-			return false, continuationID, nil
+			return false, nil
 		}
+		if time.Now().After(deadline) {
+			queued, err := backlog.PendingSealedItems()
+			return queued > 0 || sweep.Attempted < sweep.PendingCount, err
+		}
+		runs = rotateRunsFrom(runs, sweep.ContinuationID)
 		if queued > 0 {
 			before := queued
 			if err := flush(); err != nil {
-				return false, continuationID, err
+				return false, err
 			}
 			after, err := backlog.PendingSealedItems()
 			if err != nil {
-				return false, continuationID, err
+				return false, err
 			}
 			if after < before {
 				continue
 			}
-			return false, continuationID, nil
+			return false, nil
 		}
-		attempted := 0
+		attemptedThisRound := 0
 		capRejected := false
 		for index, runID := range runs {
 			if err := ctx.Err(); err != nil {
-				return false, continuationID, err
+				return false, err
 			}
-			if time.Now().After(deadline) || attempts >= transcriptWorkerMaxRunAttempts {
+			if time.Now().After(deadline) || attempts >= transcriptWorkerMaxRunAttempts || sweep.Attempted >= sweep.PendingCount {
 				break
 			}
 			attempts++
-			attempted++
-			continuationID = runs[(index+1)%len(runs)]
+			attemptedThisRound++
+			sweep.Attempted++
+			sweep.ContinuationID = runs[(index+1)%len(runs)]
 			processErr := process(runID)
 			if err := ctx.Err(); err != nil {
-				return false, continuationID, err
+				return false, err
 			}
 			var capErr *transcript.BacklogCapError
 			if errors.As(processErr, &capErr) {
@@ -87,7 +96,7 @@ func drainTranscriptSources(ctx context.Context, source *transcript.PushSource, 
 			}
 			queued, err = backlog.PendingSealedItems()
 			if err != nil {
-				return false, continuationID, err
+				return false, err
 			}
 			if queued > 0 {
 				break // ship useful sealed work before another potentially slow source.
@@ -95,41 +104,60 @@ func drainTranscriptSources(ctx context.Context, source *transcript.PushSource, 
 		}
 		queuedBeforeFlush, err := backlog.PendingSealedItems()
 		if err != nil {
-			return false, continuationID, err
+			return false, err
 		}
 		if queuedBeforeFlush > 0 || capRejected {
 			if err := flush(); err != nil {
-				return false, continuationID, err
+				return false, err
 			}
 		}
 		queuedAfterFlush, err := backlog.PendingSealedItems()
 		if err != nil {
-			return false, continuationID, err
+			return false, err
 		}
 		afterRuns, err := source.PendingRunIDs()
 		if err != nil {
-			return false, continuationID, err
+			return false, err
 		}
-		progress := len(afterRuns) < len(runs) || queuedAfterFlush < queuedBeforeFlush
+		beforeFingerprint := sweep.Fingerprint
+		resetTranscriptSweep(sweep, afterRuns)
+		setChanged := beforeFingerprint != sweep.Fingerprint
+		progress := setChanged || len(afterRuns) < len(runs) || queuedAfterFlush < queuedBeforeFlush
 		if time.Now().After(deadline) {
-			return len(afterRuns) > 0 || queuedAfterFlush > 0, continuationID, nil
+			return queuedAfterFlush > 0 || sweep.Attempted < sweep.PendingCount, nil
 		}
-		if attempted < len(runs) && !capRejected && attempts >= transcriptWorkerMaxRunAttempts {
-			return len(afterRuns) > 0 || queuedAfterFlush > 0, continuationID, nil
+		if sweep.Attempted >= sweep.PendingCount {
+			return false, nil // a full no-progress sweep returns to the normal worker interval.
 		}
-		if !progress {
-			return false, continuationID, nil
+		if attemptedThisRound == 0 || (!progress && capRejected) {
+			return false, nil
 		}
-		if round+1 >= transcriptWorkerMaxDrainRounds || attempts >= transcriptWorkerMaxRunAttempts || time.Now().After(deadline) {
-			return len(afterRuns) > 0 || queuedAfterFlush > 0, continuationID, nil
+		if round+1 >= transcriptWorkerMaxDrainRounds || attempts >= transcriptWorkerMaxRunAttempts {
+			return true, nil
 		}
 	}
-	runs, err := source.PendingRunIDs()
-	if err != nil {
-		return false, continuationID, err
+	return sweep.Attempted < sweep.PendingCount, nil
+}
+
+func resetTranscriptSweep(sweep *transcriptDrainSweep, runs []string) {
+	fingerprint := pendingRunFingerprint(runs)
+	if sweep.Fingerprint == fingerprint && sweep.PendingCount == len(runs) {
+		return
 	}
-	queued, err := backlog.PendingSealedItems()
-	return len(runs) > 0 || queued > 0, continuationID, err
+	sweep.Fingerprint = fingerprint
+	sweep.PendingCount = len(runs)
+	sweep.Attempted = 0
+}
+
+func pendingRunFingerprint(runs []string) [32]byte {
+	h := sha256.New()
+	for _, runID := range runs {
+		_, _ = h.Write([]byte(runID))
+		_, _ = h.Write([]byte{0})
+	}
+	var fingerprint [32]byte
+	copy(fingerprint[:], h.Sum(nil))
+	return fingerprint
 }
 
 func rotateRunsFrom(runs []string, continuationID string) []string {
@@ -164,7 +192,7 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 		return err
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
-	var continuationID string
+	var sweep transcriptDrainSweep
 	for {
 		settings := transcript.SettingsFromHeartbeat(coordinator.Snapshot(), time.Now())
 		drained := false
@@ -189,7 +217,7 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 				}
 				drained = true
 				drainCtx, cancel := context.WithTimeout(ctx, transcriptWorkerDrainBudget)
-				more, nextContinuationID, drainErr := drainTranscriptSources(drainCtx, source, backlog, continuationID,
+				more, drainErr := drainTranscriptSources(drainCtx, source, backlog, &sweep,
 					func(runID string) error {
 						if err := source.ProcessPushSource(drainCtx, runID, pipeline); err != nil {
 							slog.Debug("SDK transcript source not ready for sealing", "error", err)
@@ -199,7 +227,6 @@ func runTranscriptWorker(ctx context.Context, cfg Config, source *transcript.Pus
 					},
 					func() error { return uploader.Flush(drainCtx) })
 				cancel()
-				continuationID = nextContinuationID
 				if drainErr != nil {
 					drained = false
 					if !errors.Is(drainErr, context.Canceled) && !errors.Is(drainErr, context.DeadlineExceeded) {

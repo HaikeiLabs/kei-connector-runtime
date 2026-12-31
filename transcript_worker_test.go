@@ -53,7 +53,8 @@ func TestDrainTranscriptSourcesPrioritizesRetirementAndFlushesWithinOneCycle(t *
 	var events []string
 	flushes := 0
 	start := time.Now()
-	more, _, err := drainTranscriptSources(context.Background(), source, backlog, "",
+	var sweep transcriptDrainSweep
+	more, err := drainTranscriptSources(context.Background(), source, backlog, &sweep,
 		func(runID string) error {
 			processed = append(processed, runID)
 			events = append(events, "process:"+runID)
@@ -151,15 +152,16 @@ func TestDrainTranscriptSourcesContinuesPast520BlockedRuns(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(backlogPath, "ready.json"), []byte("{}"), 0600)
 	}
-	more, continuation, err := drainTranscriptSources(context.Background(), source, backlog, "", process, flush)
+	var sweep transcriptDrainSweep
+	more, err := drainTranscriptSources(context.Background(), source, backlog, &sweep, process, flush)
 	if err != nil || !more || len(processed) != transcriptWorkerMaxRunAttempts {
-		t.Fatalf("first bounded cycle more=%v continuation=%s attempts=%d err=%v", more, continuation, len(processed), err)
+		t.Fatalf("first bounded cycle more=%v continuation=%s attempts=%d err=%v", more, sweep.ContinuationID, len(processed), err)
 	}
-	if continuation != ids[transcriptWorkerMaxRunAttempts] {
-		t.Fatalf("continuation=%s, want next unattempted run %s", continuation, ids[transcriptWorkerMaxRunAttempts])
+	if sweep.ContinuationID != ids[transcriptWorkerMaxRunAttempts] {
+		t.Fatalf("continuation=%s, want next unattempted run %s", sweep.ContinuationID, ids[transcriptWorkerMaxRunAttempts])
 	}
 	processed = nil
-	more, continuation, err = drainTranscriptSources(context.Background(), source, backlog, continuation, process, flush)
+	more, err = drainTranscriptSources(context.Background(), source, backlog, &sweep, process, flush)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,10 +173,55 @@ func TestDrainTranscriptSourcesContinuesPast520BlockedRuns(t *testing.T) {
 		}
 	}
 	if !readySeen {
-		t.Fatalf("ready run after 520 blocked sources starved: attempts=%d next=%s", len(processed), continuation)
+		t.Fatalf("ready run after 520 blocked sources starved: attempts=%d next=%s", len(processed), sweep.ContinuationID)
 	}
 	if _, err := os.Stat(filepath.Join(sdkDir, ready+".jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ready run was not drained: %v", err)
+	}
+}
+
+func TestDrainTranscriptSourcesBacksOffAfterOneBlockedOnlySweep(t *testing.T) {
+	backlogPath := filepath.Join(t.TempDir(), "backlog")
+	backlog, err := transcript.NewDurableBacklog(backlogPath, 4<<20, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := transcript.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdkDir := filepath.Join(backlogPath, "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const pending = 530
+	ids := make([]string, pending)
+	for i := range ids {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = id.String()
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		writeWorkerRun(t, sdkDir, id, true, false)
+	}
+	var sweep transcriptDrainSweep
+	attempts := 0
+	process := func(string) error { attempts++; return nil }
+	flush := func() error { return nil }
+	more, err := drainTranscriptSources(context.Background(), source, backlog, &sweep, process, flush)
+	if err != nil || !more || attempts != transcriptWorkerMaxRunAttempts || !drainShouldRetrySoon(context.Background(), more, err) {
+		t.Fatalf("partial sweep more=%v attempts=%d err=%v", more, attempts, err)
+	}
+	attempts = 0
+	more, err = drainTranscriptSources(context.Background(), source, backlog, &sweep, process, flush)
+	if err != nil || more || attempts != pending-transcriptWorkerMaxRunAttempts || drainShouldRetrySoon(context.Background(), more, err) {
+		t.Fatalf("completed blocked sweep more=%v attempts=%d err=%v; expected normal backoff", more, attempts, err)
+	}
+	if sweep.Attempted != pending {
+		t.Fatalf("sweep attempted=%d, want %d", sweep.Attempted, pending)
 	}
 }
 
@@ -197,7 +244,8 @@ func TestDrainTranscriptSourcesCapRejectionFlushesBeforeScanningMoreRuns(t *test
 		writeWorkerRun(t, sdkDir, id, true, false)
 	}
 	var events []string
-	more, _, err := drainTranscriptSources(context.Background(), source, backlog, "", func(runID string) error {
+	var sweep transcriptDrainSweep
+	more, err := drainTranscriptSources(context.Background(), source, backlog, &sweep, func(runID string) error {
 		events = append(events, "process:"+runID)
 		return &transcript.BacklogCapError{Reason: "reserve zone reached"}
 	}, func() error {
@@ -234,7 +282,8 @@ func TestDrainTranscriptSourcesDeadlineRetriesSoonButCancellationDoesNot(t *test
 	source, backlog := makeSource(t)
 	deadlineCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
-	more, _, err := drainTranscriptSources(deadlineCtx, source, backlog, "", func(string) error {
+	var deadlineSweep transcriptDrainSweep
+	more, err := drainTranscriptSources(deadlineCtx, source, backlog, &deadlineSweep, func(string) error {
 		time.Sleep(10 * time.Millisecond)
 		return nil
 	}, func() error { return nil })
@@ -245,7 +294,8 @@ func TestDrainTranscriptSourcesDeadlineRetriesSoonButCancellationDoesNot(t *test
 	cancelSource, cancelBacklog := makeSource(t)
 	canceledCtx, stop := context.WithCancel(context.Background())
 	stop()
-	more, _, err = drainTranscriptSources(canceledCtx, cancelSource, cancelBacklog, "", func(string) error { return nil }, func() error { return nil })
+	var canceledSweep transcriptDrainSweep
+	more, err = drainTranscriptSources(canceledCtx, cancelSource, cancelBacklog, &canceledSweep, func(string) error { return nil }, func() error { return nil })
 	if more || !errors.Is(err, context.Canceled) || drainShouldRetrySoon(context.Background(), more, err) {
 		t.Fatalf("cancellation more=%v err=%v was conflated with a retryable deadline", more, err)
 	}
