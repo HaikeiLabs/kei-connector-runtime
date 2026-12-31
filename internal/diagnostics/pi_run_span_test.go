@@ -34,6 +34,46 @@ func TestPiRunLifecycleStrictSchema(t *testing.T) {
 	}
 }
 
+func TestProcessSpanIsRuntimeLinkedAndContentFree(t *testing.T) {
+	var payload string
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		payload = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+	e := NewPiRunSpanExporter(func() bool { return true }, "", "local-test-token")
+	e.endpoint = sink.URL + "/v1/traces"
+	if !e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:00Z")) {
+		t.Fatal("parent start rejected")
+	}
+	parent, ok := e.ResolveProcessParent(testPiSession, testPiRun)
+	if !ok {
+		t.Fatal("parent unavailable")
+	}
+	child, ok := e.StartProcessSpan(parent, "codex")
+	if !ok {
+		t.Fatal("child start rejected")
+	}
+	if active, ok := e.ResolveProcessParent(child.TraceSessionID, child.AgentRunID); !ok || active.SpanID != child.SpanID {
+		t.Fatal("runtime child run unavailable for nesting")
+	}
+	if !e.EndProcessSpan(child.AgentRunID, "nonzero") {
+		t.Fatal("child end rejected")
+	}
+	if !strings.Contains(payload, `"name":"codex.process"`) || !strings.Contains(payload, `"kei.process.exit.class"`) || !strings.Contains(payload, `"nonzero"`) || !strings.Contains(payload, `"parentSpanId":"`+parent.SpanID+`"`) {
+		t.Fatalf("missing safe process span fields: %s", payload)
+	}
+	for _, forbidden := range []string{"argv-canary", "env-canary", "output-canary", "prompt-canary", "raw-error"} {
+		if strings.Contains(payload, forbidden) {
+			t.Fatalf("sensitive marker exported: %s", forbidden)
+		}
+	}
+	if e.EndProcessSpan(child.AgentRunID, "normal") {
+		t.Fatal("replayed end accepted")
+	}
+}
+
 func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	var payload string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
