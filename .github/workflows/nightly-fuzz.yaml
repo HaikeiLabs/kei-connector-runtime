@@ -8,8 +8,12 @@ name: Nightly fuzz
 #
 # There is no pull_request trigger, so code from a fork never reaches this
 # self-hosted runner through this workflow. The runner has no cloud or cluster
-# access, and the job needs none. It is not the pull request runner, which
-# takes one job at a time and would be held up for the whole run.
+# access, and the job needs none. It is not the runner of this repository's pull
+# requests, but other repositories share it.
+#
+# The runner ends every job after 60 minutes, whatever timeout-minutes says. So
+# the tests are split into parts of about 20 minutes. Put a new step into the
+# shortest part, and keep every part well below that limit.
 on:
   schedule:
     - cron: "41 9 * * *"
@@ -24,11 +28,16 @@ concurrency:
 
 jobs:
   fuzz:
-    name: Fuzz the formal properties
+    name: Fuzz the formal properties (${{ matrix.part }})
     # A fork inherits the schedule but not the runner.
     if: github.repository == 'HaikeiLabs/kei-connector-runtime'
     runs-on: kei-docker-ci
-    timeout-minutes: 120 # more than the limits of all steps together
+    timeout-minutes: 50 # below the 60 minutes of the runner
+    strategy:
+      fail-fast: false # a failure in one part must not stop the others
+      max-parallel: 2 # leave runners for the other repositories
+      matrix:
+        part: [digest, arguments, sessions, plans]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,15 +48,28 @@ jobs:
           go-version: "1.27"
           cache-dependency-path: go.sum
 
+      # Each night goes on from the inputs of the last night in which this part
+      # passed. The key is new in each run, because an existing key is never saved
+      # again. This comes after setup-go, whose cache can hold older inputs, and
+      # adds to them.
+      - name: Keep the inputs that fuzzing found
+        if: matrix.part != 'plans' # no fuzzing there
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/go-build/fuzz
+          key: nightly-fuzz-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nightly-fuzz-${{ matrix.part }}-
+
       - name: Equal arguments have one digest
+        if: ${{ !cancelled() && matrix.part == 'digest' }}
         run: go test ./internal/hooks -run '^$' -fuzz '^FuzzArgsDigestIgnoresSpelling$' -fuzztime 12m
 
       - name: Different arguments have different digests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'arguments' }}
         run: go test ./internal/hooks -run '^$' -fuzz '^FuzzArgsDigestSeparatesArguments$' -fuzztime 12m
 
       - name: The canonical form keeps every value
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'digest' }}
         run: |
           status=0
           for target in FuzzOneValueHasOneForm FuzzDifferentValuesHaveDifferentForms FuzzOrdinaryInputIsUnchanged; do
@@ -56,39 +78,39 @@ jobs:
           exit "$status"
 
       - name: Any arguments leave a record
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'arguments' }}
         run: go test ./internal/hooks -run '^$' -fuzz '^FuzzCallLeavesARecord$' -fuzztime 6m
 
       - name: Any hook input leaves a record
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'sessions' }}
         run: go test ./internal/hooks -run '^$' -fuzz '^FuzzHookInputLeavesARecord$' -fuzztime 6m
 
       - name: Arguments appear only encrypted
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'plans' }}
         env:
           KEI_FORMAL_ALL_TOOLS: "1"
         run: go test . -run '^(TestArgumentsAppearOnlyEncrypted|TestConnectorPlanArgumentsAreNotRecorded)$' -count 10 -timeout 12m
 
       - name: Records are encrypted to the listed keys
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'plans' }}
         run: go test ./internal/auditcrypto -run '^(TestRecipientCacheFollowsTheModel|TestBackgroundRefreshDropsADisabledKey|TestConcurrentCallersUseOneList)$' -count 1 -timeout 10m -rapid.checks 50000
 
       - name: The audit spool stays bounded and counts losses
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'plans' }}
         env:
           KEI_SPOOL_KILL_ROUNDS: "100"
         run: go test ./runtime -run '^(TestSpoolProperties|TestSpoolSurvivesKilledWriters)$' -count 1 -timeout 10m -rapid.checks 300
 
       - name: Every transcript record is in one chunk
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'plans' }}
         run: go test ./internal/transcript -run '^(TestEveryRecordIsInOneChunk|TestSealedChunksDoNotDependOnLaterRecords|TestRecordBoundCoversTheEncodedRecord|TestChunkLimitsHoldAtTheEdge|TestSourcesLoseNoRecord)$' -count 1 -timeout 10m -rapid.checks 500
 
       - name: An executable is never an assignment
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'arguments' }}
         run: go test ./internal/shellword -run '^$' -fuzz '^FuzzExecutableNeverReturnsAnAssignment$' -fuzztime 3m
 
       - name: Any state file and any session keys keep harness sessions apart
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'sessions' }}
         run: |
           status=0
           for target in FuzzStateFile FuzzSessionKeys; do
@@ -96,11 +118,13 @@ jobs:
           done
           exit "$status"
 
+      # Without -race, which needs a C compiler that this runner does not have. The
+      # test step in ci.yaml runs both tests with -race, on fewer orders and plans.
       - name: Harness sessions stay apart in every order
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'sessions' }}
         env:
           KEI_SESSION_PLANS: all
-        run: go test -race ./internal/sessionid -run '^(TestEveryOrderKeepsHarnessSessionsApart|TestSessionMapFollowsTheModel)$' -count 1 -timeout 10m -rapid.checks 100000
+        run: go test ./internal/sessionid -run '^(TestEveryOrderKeepsHarnessSessionsApart|TestSessionMapFollowsTheModel)$' -count 1 -timeout 10m -rapid.checks 100000
 
       - name: Show the failing inputs
         if: failure()
@@ -110,3 +134,19 @@ jobs:
             echo "== $file"
             cat "$file"
           done
+
+  # A part that reaches its time limit counts as cancelled, not as failed. This
+  # job turns the run red unless every part has passed.
+  complete:
+    name: Every part has passed
+    needs: fuzz
+    if: always() && github.repository == 'HaikeiLabs/kei-connector-runtime'
+    runs-on: kei-docker-ci
+    timeout-minutes: 5
+    steps:
+      - name: Check the result of the parts
+        env:
+          RESULT: ${{ needs.fuzz.result }}
+        run: |
+          echo "result of the parts: $RESULT"
+          test "$RESULT" = success
