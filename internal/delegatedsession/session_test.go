@@ -76,6 +76,17 @@ type gatedAuthority struct {
 	err     error
 }
 
+type observedContext struct {
+	context.Context
+	doneCalled chan struct{}
+	once       sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.doneCalled) })
+	return c.Context.Done()
+}
+
 func (a gatedAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
 	a.entered <- struct{}{}
 	<-a.release
@@ -360,6 +371,84 @@ func TestStatusRefreshArrivingAfterRequestLeaseCapRetiresSession(t *testing.T) {
 	}
 	if err := s.Check(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("session after late refresh = %v, want ErrClosed", err)
+	}
+}
+
+func TestCheckWaiterCancellationDoesNotCancelStalledRefresh(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(MaxStatusLease)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: now.Add(MaxStatusLease)},
+	}
+	refreshResult := make(chan error, 1)
+	go func() { refreshResult <- s.Check(context.Background()) }()
+	<-entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waiterCtx := &observedContext{Context: ctx, doneCalled: make(chan struct{})}
+	waiterResult := make(chan error, 1)
+	go func() { waiterResult <- s.Check(waiterCtx) }()
+	<-waiterCtx.doneCalled // The waiter reached the refresh wait select.
+	cancel()
+	select {
+	case err := <-waiterResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting Check = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter remained blocked behind stalled authority")
+	}
+	select {
+	case err := <-refreshResult:
+		t.Fatalf("waiter cancellation canceled the owner's refresh: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-refreshResult; err != nil {
+		t.Fatalf("owner refresh after release: %v", err)
+	}
+}
+
+func TestRetireWakesCheckWaiterBehindStalledRefresh(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(MaxStatusLease)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: now.Add(MaxStatusLease)},
+	}
+	refreshResult := make(chan error, 1)
+	go func() { refreshResult <- s.Check(context.Background()) }()
+	<-entered
+
+	waiterCtx := &observedContext{Context: context.Background(), doneCalled: make(chan struct{})}
+	waiterResult := make(chan error, 1)
+	go func() { waiterResult <- s.Check(waiterCtx) }()
+	<-waiterCtx.doneCalled // The waiter reached the refresh wait select.
+	s.Retire()
+	select {
+	case err := <-waiterResult:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("waiting Check after retirement = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retirement did not wake waiting Check")
+	}
+	close(release)
+	if err := <-refreshResult; !errors.Is(err, ErrClosed) {
+		t.Fatalf("owner refresh after retirement = %v, want ErrClosed", err)
 	}
 }
 

@@ -95,13 +95,14 @@ func New(opts Options) *Manager {
 
 type Session struct {
 	mu               sync.Mutex
-	cond             *sync.Cond
 	manager          *Manager
 	claims           Claims
 	leaseEnd         time.Time
 	statusGeneration uint64
 	closed           bool
+	closedCh         chan struct{}
 	checking         bool
+	checkDone        chan struct{}
 	secret           []byte
 	credentialSet    bool
 }
@@ -153,8 +154,10 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if !ok {
 		return nil, ErrExpired
 	}
-	s := &Session{manager: m, claims: claims, leaseEnd: leaseEnd, statusGeneration: 1}
-	s.cond = sync.NewCond(&s.mu)
+	s := &Session{
+		manager: m, claims: claims, leaseEnd: leaseEnd, statusGeneration: 1,
+		closedCh: make(chan struct{}),
+	}
 	return s, nil
 }
 
@@ -194,17 +197,28 @@ func (s *Session) Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	for s.checking {
-		s.cond.Wait()
-	}
-	if err := ctx.Err(); err != nil {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if !s.checking {
+			break
+		}
+		checkDone := s.checkDone
 		s.mu.Unlock()
-		return err
-	}
-	if s.closed {
-		s.mu.Unlock()
-		return ErrClosed
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.closedCh:
+			return ErrClosed
+		case <-checkDone:
+		}
 	}
 	now := s.manager.opts.Now()
 	if !now.Before(s.claims.AuthorityDeadline) {
@@ -217,6 +231,8 @@ func (s *Session) Check(ctx context.Context) error {
 		return nil
 	}
 	s.checking = true
+	checkDone := make(chan struct{})
+	s.checkDone = checkDone
 	claims := s.claims
 	s.mu.Unlock()
 	statusRequestedAt := s.manager.opts.Now()
@@ -224,10 +240,9 @@ func (s *Session) Check(ctx context.Context) error {
 	now = s.manager.opts.Now()
 	s.mu.Lock()
 	s.checking = false
-	defer func() {
-		s.cond.Broadcast()
-		s.mu.Unlock()
-	}()
+	s.checkDone = nil
+	close(checkDone)
+	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
@@ -347,7 +362,10 @@ func (s *Session) Retire() {
 }
 
 func (s *Session) retireLocked() {
-	s.closed = true
+	if !s.closed {
+		s.closed = true
+		close(s.closedCh)
+	}
 	for i := range s.secret {
 		s.secret[i] = 0
 	}
