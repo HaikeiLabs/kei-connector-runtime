@@ -364,7 +364,9 @@ func (s *Session) Retire() {
 func (s *Session) retireLocked() {
 	if !s.closed {
 		s.closed = true
-		close(s.closedCh)
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
 	}
 	for i := range s.secret {
 		s.secret[i] = 0

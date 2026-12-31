@@ -87,6 +87,13 @@ func (c *observedContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+func startObservedCheck(s *Session, ctx context.Context) (<-chan struct{}, <-chan error) {
+	observed := &observedContext{Context: ctx, doneCalled: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- s.Check(observed) }()
+	return observed.doneCalled, result
+}
+
 func (a gatedAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
 	a.entered <- struct{}{}
 	<-a.release
@@ -374,6 +381,15 @@ func TestStatusRefreshArrivingAfterRequestLeaseCapRetiresSession(t *testing.T) {
 	}
 }
 
+func TestRetireZeroValueSessionIsSafeAndIdempotent(t *testing.T) {
+	s := &Session{}
+	s.Retire()
+	s.Retire()
+	if _, err := s.VerifiedProvenance(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zero-value session after retirement = %v, want ErrClosed", err)
+	}
+}
+
 func TestCheckWaiterCancellationDoesNotCancelStalledRefresh(t *testing.T) {
 	manager, _, _, _, now := setup(t)
 	s, err := manager.Open(context.Background(), []byte("opaque"))
@@ -391,19 +407,28 @@ func TestCheckWaiterCancellationDoesNotCancelStalledRefresh(t *testing.T) {
 	go func() { refreshResult <- s.Check(context.Background()) }()
 	<-entered
 
-	ctx, cancel := context.WithCancel(context.Background())
-	waiterCtx := &observedContext{Context: ctx, doneCalled: make(chan struct{})}
-	waiterResult := make(chan error, 1)
-	go func() { waiterResult <- s.Check(waiterCtx) }()
-	<-waiterCtx.doneCalled // The waiter reached the refresh wait select.
-	cancel()
-	select {
-	case err := <-waiterResult:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("waiting Check = %v, want context.Canceled", err)
+	const waiterCount = 2
+	cancels := make([]context.CancelFunc, waiterCount)
+	waiters := make([]<-chan error, waiterCount)
+	for i := range waiters {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		enteredWait, result := startObservedCheck(s, ctx)
+		waiters[i] = result
+		<-enteredWait // Each waiter reached the refresh wait select.
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, waiterResult := range waiters {
+		select {
+		case err := <-waiterResult:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiting Check = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("canceled waiter remained blocked behind stalled authority")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("canceled waiter remained blocked behind stalled authority")
 	}
 	select {
 	case err := <-refreshResult:
@@ -433,18 +458,23 @@ func TestRetireWakesCheckWaiterBehindStalledRefresh(t *testing.T) {
 	go func() { refreshResult <- s.Check(context.Background()) }()
 	<-entered
 
-	waiterCtx := &observedContext{Context: context.Background(), doneCalled: make(chan struct{})}
-	waiterResult := make(chan error, 1)
-	go func() { waiterResult <- s.Check(waiterCtx) }()
-	<-waiterCtx.doneCalled // The waiter reached the refresh wait select.
+	const waiterCount = 2
+	waiters := make([]<-chan error, waiterCount)
+	for i := range waiters {
+		enteredWait, result := startObservedCheck(s, context.Background())
+		waiters[i] = result
+		<-enteredWait // Each waiter reached the refresh wait select.
+	}
 	s.Retire()
-	select {
-	case err := <-waiterResult:
-		if !errors.Is(err, ErrClosed) {
-			t.Fatalf("waiting Check after retirement = %v, want ErrClosed", err)
+	for _, waiterResult := range waiters {
+		select {
+		case err := <-waiterResult:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("waiting Check after retirement = %v, want ErrClosed", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("retirement did not wake waiting Check")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("retirement did not wake waiting Check")
 	}
 	close(release)
 	if err := <-refreshResult; !errors.Is(err, ErrClosed) {
