@@ -426,8 +426,10 @@ func TestBacklogCapProtectsNewSealedChunkAndReturnsError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(backlog.dir, "sdk", "active.jsonl"), bytes.Repeat([]byte("x"), 128), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := backlog.add(item); err == nil {
-		t.Fatal("over-cap insertion unexpectedly succeeded")
+	err = backlog.add(item)
+	var capErr *BacklogCapError
+	if !errors.As(err, &capErr) {
+		t.Fatalf("over-cap insertion error=%T %v, want typed BacklogCapError", err, err)
 	}
 	queued, _, err := backlog.Oldest()
 	if err != nil {

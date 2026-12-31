@@ -109,6 +109,19 @@ type UploadTransport interface {
 	BatchCreate(context.Context, []UploadItem) (BatchResponse, error)
 }
 
+// BacklogCapError signals that adding this sealed chunk would exceed the
+// durable backlog limit or its single-item over-cap allowance.
+type BacklogCapError struct {
+	Reason string
+}
+
+func (e *BacklogCapError) Error() string {
+	if e == nil || e.Reason == "" {
+		return "sealed transcript chunk exceeds backlog cap"
+	}
+	return e.Reason
+}
+
 type HTTPUploadTransport struct {
 	BaseURL string
 	Token   string
@@ -312,7 +325,7 @@ func (b *DurableBacklog) addInternal(item UploadItem, sourceReleaseBytes int64, 
 	}
 	if int64(len(encoded)) > b.capBytes && (sourceCommit == nil || int64(len(encoded)) > b.capBytes+maxTranscriptChunkOvershoot) {
 		b.recordDropLocked("backlog_overflow", 1)
-		return errors.New("sealed transcript chunk exceeds backlog cap and one-chunk allowance")
+		return &BacklogCapError{Reason: "sealed transcript chunk exceeds backlog cap and one-chunk allowance"}
 	}
 	if sourceCommit != nil {
 		entries, total, err := b.entriesLocked()
@@ -339,7 +352,7 @@ func (b *DurableBacklog) addInternal(item UploadItem, sourceReleaseBytes int64, 
 		if projectedWithCommitReserve > b.capBytes {
 			overshoot := projectedWithCommitReserve - b.capBytes
 			if len(entries) != 0 || overshoot > maxTranscriptChunkOvershoot {
-				return errors.New("sealed transcript chunk exceeds backlog cap after source release and one-chunk allowance")
+				return &BacklogCapError{Reason: "sealed transcript chunk exceeds backlog cap after source release and one-chunk allowance"}
 			}
 		}
 	}
@@ -449,7 +462,7 @@ func (b *DurableBacklog) enforceCapLocked(protectedName string) error {
 		b.recordDropLocked("backlog_overflow", 1)
 	}
 	if total > b.capBytes {
-		return errors.New("newly sealed transcript chunk retained but backlog remains over cap")
+		return &BacklogCapError{Reason: "newly sealed transcript chunk retained but backlog remains over cap"}
 	}
 	return nil
 }
@@ -1070,6 +1083,14 @@ func (b *DurableBacklog) Bytes() (int64, error) {
 	}
 	spoolBytes, err := b.sdkSpoolBytesLocked()
 	return n + spoolBytes, err
+}
+
+// PendingSealedItems reports the number of uploadable durable items.
+func (b *DurableBacklog) PendingSealedItems() (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entries, _, err := b.entriesLocked()
+	return len(entries), err
 }
 
 // SealedQueueState reports the number of uploadable items and whether their
