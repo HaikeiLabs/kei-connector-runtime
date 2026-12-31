@@ -1153,6 +1153,24 @@ func (l *LocalPDP) handlePiRunLifecycle(w http.ResponseWriter, r *http.Request) 
 		writeRuntimeError(w, http.StatusBadRequest, "invalid_diagnostics_event", "invalid diagnostics event")
 		return
 	}
+	if event.ProcessSpawnHandle != "" {
+		// The one-use handle is correlation-only. Consume it before accepting
+		// the lifecycle start, then re-resolve its parent against the exact
+		// active runtime-owned trace/span and current socket session.
+		resolver, resolverOK := l.piRunLifecycle.(diagnostics.ProcessSpawnParentResolver)
+		parent, consumed := diagnostics.ProcessParentRef{}, false
+		if l.processSpawnHandles != nil {
+			parent, consumed = l.processSpawnHandles.Consume(event.ProcessSpawnHandle, session.FromRequest(r))
+		}
+		if resolverOK && consumed {
+			active, activeOK := resolver.ResolveProcessParent(parent.TraceSessionID, parent.AgentRunID)
+			if activeOK && active == parent {
+				event.Parent = &parent
+			}
+		}
+		// Never forward or retain the opaque carrier beyond this boundary.
+		event.ProcessSpawnHandle = ""
+	}
 	if l.FirstPartyDiagnosticsEnabled() && l.piRunLifecycle != nil {
 		l.piRunLifecycle.RecordPiRunLifecycle(event)
 	}

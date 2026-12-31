@@ -99,7 +99,7 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	}
 }
 
-type parsedOTLPSpan struct{ traceID, spanID, start, end string }
+type parsedOTLPSpan struct{ traceID, spanID, parentSpanID, start, end string }
 
 // parseOTLPJSONContract mirrors the receiver's critical HAI-1643 wire checks:
 // OTLP IDs are nonzero hexadecimal strings, and root spans omit parentSpanId.
@@ -133,7 +133,10 @@ func parseOTLPJSONContract(body []byte) (parsedOTLPSpan, error) {
 		return parsedOTLPSpan{}, fmt.Errorf("invalid OTLP spanId")
 	}
 	if span.ParentSpanID != nil {
-		return parsedOTLPSpan{}, fmt.Errorf("root span unexpectedly has parentSpanId")
+		parent, err := hex.DecodeString(*span.ParentSpanID)
+		if err != nil || len(*span.ParentSpanID) != 16 || strings.ToLower(*span.ParentSpanID) != *span.ParentSpanID || allZero(parent) {
+			return parsedOTLPSpan{}, fmt.Errorf("invalid OTLP parentSpanId")
+		}
 	}
 	if _, err := strconv.ParseUint(span.Start, 10, 64); err != nil {
 		return parsedOTLPSpan{}, err
@@ -141,7 +144,99 @@ func parseOTLPJSONContract(body []byte) (parsedOTLPSpan, error) {
 	if _, err := strconv.ParseUint(span.End, 10, 64); err != nil {
 		return parsedOTLPSpan{}, err
 	}
-	return parsedOTLPSpan{traceID: span.TraceID, spanID: span.SpanID, start: span.Start, end: span.End}, nil
+	parentSpanID := ""
+	if span.ParentSpanID != nil {
+		parentSpanID = *span.ParentSpanID
+	}
+	return parsedOTLPSpan{traceID: span.TraceID, spanID: span.SpanID, parentSpanID: parentSpanID, start: span.Start, end: span.End}, nil
+}
+
+func TestPiRunSpanExporterLinksValidatedChildAndNestedGrandchild(t *testing.T) {
+	var spans []parsedOTLPSpan
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		span, err := parseOTLPJSONContract(body)
+		if err != nil {
+			t.Errorf("invalid fake-receiver span: %v", err)
+		}
+		spans = append(spans, span)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	e := NewPiRunSpanExporter(func() bool { return true }, "", "fake-local-token")
+	e.endpoint = server.URL + "/v1/traces"
+	start := func(run, at string, parent *ProcessParentRef) {
+		event := PiRunEvent{Schema: PiRunLifecycleSchema, Harness: "pi", Event: "start", TraceSessionID: testPiSession, AgentRunID: run, ObservedAt: at, Parent: parent}
+		if !e.RecordPiRunLifecycle(event) {
+			t.Fatalf("start rejected for %s", run)
+		}
+	}
+	end := func(run, at string) {
+		event := PiRunEvent{Schema: PiRunLifecycleSchema, Harness: "pi", Event: "end", TraceSessionID: testPiSession, AgentRunID: run, ObservedAt: at}
+		if !e.RecordPiRunLifecycle(event) {
+			t.Fatalf("end rejected for %s", run)
+		}
+	}
+	start(testPiRun, "2026-12-17T12:00:00Z", nil)
+	root, ok := e.ResolveProcessParent(testPiSession, testPiRun)
+	if !ok {
+		t.Fatal("root parent ref unavailable")
+	}
+	childRun := "0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70"
+	start(childRun, "2026-12-17T12:00:01Z", &root)
+	child, ok := e.ResolveProcessParent(testPiSession, childRun)
+	if !ok || child.TraceID != root.TraceID || child.SpanID == root.SpanID {
+		t.Fatalf("child ref=%+v, root=%+v, active=%v", child, root, ok)
+	}
+	grandRun := "0193f6a2-7c21-7d10-8a11-2b3c4d5e6f70"
+	start(grandRun, "2026-12-17T12:00:02Z", &child)
+	grandchild, ok := e.ResolveProcessParent(testPiSession, grandRun)
+	if !ok || grandchild.TraceID != root.TraceID || grandchild.SpanID == child.SpanID {
+		t.Fatalf("grandchild ref=%+v, child=%+v, active=%v", grandchild, child, ok)
+	}
+	end(grandRun, "2026-12-17T12:00:03Z")
+	end(childRun, "2026-12-17T12:00:04Z")
+	end(testPiRun, "2026-12-17T12:00:05Z")
+	byID := map[string]parsedOTLPSpan{}
+	for _, span := range spans {
+		byID[span.spanID] = span
+	}
+	rootSpan, rootOK := byID[root.SpanID]
+	childSpan, childOK := byID[child.SpanID]
+	grandSpan, grandOK := byID[grandchild.SpanID]
+	if len(spans) != 3 || !rootOK || !childOK || !grandOK || rootSpan.parentSpanID != "" || childSpan.traceID != rootSpan.traceID || childSpan.parentSpanID != rootSpan.spanID || grandSpan.traceID != childSpan.traceID || grandSpan.parentSpanID != childSpan.spanID {
+		t.Fatalf("unexpected root/child/grandchild span lineage: %+v", spans)
+	}
+}
+
+func TestPiRunSpanExporterKeepsUnvalidatedRunsUnlinked(t *testing.T) {
+	var spans []parsedOTLPSpan
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		span, err := parseOTLPJSONContract(body)
+		if err != nil {
+			t.Errorf("invalid fake-receiver span: %v", err)
+		}
+		spans = append(spans, span)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	e := NewPiRunSpanExporter(func() bool { return true }, "", "fake-local-token")
+	e.endpoint = server.URL + "/v1/traces"
+	root := ProcessParentRef{TraceSessionID: testPiSession, AgentRunID: testPiRun, TraceID: "11223344556677889900aabbccddeeff", SpanID: "1122334455667788"}
+	event := piEvent("start", "2026-12-17T12:00:00Z")
+	event.Parent = &root // absent/failed runtime validation is represented by no parent
+	// Invalid parent coordinates are never linked by the exporter.
+	root.TraceID = ""
+	if !e.RecordPiRunLifecycle(event) {
+		t.Fatal("unlinked start rejected")
+	}
+	if !e.RecordPiRunLifecycle(piEvent("end", "2026-12-17T12:00:01Z")) {
+		t.Fatal("unlinked end rejected")
+	}
+	if len(spans) != 1 || spans[0].parentSpanID != "" {
+		t.Fatalf("unvalidated run was linked: %+v", spans)
+	}
 }
 
 func TestPiRunSpanParserContractRejectsProtoJSONBase64IDs(t *testing.T) {

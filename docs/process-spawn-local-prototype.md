@@ -31,6 +31,11 @@ This prototype is local-only. It records no process arguments, output, working
 directory, or error text, and it makes no telemetry calls from `spawn`. The
 current active run lookup is based on explicit Pi lifecycle starts; after the
 lifecycle end event, that pair cannot mint a child context. The runtime's
-existing first-party exporter behavior is otherwise unchanged. This is a
-launch-context carrier prototype only: it does not consume the carrier at the
-child run's start, and it does not emit a child OTel span with `parentSpanId`.
+existing first-party exporter behavior is otherwise unchanged. At an explicit
+Pi lifecycle start, the runtime consumes the optional handle, checks its session
+scope, and re-resolves the exact active parent trace/span. Only that validated
+parent is stored on the new active run pair. The child span reuses the parent's
+trace ID and sets `parentSpanId` to the exact parent span ID; its own span ID is
+newly generated. Missing, invalid, expired, replayed, mismatched, inactive, or
+dropped handles leave the run as an unlinked root. The handle is removed before
+the event reaches the lifecycle recorder.

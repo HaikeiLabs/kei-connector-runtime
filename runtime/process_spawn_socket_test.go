@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 )
@@ -13,9 +14,13 @@ import (
 type activeProcessParent struct {
 	parent diagnostics.ProcessParentRef
 	active bool
+	events []diagnostics.PiRunEvent
 }
 
-func (*activeProcessParent) RecordPiRunLifecycle(diagnostics.PiRunEvent) bool { return true }
+func (r *activeProcessParent) RecordPiRunLifecycle(event diagnostics.PiRunEvent) bool {
+	r.events = append(r.events, event)
+	return true
+}
 func (r *activeProcessParent) ResolveProcessParent(sessionID, runID string) (diagnostics.ProcessParentRef, bool) {
 	return r.parent, r.active && sessionID == r.parent.TraceSessionID && runID == r.parent.AgentRunID
 }
@@ -55,6 +60,48 @@ func processSpawnHandle(t *testing.T, response *httptest.ResponseRecorder) strin
 		t.Fatalf("invalid spawn response: err=%v body=%q", err, response.Body.String())
 	}
 	return result.Handle
+}
+
+func TestPiRunLifecycleConsumesAndRevalidatesSpawnHandle(t *testing.T) {
+	parent := diagnostics.ProcessParentRef{TraceSessionID: "0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70", AgentRunID: "0193f6a2-7c21-7d10-8a11-2b3c4d5e6f70", TraceID: "runtime-trace", SpanID: "runtime-span"}
+	l, resolver, _ := processSpawnSocketRig(parent)
+	l.identity.Store(&Identity{FirstPartyDiagnosticsEnabled: true, DiagnosticsPolicyFetchedAt: time.Now().UTC()})
+	minted, ok := l.processSpawnHandles.Mint(parent, "local-session")
+	if !ok {
+		t.Fatal("mint failed")
+	}
+	body := `{"schema":"kei.first-party-run-lifecycle/v1","harness":"pi","event":"start","trace_session_id":"0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70","agent_run_id":"0193f6a2-7c21-7d10-8a11-2b3c4d5e6f70","observed_at":"2026-12-17T12:00:00Z","process_spawn_handle":"` + minted + `"}`
+	h := l.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
+	response := processSpawnRequest(h, diagnostics.PiRunLifecyclePath, body)
+	if response.Code != http.StatusNoContent || len(resolver.events) != 1 || resolver.events[0].Parent == nil || *resolver.events[0].Parent != parent {
+		t.Fatalf("valid child context not attached: status=%d events=%+v", response.Code, resolver.events)
+	}
+	if strings.Contains(response.Body.String(), minted) {
+		t.Fatal("handle leaked in response")
+	}
+}
+
+func TestPiRunLifecycleInvalidOrMismatchedHandleStaysUnlinked(t *testing.T) {
+	parent := diagnostics.ProcessParentRef{TraceSessionID: "0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70", AgentRunID: "0193f6a2-7c21-7d10-8a11-2b3c4d5e6f70", TraceID: "runtime-trace", SpanID: "runtime-span"}
+	l, resolver, _ := processSpawnSocketRig(parent)
+	l.identity.Store(&Identity{FirstPartyDiagnosticsEnabled: true, DiagnosticsPolicyFetchedAt: time.Now().UTC()})
+	h := l.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
+	valid, _ := l.processSpawnHandles.Mint(parent, "local-session")
+	resolver.parent.SpanID = "changed-span"
+	for _, token := range []string{"malformed", strings.Repeat("0", 64), valid, strings.Repeat("1", 64)} {
+		body := `{"schema":"kei.first-party-run-lifecycle/v1","harness":"pi","event":"start","trace_session_id":"0193f6a2-7c20-7d10-8a11-2b3c4d5e6f70","agent_run_id":"0193f6a2-7c21-7d10-8a11-2b3c4d5e6f70","observed_at":"2026-12-17T12:00:00Z","process_spawn_handle":"` + token + `"}`
+		if response := processSpawnRequest(h, diagnostics.PiRunLifecyclePath, body); response.Code != http.StatusNoContent {
+			t.Fatalf("unlinked start status=%d body=%q", response.Code, response.Body.String())
+		}
+	}
+	if len(resolver.events) != 4 {
+		t.Fatalf("recorded starts=%d", len(resolver.events))
+	}
+	for i, event := range resolver.events {
+		if event.Parent != nil || event.ProcessSpawnHandle != "" {
+			t.Errorf("event %d retained invalid correlation material: %+v", i, event)
+		}
+	}
 }
 
 func TestProcessSpawnSocketMintConsumeAndReplay(t *testing.T) {
