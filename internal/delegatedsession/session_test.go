@@ -1,7 +1,10 @@
 package delegatedsession
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -35,16 +38,18 @@ func (r testReceiver) LocalReceiver(context.Context) (ReceiverIdentity, error) {
 }
 
 type testActivation struct {
-	mu     sync.Mutex
-	calls  int
-	err    error
-	cancel context.CancelFunc
+	mu      sync.Mutex
+	calls   int
+	err     error
+	cancel  context.CancelFunc
+	digests [][sha256.Size]byte
 }
 
-func (a *testActivation) ClaimReceiver(context.Context, Claims) error {
+func (a *testActivation) ClaimReceiver(_ context.Context, _ Claims, digest [sha256.Size]byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
+	a.digests = append(a.digests, digest)
 	if a.cancel != nil {
 		a.cancel()
 	}
@@ -150,6 +155,46 @@ func TestOpenIsDefaultOffAndMissingTrustInterfacesDeny(t *testing.T) {
 	}
 	if _, err := New(Options{Enabled: true}).Open(context.Background(), []byte("opaque")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unwired Open error = %v", err)
+	}
+}
+
+func TestOpenGeneratesPerSessionSecretAndClaimsOnlyItsDigest(t *testing.T) {
+	manager, activation, _, _, _ := setup(t)
+	secret := bytes.Repeat([]byte{0x5a}, 32)
+	manager.opts.random = bytes.NewReader(secret)
+
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(s.activationSecret[:], secret) {
+		t.Fatal("session does not own the generated activation secret")
+	}
+	if len(activation.digests) != 1 || activation.digests[0] != sha256.Sum256(secret) {
+		t.Fatal("activation did not receive the SHA-256 digest of the generated secret")
+	}
+	serialized, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(serialized, secret) || bytes.Contains(serialized, activation.digests[0][:]) {
+		t.Fatal("session serialization exposed activation secret material")
+	}
+	s.Retire()
+	if !bytes.Equal(s.activationSecret[:], make([]byte, len(s.activationSecret))) {
+		t.Fatal("retirement did not clear the session-owned activation secret")
+	}
+}
+
+func TestOpenFailsClosedWhenSessionSecretEntropyFails(t *testing.T) {
+	manager, activation, authority, _, _ := setup(t)
+	manager.opts.random = bytes.NewReader([]byte{1, 2, 3})
+
+	if s, err := manager.Open(context.Background(), []byte("opaque")); s != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Open with incomplete entropy = (%v, %v), want (nil, ErrUnavailable)", s, err)
+	}
+	if activation.calls != 0 || authority.calls != 0 {
+		t.Fatalf("entropy failure reached activation/status: %d/%d", activation.calls, authority.calls)
 	}
 }
 
