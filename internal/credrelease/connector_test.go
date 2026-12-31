@@ -239,6 +239,35 @@ func TestUseConnectorBridgeErrorsNeverCarryTheBody(t *testing.T) {
 	}
 }
 
+func TestUseConnectorFailsClosedOnAmbiguousReleaseResponse(t *testing.T) {
+	bridge := &fakeConnectorResolve{t: t, replies: []func(http.ResponseWriter, string, string){
+		func(w http.ResponseWriter, _, _ string) { _ = json.NewEncoder(w).Encode(map[string]any{}) },
+		released(canary),
+	}}
+	s := loadedStore(t, bridge)
+
+	err := s.UseConnector(context.Background(), testSubject, testConnector, testResource, func(ConnectorCredential) error {
+		t.Fatal("ambiguous response reached the credential callback")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("ambiguous response was treated as a credential release")
+	} else {
+		var denied *DeniedError
+		if !errors.As(err, &denied) || denied.Reason != ReasonNotConnected {
+			t.Fatalf("ambiguous response error = %v, want a fail-closed not-connected denial", err)
+		}
+	}
+
+	got, err := useConnector(s, testSubject, testResource)
+	if err != nil || got.AccessToken != canary {
+		t.Fatalf("retry after ambiguous response = %+v, %v; want the subsequent explicit credential response", got, err)
+	}
+	if bridge.count() != 2 {
+		t.Fatalf("bridge calls = %d, want the ambiguous response not to be cached", bridge.count())
+	}
+}
+
 func TestUseConnectorRefusesANonBearerToken(t *testing.T) {
 	bridge := &fakeConnectorResolve{t: t, replies: []func(http.ResponseWriter, string, string){func(w http.ResponseWriter, c, r string) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"connector_id": c, "issuer": "i", "resource": r, "account_model": "per_user", "credential": map[string]any{"access_token": canary, "token_type": "MAC"}})
