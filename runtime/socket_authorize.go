@@ -318,6 +318,8 @@ type LocalPDP struct {
 	// catalogFeatures is the catalog's advertised contract features (see
 	// CatalogFeatures). The socket sends nothing a catalog would reject.
 	catalogFeatures FeatureSource
+	// identityAnswers are the control plane's answers to identity requests.
+	identityAnswers *IdentityAnswers
 	// sessionBlocks reports missing connector logins; nil reports nothing.
 	sessionBlocks *SessionBlockReporter
 }
@@ -326,6 +328,12 @@ type LocalPDP struct {
 // features. A nil source advertises nothing.
 func (l *LocalPDP) SetCatalogFeatures(fs FeatureSource) {
 	l.catalogFeatures = fs
+}
+
+// SetIdentityAnswers gives the socket the control plane's own answers. A nil
+// source leaves it with the identity from SetIdentity.
+func (l *LocalPDP) SetIdentityAnswers(answers *IdentityAnswers) {
+	l.identityAnswers = answers
 }
 
 func NewLocalPDP(cfg PolicyConfig, emit EmitAuditFunc) *LocalPDP {
@@ -1460,7 +1468,7 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		resp.UserID = subject.UserID
 		resp.Status = string(subject.Status)
 	}
-	if tr, ok := l.sessionTrace(id); ok {
+	if tr, ok := l.sessionTrace(r.Context(), id); ok {
 		resp.Trace = tr
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1471,12 +1479,14 @@ func (l *LocalPDP) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 // sessionTrace resolves the session's trace position for GET /v1/session
 // (eng spec spawned-harness-subagent §4). ok is false — the object stays out
 // — when the catalog does not advertise spawned_runs_v1, there is no session
-// map to resolve with, this installation is not known yet, or the session is
-// the pinned owner session every tokenless caller shares. Resolve mints the
+// map to resolve with, the control plane has not answered, or the session is
+// the pinned owner session every tokenless caller shares. Right after the start
+// it waits for the first answer, because the caller asks only once and the
+// harness it spawns would never join. Resolve mints the
 // trace session the first time the session asks, the way the collector would
 // at its first stamped record; the ks key never moves.
-func (l *LocalPDP) sessionTrace(id string) (*socketSessionTrace, bool) {
-	if l.firstPartyTrace == nil || l.catalogFeatures == nil || !l.catalogFeatures.Has(FeatureSpawnedRunsV1) {
+func (l *LocalPDP) sessionTrace(ctx context.Context, id string) (*socketSessionTrace, bool) {
+	if l.firstPartyTrace == nil || l.catalogFeatures == nil {
 		return nil, false
 	}
 	l.ownerMu.RLock()
@@ -1485,19 +1495,25 @@ func (l *LocalPDP) sessionTrace(id string) (*socketSessionTrace, bool) {
 	if owner {
 		return nil, false
 	}
-	installation := ""
-	if idn := l.identity.Load(); idn != nil {
-		installation = idn.ID
+	idn := l.identity.Load()
+	if l.identityAnswers != nil {
+		ctx, cancel := context.WithTimeout(ctx, maxFirstAnswerWait)
+		defer cancel()
+		idn = l.identityAnswers.Wait(ctx)
 	}
-	if installation == "" {
+	if idn == nil || idn.ID == "" || !l.catalogFeatures.Has(FeatureSpawnedRunsV1) {
 		return nil, false
 	}
 	sess, err := l.firstPartyTrace.Resolve(sessionid.Request{KSToken: id})
 	if err != nil {
 		return nil, false
 	}
-	return &socketSessionTrace{InstallationID: installation, TraceSessionID: sess.TraceSessionID.String()}, true
+	return &socketSessionTrace{InstallationID: idn.ID, TraceSessionID: sess.TraceSessionID.String()}, true
 }
+
+// maxFirstAnswerWait is how long GET /v1/session waits for the control plane's
+// first answer.
+const maxFirstAnswerWait = 2 * time.Second
 
 type socketPolicyBundleStatus struct {
 	Schema        string `json:"schema"`

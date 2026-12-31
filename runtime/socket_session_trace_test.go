@@ -1,13 +1,20 @@
 package runtime_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
 
@@ -109,4 +116,88 @@ func TestSessionGetTraceGates(t *testing.T) {
 			t.Errorf("GET /v1/session returned a trace object without a session map: %s", get.Body.String())
 		}
 	})
+}
+
+// TestSessionGetWaitsForTheFirstAnswer: right after the start only the control
+// plane's first answer can say where a spawned harness belongs. GET /v1/session
+// waits for the request that is under way, but never for long and never for a
+// control plane that is down.
+func TestSessionGetWaitsForTheFirstAnswer(t *testing.T) {
+	const installation = "inst-fixture-0001"
+	named := []string{keiruntime.FeatureSpawnedRunsV1}
+	for _, tc := range []struct {
+		name     string
+		answerIn time.Duration // when the request under way finishes; 0 is before the GET
+		features []string      // of the answer
+		fails    bool
+		leavesIn time.Duration // when the caller goes away; 0 is never
+		want     bool
+		wantIn   time.Duration
+	}{
+		{name: "answered before", features: named, want: true},
+		{name: "answered soon", answerIn: time.Second, features: named, want: true, wantIn: time.Second},
+		{name: "answered soon, without the feature", answerIn: time.Second, wantIn: time.Second},
+		{name: "answered too late", answerIn: 5 * time.Second, features: named, wantIn: 2 * time.Second},
+		{name: "refused before", fails: true},
+		{name: "refused soon", answerIn: time.Second, fails: true, wantIn: time.Second},
+		{name: "the caller goes away", answerIn: 5 * time.Second, features: named, leavesIn: time.Second, wantIn: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := keiruntime.NewLocalPDP(nil, nil)
+			t.Cleanup(l.Close)
+			// The identity from disk is known and must not be used.
+			l.SetIdentity(&keiruntime.Identity{ID: "inst-from-disk", OrgID: "org-fixture-0001"})
+			l.SetFirstPartyTraceResolver(sessionid.New())
+			h := sessionHandler(t, l)
+			id, err := l.Sessions.Create(pdp.Subject{UserID: "u-alice", Status: pdp.StatusLinked, Source: "discord"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				var features keiruntime.CatalogFeatures
+				answers := keiruntime.NewIdentityAnswers()
+				l.SetCatalogFeatures(&features)
+				l.SetIdentityAnswers(answers)
+				ask := answers.Record(features.UpdateFrom(func(context.Context) (*keiruntime.Identity, error) {
+					time.Sleep(tc.answerIn)
+					if tc.fails {
+						return nil, errors.New("control plane is down")
+					}
+					return &keiruntime.Identity{ID: installation, ContractFeatures: tc.features}, nil
+				}))
+				go func() { _, _ = ask(context.Background()) }()
+				if tc.answerIn == 0 {
+					synctest.Wait()
+				}
+
+				ctx, leave := context.WithCancel(context.Background())
+				defer leave()
+				if tc.leavesIn > 0 {
+					time.AfterFunc(tc.leavesIn, leave)
+				}
+				get := func() (body string, took time.Duration) {
+					req := httptest.NewRequest(http.MethodGet, "/v1/session", nil).WithContext(ctx)
+					req.Header.Set("X-Kei-Session", id)
+					rec, start := httptest.NewRecorder(), time.Now()
+					h.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("GET /v1/session = %d %s", rec.Code, rec.Body.String())
+					}
+					return rec.Body.String(), time.Since(start)
+				}
+				body, took := get()
+				if got := strings.Contains(body, `"trace":{"installation_id":"`+installation+`"`); got != tc.want || strings.Contains(body, `"trace"`) != tc.want {
+					t.Errorf("trace of this installation: %v, want %v: %s", got, tc.want, body)
+				}
+				if took != tc.wantIn {
+					t.Errorf("GET took %s, want %s", took, tc.wantIn)
+				}
+				time.Sleep(tc.answerIn) // the request has finished
+				synctest.Wait()
+				if _, took := get(); took != 0 {
+					t.Errorf("a GET after the first request took %s, want no wait", took)
+				}
+			})
+		})
+	}
 }
