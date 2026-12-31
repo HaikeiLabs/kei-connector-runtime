@@ -191,9 +191,16 @@ func (s *Session) Check(ctx context.Context) error {
 	if s == nil || s.manager == nil {
 		return ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	for s.checking {
 		s.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	if s.closed {
 		s.mu.Unlock()

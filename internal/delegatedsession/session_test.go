@@ -363,6 +363,19 @@ func TestStatusRefreshArrivingAfterRequestLeaseCapRetiresSession(t *testing.T) {
 	}
 }
 
+func TestCheckRejectsCanceledContextWithCachedLease(t *testing.T) {
+	manager, _, _, _, _ := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Check with valid cached lease and canceled context = %v, want context.Canceled", err)
+	}
+}
+
 func TestCanceledStatusRefreshDoesNotRenewExpiredLease(t *testing.T) {
 	manager, _, authority, _, now := setup(t)
 	s, err := manager.Open(context.Background(), []byte("opaque"))
