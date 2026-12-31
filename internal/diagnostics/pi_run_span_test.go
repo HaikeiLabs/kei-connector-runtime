@@ -54,6 +54,13 @@ func TestPiRunLifecyclePairingDedupeAndExport(t *testing.T) {
 	if !active || ref.SessionID != testPiSession || ref.AgentRunID != testPiRun {
 		t.Fatalf("active run reference = %+v, %v", ref, active)
 	}
+	if len(ref.TraceID) != 32 || len(ref.SpanID) != 16 {
+		t.Fatalf("accepted lifecycle start did not retain runtime-minted IDs: %+v", ref)
+	}
+	parent, active := e.ResolveProcessParent(testPiSession, testPiRun)
+	if !active || parent.TraceID != ref.TraceID || parent.SpanID != ref.SpanID {
+		t.Fatalf("process parent reference = %+v, %v; want exact active span", parent, active)
+	}
 	if e.RecordPiRunLifecycle(piEvent("start", "2026-12-17T12:00:01Z")) {
 		t.Fatal("duplicate start accepted")
 	}
