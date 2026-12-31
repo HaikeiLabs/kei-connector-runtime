@@ -4,7 +4,10 @@ package delegatedsession
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"sync"
 	"time"
 )
@@ -54,7 +57,7 @@ type ReceiverIdentity struct {
 // and report uncertainty as an error. Open's local preflight is not sufficient;
 // local mutexes are not a substitute.
 type Activation interface {
-	ClaimReceiver(context.Context, Claims) error
+	ClaimReceiver(context.Context, Claims, [sha256.Size]byte) error
 }
 
 type StatusResult struct {
@@ -79,6 +82,7 @@ type Options struct {
 	Authority  Authority
 	Policy     LocalPolicy
 	Receiver   ReceiverIdentitySource
+	random     io.Reader // defaults to crypto/rand.Reader; package-private test seam
 	Now        func() time.Time
 }
 
@@ -90,11 +94,15 @@ func New(opts Options) *Manager {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.random == nil {
+		opts.random = cryptorand.Reader
+	}
 	return &Manager{opts: opts}
 }
 
 type Session struct {
 	mu               sync.Mutex
+	activationSecret [32]byte // private, generated once, never serialized or returned
 	manager          *Manager
 	claims           Claims
 	leaseEnd         time.Time
@@ -117,6 +125,15 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if m.opts.Verifier == nil || m.opts.Activation == nil || m.opts.Authority == nil || m.opts.Policy == nil || m.opts.Receiver == nil || len(proof) == 0 {
 		return nil, ErrUnavailable
 	}
+	var activationSecret [32]byte
+	if _, err := io.ReadFull(m.opts.random, activationSecret[:]); err != nil {
+		clearBytes(activationSecret[:])
+		return nil, ErrUnavailable
+	}
+	defer clearBytes(activationSecret[:])
+	activationDigest := sha256.Sum256(activationSecret[:])
+	defer clearBytes(activationDigest[:])
+
 	claims, err := m.opts.Verifier.VerifyReceiverProof(ctx, append([]byte(nil), proof...))
 	if err != nil || !validClaims(claims, m.opts.Now()) {
 		return nil, ErrInvalidProof
@@ -134,7 +151,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if !m.opts.Now().Before(claims.AuthorityDeadline) {
 		return nil, ErrExpired
 	}
-	if err := m.opts.Activation.ClaimReceiver(ctx, claims); err != nil {
+	if err := m.opts.Activation.ClaimReceiver(ctx, claims, activationDigest); err != nil {
 		return nil, ErrUnavailable
 	}
 	// Activation may have committed even if cancellation raced with a
@@ -156,7 +173,7 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	}
 	s := &Session{
 		manager: m, claims: claims, leaseEnd: leaseEnd, statusGeneration: 1,
-		closedCh: make(chan struct{}),
+		closedCh: make(chan struct{}), activationSecret: activationSecret,
 	}
 	return s, nil
 }
@@ -361,6 +378,12 @@ func (s *Session) Retire() {
 	s.mu.Unlock()
 }
 
+func clearBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 func (s *Session) retireLocked() {
 	if !s.closed {
 		s.closed = true
@@ -368,6 +391,7 @@ func (s *Session) retireLocked() {
 			close(s.closedCh)
 		}
 	}
+	clearBytes(s.activationSecret[:])
 	for i := range s.secret {
 		s.secret[i] = 0
 	}
