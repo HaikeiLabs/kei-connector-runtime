@@ -86,8 +86,14 @@ The exact service profile is `kei-observability` commit `d078c7e`:
   synthetic policy decisions, prompts, args, results, paths, or raw errors are
   sent. Tool-outcome records contain no spans or OTel trace IDs. Pi lifecycle
   spans are separate: they are root `agent.run` spans, use runtime-generated
-  OTel IDs, and carry only the two UUIDv7 correlation attributes. No parentage,
-  duration inference, or synthetic ends are added. Pending starts are retained
+  OTel IDs, and carry only the two UUIDv7 correlation attributes. Process spans
+  are created only for `kei-proxy spawn --harness claude-code|codex|opencode -- ...`.
+  Each is one explicitly tagged process invocation, not a turn, and ends with
+  only `kei.process.exit.class`: `normal`, `nonzero`, `signal`, or `launch_failure`.
+  Generic spawn remains a context carrier. Invalid, missing, expired, replayed,
+  mismatched, or unavailable context never blocks the child and yields no linked
+  span. Nested launches use runtime-minted child run keys. No argv, environment
+  values, output, prompts, raw errors, or handle/parent IDs are exported. Pending starts are retained
   for a bounded seven-day pairing window, aligned with the maximum diagnostics
   window; longer unmatched starts are discarded without exporting a span. The
   exporter exposes `ExpiredUnmatchedStarts()` as a content-free, process-local

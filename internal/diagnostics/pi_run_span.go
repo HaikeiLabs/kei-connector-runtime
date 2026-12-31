@@ -55,13 +55,15 @@ func (e PiRunEvent) Valid() bool {
 type PiRunLifecycleRecorder interface{ RecordPiRunLifecycle(PiRunEvent) bool }
 
 type piRunPair struct {
-	session, run string
-	traceID      string
-	spanID       string
-	start, end   time.Time
-	receivedAt   time.Time
-	outcome      string
-	parent       *ProcessParentRef
+	session, run     string
+	traceID          string
+	spanID           string
+	start, end       time.Time
+	receivedAt       time.Time
+	outcome          string
+	parent           *ProcessParentRef
+	processHarness   string
+	processExitClass string
 }
 
 type otlpStringValue struct {
@@ -109,6 +111,7 @@ type PiRunSpanExporter struct {
 	pairs                  map[string]piRunPair
 	seen                   map[string]time.Time
 	runScopes              map[string]string
+	processRuns            map[string]piRunPair
 	expiredUnmatchedStarts uint64
 	delivery               PiRunSpanDeliveryStatus
 	client                 *http.Client
@@ -121,7 +124,7 @@ func NewPiRunSpanExporter(eligible func() bool, localOptOut, token string) *PiRu
 	if eligible == nil || strings.EqualFold(strings.TrimSpace(localOptOut), "true") || strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n") {
 		return nil
 	}
-	return &PiRunSpanExporter{pairs: map[string]piRunPair{}, seen: map[string]time.Time{}, runScopes: map[string]string{}, delivery: PiRunSpanDeliveryStatus{Configured: true, LastResult: "none"}, client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, endpoint: piRunExportURL, token: token, eligible: eligible}
+	return &PiRunSpanExporter{pairs: map[string]piRunPair{}, seen: map[string]time.Time{}, runScopes: map[string]string{}, processRuns: map[string]piRunPair{}, delivery: PiRunSpanDeliveryStatus{Configured: true, LastResult: "none"}, client: &http.Client{Timeout: firstPartyTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, endpoint: piRunExportURL, token: token, eligible: eligible}
 }
 
 func (e *PiRunSpanExporter) RecordPiRunLifecycle(event PiRunEvent) bool {
@@ -282,6 +285,13 @@ func (e *PiRunSpanExporter) ResolveActivePiRun(traceSessionID, agentRunID string
 // the exact lifecycle pair is active. Callers provide run keys, never span IDs.
 func (e *PiRunSpanExporter) ResolveProcessParent(traceSessionID, agentRunID string) (ProcessParentRef, bool) {
 	ref, ok := e.ResolveActivePiRun(traceSessionID, agentRunID)
+	if !ok {
+		processRef, processOK := e.ResolveProcessRun(agentRunID)
+		if processOK && processRef.TraceSessionID == traceSessionID {
+			return processRef, true
+		}
+		return ProcessParentRef{}, false
+	}
 	if !ok || ref.TraceID == "" || ref.SpanID == "" {
 		return ProcessParentRef{}, false
 	}
@@ -322,7 +332,13 @@ func (e *PiRunSpanExporter) export(p piRunPair) bool {
 	if p.outcome == "error" {
 		statusCode = 2
 	}
-	span := otlpTraceSpan{TraceID: traceID, SpanID: spanID, Name: "agent.run", Kind: 1, StartTimeUnixNano: strconv.FormatInt(p.start.UnixNano(), 10), EndTimeUnixNano: strconv.FormatInt(p.end.UnixNano(), 10), Attributes: []otlpKeyValue{otlpKV("kei.trace_session.id", p.session), otlpKV("kei.agent_run.id", p.run)}}
+	name := "agent.run"
+	attrs := []otlpKeyValue{otlpKV("kei.trace_session.id", p.session), otlpKV("kei.agent_run.id", p.run)}
+	if p.processHarness != "" {
+		name = p.processHarness + ".process"
+		attrs = []otlpKeyValue{otlpKV("kei.harness.name", p.processHarness), otlpKV("kei.process.exit.class", p.processExitClass)}
+	}
+	span := otlpTraceSpan{TraceID: traceID, SpanID: spanID, Name: name, Kind: 1, StartTimeUnixNano: strconv.FormatInt(p.start.UnixNano(), 10), EndTimeUnixNano: strconv.FormatInt(p.end.UnixNano(), 10), Attributes: attrs}
 	if p.parent != nil {
 		span.ParentSpanID = p.parent.SpanID
 	}

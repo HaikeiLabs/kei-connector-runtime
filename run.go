@@ -262,7 +262,7 @@ Commands:
   model        model profile and invocation commands
   hook         report-only harness tool-use hook
   run          run a child process with connector credentials and audit
-  spawn        run a local child with optional one-use run/span correlation
+  spawn        run a local child; --harness tags Claude Code, Codex, or OpenCode for a process span
   identity     link a platform identity, or check its status
   harness      discover tools from all installed harness kinds and sync metadata
   collector    ship pending audit JSONL records to the control plane (idempotent, resumable)
@@ -325,5 +325,6 @@ Examples:
   kei-proxy identity link --platform discord --platform-user-id 123456789
   kei-proxy model profile [--agent-id AGENT_UUID] [--profile-id PROFILE_UUID]
   kei-proxy model profiles [--agent-id AGENT_UUID]
+  kei-proxy spawn --harness codex -- codex [args...]
 `)
 }

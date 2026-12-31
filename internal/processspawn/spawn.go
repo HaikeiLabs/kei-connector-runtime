@@ -32,15 +32,28 @@ type request struct {
 	TraceSessionID string `json:"trace_session_id,omitempty"`
 	AgentRunID     string `json:"agent_run_id,omitempty"`
 	Handle         string `json:"handle,omitempty"`
+	Harness        string `json:"harness,omitempty"`
+	ExitClass      string `json:"exit_class,omitempty"`
 }
 type response struct {
-	Schema string `json:"schema"`
-	Handle string `json:"handle"`
+	Schema         string `json:"schema"`
+	Handle         string `json:"handle"`
+	TraceSessionID string `json:"trace_session_id"`
+	AgentRunID     string `json:"agent_run_id"`
 }
 
 // Run starts a local child. Correlation is best-effort and never affects child
 // execution, identity, credentials, authorization, policy, or audit behavior.
 func Run(args []string, stdout, stderr io.Writer, cfg Config) int {
+	harness := ""
+	if len(args) >= 2 && args[0] == "--harness" {
+		harness = args[1]
+		if harness != "claude-code" && harness != "codex" && harness != "opencode" {
+			fmt.Fprintln(stderr, "spawn: unsupported harness")
+			return 2
+		}
+		args = args[2:]
+	}
 	sep := -1
 	for i, arg := range args {
 		if arg == "--" {
@@ -67,34 +80,53 @@ func Run(args []string, stdout, stderr io.Writer, cfg Config) int {
 			handle = ""
 		}
 	}
-	if handle != "" {
+	var processRun string
+	if harness != "" && handle != "" {
+		started := call(cfg, diagnostics.ProcessSpanStartPath, request{Schema: "kei.process-spawn-context/v1", Handle: handle, Harness: harness})
+		if started != nil && started.AgentRunID != "" && started.TraceSessionID != "" {
+			processRun = started.AgentRunID
+			childEnv = append(childEnv, TraceSessionEnv+"="+started.TraceSessionID, AgentRunEnv+"="+started.AgentRunID)
+		}
+	} else if handle != "" {
 		childEnv = append(childEnv, HandleEnv+"="+handle)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runChild(ctx, args[sep+1:], childEnv, stdout, stderr)
+	code, exitClass := runChildClassified(ctx, args[sep+1:], childEnv, stdout, stderr)
+	if processRun != "" {
+		_ = call(cfg, diagnostics.ProcessSpanEndPath, request{Schema: "kei.process-spawn-context/v1", AgentRunID: processRun, ExitClass: exitClass})
+	}
+	return code
 }
 
 func runChild(ctx context.Context, argv, childEnv []string, stdout, stderr io.Writer) int {
+	code, _ := runChildClassified(ctx, argv, childEnv, stdout, stderr)
+	return code
+}
+
+func runChildClassified(ctx context.Context, argv, childEnv []string, stdout, stderr io.Writer) (int, string) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
 	cmd.Env = childEnv
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "spawn: child could not start (%s)\n", safeCategory(err))
-		return 1
+		return 1, "launch_failure"
 	}
 	err := cmd.Wait()
 	if ctx.Err() != nil {
-		return 128 + int(syscall.SIGTERM)
+		return 128 + int(syscall.SIGTERM), "signal"
 	}
 	if err == nil {
-		return 0
+		return 0, "normal"
 	}
 	if exit, ok := err.(*exec.ExitError); ok {
-		return exit.ExitCode()
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal()), "signal"
+		}
+		return exit.ExitCode(), "nonzero"
 	}
 	fmt.Fprintf(stderr, "spawn: child failed (%s)\n", safeCategory(err))
-	return 1
+	return 1, "launch_failure"
 }
 
 func call(cfg Config, path string, body request) *response {
@@ -122,11 +154,14 @@ func call(cfg Config, path string, body request) *response {
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return &response{Schema: "kei.process-spawn-context/v1"}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
 	var result response
-	if json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&result) != nil || result.Schema != "kei.process-spawn-context/v1" || result.Handle == "" {
+	if json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&result) != nil || result.Schema != "kei.process-spawn-context/v1" || (result.Handle == "" && (result.AgentRunID == "" || result.TraceSessionID == "")) {
 		return nil
 	}
 	return &result

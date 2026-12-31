@@ -3,10 +3,78 @@ package processspawn
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 )
+
+func TestExplicitHarnessSpawnUsesRuntimeProcessSpanProtocol(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix sockets and /bin/sh")
+	}
+	shortDir, err := os.MkdirTemp("/tmp", "ps-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(shortDir)
+	socket := filepath.Join(shortDir, "runtime.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var endBody string
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case diagnostics.ProcessSpawnMintPath:
+			_, _ = w.Write([]byte(`{"schema":"kei.process-spawn-context/v1","handle":"one-use"}`))
+		case diagnostics.ProcessSpanStartPath:
+			if body["harness"] != "codex" || body["handle"] != "one-use" {
+				t.Errorf("start body = %v", body)
+			}
+			_, _ = w.Write([]byte(`{"schema":"kei.process-spawn-context/v1","trace_session_id":"runtime-session","agent_run_id":"runtime-child"}`))
+		case diagnostics.ProcessSpanEndPath:
+			encoded, _ := json.Marshal(body)
+			endBody = string(encoded)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	oldSession, hadSession := os.LookupEnv(TraceSessionEnv)
+	oldRun, hadRun := os.LookupEnv(AgentRunEnv)
+	_ = os.Setenv(TraceSessionEnv, "parent-session")
+	_ = os.Setenv(AgentRunEnv, "parent-run")
+	defer func() {
+		if hadSession {
+			_ = os.Setenv(TraceSessionEnv, oldSession)
+		} else {
+			_ = os.Unsetenv(TraceSessionEnv)
+		}
+		if hadRun {
+			_ = os.Setenv(AgentRunEnv, oldRun)
+		} else {
+			_ = os.Unsetenv(AgentRunEnv)
+		}
+	}()
+	var out, stderr bytes.Buffer
+	code := Run([]string{"--harness", "codex", "--", "/bin/sh", "-c", "exit 7"}, &out, &stderr, Config{SocketPath: socket, RuntimeToken: "local-test-token", SessionID: "named-session"})
+	if code != 7 || !strings.Contains(endBody, `"exit_class":"nonzero"`) || strings.Contains(endBody, "argv") {
+		t.Fatalf("code=%d end=%s stderr=%q", code, endBody, stderr.String())
+	}
+}
 
 func TestRunChildExitAndError(t *testing.T) {
 	if runtime.GOOS == "windows" {

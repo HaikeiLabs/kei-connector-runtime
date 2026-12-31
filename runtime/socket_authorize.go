@@ -1031,6 +1031,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		case r.URL.Path == diagnostics.PiRunLifecyclePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		case r.URL.Path == diagnostics.ProcessSpawnMintPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		case r.URL.Path == diagnostics.ProcessSpawnConsumePath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.ProcessSpanStartPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
+		case r.URL.Path == diagnostics.ProcessSpanEndPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
 		// Owner-only Unix socket only, never a TCP listener, and always
 		// token-authenticated (not a tokenless owner route).
 		case r.URL.Path == subjectTokenPath && r.Method == http.MethodPost && allowUnauthenticatedAuthorize:
@@ -1096,6 +1098,10 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 			l.handleProcessSpawnMint(w, r)
 		case r.URL.Path == diagnostics.ProcessSpawnConsumePath:
 			l.handleProcessSpawnConsume(w, r)
+		case r.URL.Path == diagnostics.ProcessSpanStartPath:
+			l.handleProcessSpanStart(w, r)
+		case r.URL.Path == diagnostics.ProcessSpanEndPath:
+			l.handleProcessSpanEnd(w, r)
 		case r.URL.Path == subjectTokenPath:
 			l.handleSubjectToken(w, r)
 		case r.Method == http.MethodPut:
