@@ -41,6 +41,11 @@ func (l *LocalPDP) decideAuthorize(ctx context.Context, sessionID string, req so
 			return pdp.Decision{ReasonCode: pdp.ReasonSubjectUnlinked, DenySource: "identity", Reason: "the principal is no longer present for this agent", BundleState: "ready"}, auditTrustedAgent, false, nil
 		}
 	}
+	if sub, ok := l.Sessions.Get(sessionID); ok {
+		if d, ended := l.loginSessionDenial(time.Now().UTC(), sessionID, sub, func(u string) bool { _, ok := e.LookupLinkedUser(u); return ok }); ended {
+			return d, auditTrustedAgent, false, nil
+		}
+	}
 	if strings.HasPrefix(req.Tool, "mcp:") {
 		return l.decideMCPTool(ctx, sessionID, req)
 	}
@@ -308,6 +313,11 @@ func (l *LocalPDP) decideCredentialReleaseV2(ctx context.Context, sessionID stri
 	if sub, ok := l.Sessions.Get(sessionID); ok && sub.SubjectKind == "service_principal" {
 		if _, valid := e.BundleServicePrincipalIdentity(sub.UserID, trusted); !valid {
 			return denied("subject_unlinked", "the principal is no longer present for this agent")
+		}
+	}
+	if sub, ok := l.Sessions.Get(sessionID); ok {
+		if d, ended := l.loginSessionDenial(time.Now().UTC(), sessionID, sub, func(u string) bool { _, ok := e.LookupLinkedUser(u); return ok }); ended {
+			return d, true
 		}
 	}
 	verified, ok := e.Bundle()

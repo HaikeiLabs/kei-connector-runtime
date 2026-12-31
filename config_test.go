@@ -68,6 +68,32 @@ func TestRuntimeValidateRequiresHTTPSExceptNonProductionLoopback(t *testing.T) {
 	}
 }
 
+func TestLoginSessionsConfigDefaultsOff(t *testing.T) {
+	t.Setenv("KEI_LOGIN_SESSIONS", "")
+	if configFromEnv().LoginSessions {
+		t.Fatal("login sessions must default to off")
+	}
+	// Default off must not depend on the deployment: unlike tokenless owner
+	// sessions, a local desktop install does not turn it on.
+	t.Setenv("ENV", "development")
+	t.Setenv("KEI_RUNTIME_DEPLOYMENT", "")
+	if configFromEnv().LoginSessions {
+		t.Fatal("login sessions must stay off even on a local install until set")
+	}
+	for _, on := range []string{"1", "true", "on"} {
+		t.Setenv("KEI_LOGIN_SESSIONS", on)
+		if !configFromEnv().LoginSessions {
+			t.Fatalf("KEI_LOGIN_SESSIONS=%q should enable login sessions", on)
+		}
+	}
+	for _, off := range []string{"0", "false", "off", "maybe"} {
+		t.Setenv("KEI_LOGIN_SESSIONS", off)
+		if configFromEnv().LoginSessions {
+			t.Fatalf("KEI_LOGIN_SESSIONS=%q should leave login sessions off", off)
+		}
+	}
+}
+
 func TestTokenlessOwnerSessionConfig(t *testing.T) {
 	t.Setenv("ENV", "development")
 	t.Setenv("KEI_RUNTIME_DEPLOYMENT", "")
@@ -122,5 +148,62 @@ func TestAuditMaxBytesFromEnv(t *testing.T) {
 	}
 	if defaultAuditMaxBytes != 100<<20 {
 		t.Errorf("default cap = %d, want 100 MiB", defaultAuditMaxBytes)
+	}
+}
+
+func TestLoginSessionsValidationRequiresSafeIssuerAndServer(t *testing.T) {
+	const tok = "kh_live_runtime_test_token_1234567890"
+	base := func() Config {
+		return Config{
+			RuntimeToken:           tok,
+			RuntimeControlPlaneURL: "https://runtime.haikeilabs.com",
+			Env:                    "production",
+			LoginSessions:          true,
+			LoginIssuer:            "https://id.haikeilabs.com",
+			LoginServerURL:         "https://api.haikeilabs.com",
+		}
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatalf("a valid login config failed Validate: %v", err)
+	}
+	// Off: issuer and server are not required.
+	off := base()
+	off.LoginSessions = false
+	off.LoginIssuer = ""
+	off.LoginServerURL = ""
+	if err := off.Validate(); err != nil {
+		t.Fatalf("Validate with the setting off: %v", err)
+	}
+	// On but empty issuer: refused.
+	noIss := base()
+	noIss.LoginIssuer = ""
+	if err := noIss.Validate(); err == nil {
+		t.Fatal("empty KEI_LOGIN_ISSUER with the setting on was accepted")
+	}
+	// On but empty server address: refused.
+	noSrv := base()
+	noSrv.LoginServerURL = ""
+	if err := noSrv.Validate(); err == nil {
+		t.Fatal("empty KEI_LOGIN_SERVER_URL with the setting on was accepted")
+	}
+	// Plain http in production: refused for both.
+	for _, mut := range []func(*Config){
+		func(c *Config) { c.LoginIssuer = "http://id.haikeilabs.com" },
+		func(c *Config) { c.LoginServerURL = "http://api.haikeilabs.com" },
+	} {
+		c := base()
+		mut(&c)
+		if err := c.Validate(); err == nil {
+			t.Fatal("plain http was accepted in production")
+		}
+	}
+	// Loopback http is allowed outside production.
+	dev := base()
+	dev.Env = "local"
+	dev.RuntimeControlPlaneURL = "http://127.0.0.1:8080"
+	dev.LoginIssuer = "http://127.0.0.1:9000"
+	dev.LoginServerURL = "http://127.0.0.1:9001"
+	if err := dev.Validate(); err != nil {
+		t.Fatalf("loopback http outside production was refused: %v", err)
 	}
 }

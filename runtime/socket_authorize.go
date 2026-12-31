@@ -272,6 +272,10 @@ type LocalPDP struct {
 	emit              EmitAuditFunc
 	encryptArgs       ArgsEncrypter
 	keychain          SessionKeychain
+	// loginSessions turns on the per-decision end-conditions for cli login
+	// sessions (expiry, logout, user no longer present). Off unless the serve
+	// command enables it; see login_session.go.
+	loginSessions bool
 
 	// creds is the credential-release client template. Linked user sessions
 	// share one store per installation and user in credentialCache.
@@ -989,6 +993,10 @@ func (l *LocalPDP) AfterSync(err error) {
 		for _, id := range e.ReconcileSessions() {
 			l.flushSession(id)
 		}
+		// Re-check login sessions against the stored token at the refresh
+		// interval, ending those whose token has expired or whose user has
+		// logged out even while they sit idle.
+		l.sweepLoginSessions()
 	}
 	if sub, ok := l.Sessions.Current(); !ok || sub.Status != pdp.StatusLinked {
 		l.flushSession(pdp.DefaultSession)
@@ -1330,6 +1338,19 @@ func (l *LocalPDP) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeRuntimeError(w, http.StatusBadRequest, "invalid_session", "cli token verification failed: "+err.Error())
 			return
+		}
+		// With login sessions on, open the session only for a user the workspace
+		// lists as a member, and say so plainly when it does not, rather than
+		// opening a session whose every call is then refused. With the setting
+		// off this branch is unchanged.
+		if l.loginSessions {
+			if e := l.evaluator.Load(); e == nil {
+				writeRuntimeError(w, http.StatusConflict, "bundle_not_ready", "signed in, but the workspace policy is not loaded yet; try again shortly")
+				return
+			} else if _, member := e.LookupLinkedUser(userID); !member {
+				writeRuntimeError(w, http.StatusForbidden, "subject_unlinked", "you are signed in, but not a member of this workspace; ask an administrator to add you, then run kei login")
+				return
+			}
 		}
 		sub = pdp.Subject{UserID: userID, Status: pdp.StatusLinked, Source: "cli", Token: token}
 	default:

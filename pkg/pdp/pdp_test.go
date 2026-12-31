@@ -179,6 +179,44 @@ func TestReconcileBundleSessionRevokesWhenIdentitySnapshotDropsSubject(t *testin
 	}
 }
 
+func TestReconcileKeepsCLILoginSessionAcrossBundleRefresh(t *testing.T) {
+	useV2Fixtures(t)
+	bundle := v2SnapshotBundle(t, testNow, 42, v2Identities())
+	var doc map[string]any
+	if err := json.Unmarshal(bundle, &doc); err != nil {
+		t.Fatal(err)
+	}
+	// Bundle resolution mode is what revokes linked sessions lacking an
+	// external id; a cli login session has none and must still survive.
+	doc["subject_resolution"] = map[string]any{"mode": "bundle", "max_cache_seconds": 60}
+	bundle, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := NewSessions()
+	// A cli login session has no external id, so the bundle-mode rule that
+	// revokes linked sessions lacking one must not revoke it while its user is
+	// still a linked member.
+	linkedID, err := sessions.Create(Subject{UserID: "u-alice", Source: "cli", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A cli login session whose user is no longer a linked member is ended on
+	// the refresh.
+	goneID, err := sessions.Create(Subject{UserID: "u-cli", Source: "cli", Status: StatusLinked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _, _ := newTestEvaluator(t, testNow, bundle, sessions)
+	e.ReconcileSession()
+	if got, ok := sessions.Get(linkedID); !ok || got.Status != StatusLinked {
+		t.Fatalf("bundle reconcile revoked a linked cli login session: %+v exists=%t", got, ok)
+	}
+	if got, ok := sessions.Get(goneID); ok && got.Status == StatusLinked {
+		t.Fatalf("bundle reconcile kept a cli login session whose user is not a linked member: %+v", got)
+	}
+}
+
 func mustActivate(t *testing.T, s *policybundle.Store, bundle []byte) {
 	t.Helper()
 	if _, err := s.Activate(bundle, testInstallation, testOrg, testWorkspace, testNow); err != nil {
