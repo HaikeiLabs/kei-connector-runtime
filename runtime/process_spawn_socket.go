@@ -64,6 +64,16 @@ func (l *LocalPDP) handleProcessSpawnConsume(w http.ResponseWriter, r *http.Requ
 		writeRuntimeError(w, http.StatusConflict, "unlinked", "process spawn context is missing, invalid, expired, replayed, or mismatched")
 		return
 	}
+	resolver, ok := l.piRunLifecycle.(diagnostics.ProcessSpawnParentResolver)
+	if !ok {
+		writeRuntimeError(w, http.StatusConflict, "unlinked", "active parent run unavailable")
+		return
+	}
+	activeParent, ok := resolver.ResolveProcessParent(parent.TraceSessionID, parent.AgentRunID)
+	if !ok || activeParent != parent {
+		writeRuntimeError(w, http.StatusConflict, "unlinked", "active parent run unavailable")
+		return
+	}
 	fresh, ok := l.processSpawnHandles.Mint(parent, session.FromRequest(r))
 	if !ok {
 		writeRuntimeError(w, http.StatusServiceUnavailable, "unlinked", "process spawn context unavailable")

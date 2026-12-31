@@ -19,14 +19,18 @@ The handle is bound to the active pair and the local `X-Kei-Session`, expires
 after 15 seconds, and is consumed atomically. `spawn` passes a newly minted
 one-use handle to its child in `KEI_PROXY_PROCESS_SPAWN_HANDLE`; root run-key
 variables and any prior handle are removed from the child environment. A nested
-spawn consumes that handle and receives a fresh one for the next child.
-Siblings receive separate handles. An absent, invalid, expired, replayed, mismatched,
+spawn consumes that handle and receives a fresh one only after re-resolving
+the exact parent pair and matching its runtime trace/span IDs. Siblings receive
+separate handles. An absent, invalid, expired, replayed, mismatched, inactive,
 or stripped handle only removes correlation: the child still runs with no
-spawn handle. The handle is not an identity or permission and is not used by
-authorization, credential resolution, policy, or audit.
+spawn handle. Consumption burns a handle before active-parent validation, so a
+failed renewal cannot be retried. The handle is not an identity or permission
+and is not used by authorization, credential resolution, policy, or audit.
 
 This prototype is local-only. It records no process arguments, output, working
 directory, or error text, and it makes no telemetry calls from `spawn`. The
 current active run lookup is based on explicit Pi lifecycle starts; after the
 lifecycle end event, that pair cannot mint a child context. The runtime's
-existing first-party exporter behavior is otherwise unchanged.
+existing first-party exporter behavior is otherwise unchanged. This is a
+launch-context carrier prototype only: it does not consume the carrier at the
+child run's start, and it does not emit a child OTel span with `parentSpanId`.
