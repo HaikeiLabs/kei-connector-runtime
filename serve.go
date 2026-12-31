@@ -117,12 +117,17 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// features are the catalog's advertised contract features, from whoami
 	// and every heartbeat; new audit fields are sent only when advertised.
 	var features keiruntime.CatalogFeatures
+	// answered is the identity of whoami's last answer. The audit queue waits
+	// for an answer too, so this is set before the first record is sent.
+	var answered atomic.Pointer[keiruntime.Identity]
 	whoami := features.UpdateFrom(func(ctx context.Context) (*keiruntime.Identity, error) {
 		root, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {
 			return nil, err
 		}
-		return identityFromRoot(root), nil
+		id := identityFromRoot(root)
+		answered.Store(id)
+		return id, nil
 	})
 	local.SetIdentityResolver(whoami)
 	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
@@ -243,7 +248,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features, keiruntime.WithInstallationSource(func() string {
 				// A spawned harness joins its parent only when the parent ran
 				// on this installation (eng spec spawned-harness-subagent §6).
-				if id := identity.Load(); id != nil {
+				if id := answered.Load(); id != nil {
 					return id.ID
 				}
 				return ""
