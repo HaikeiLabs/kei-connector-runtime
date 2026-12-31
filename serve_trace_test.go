@@ -146,6 +146,7 @@ func TestServeTakesFeaturesFromAnswersOnly(t *testing.T) {
 	if record := receive(t, "the queued record", shipped); !strings.Contains(record, "trace_session_id") {
 		t.Errorf("the collector did not use the features of its answer: %s", record)
 	}
+	wantTrace("before the refresher knows an identity", true)
 	unlock()
 	receive(t, "the refresher's identity request", asked)
 	wantTrace("after the stored identity", true)
@@ -233,9 +234,86 @@ func TestServeJoinsQueuedSpawnedRecords(t *testing.T) {
 	}
 }
 
+// TestServeJoinsParentsByTheAnswer: the stored policy names the installation of
+// an earlier credential, and the policy refresher has passed that on but has no
+// answer of its own yet. Only a parent on the installation the control plane
+// answered with is joined.
+func TestServeJoinsParentsByTheAnswer(t *testing.T) {
+	const earlier = "018f1c22-3a4b-4c6d-8e9f-0a1b2c3d4e60"
+	for name, tc := range map[string]struct {
+		parentInstallation string
+		joined             bool
+	}{
+		"parent on this installation":        {heartbeatSpawnedInstallation, true},
+		"parent on the earlier installation": {earlier, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			catalog, _ := newTraceCatalog(t)
+			catalog.installationID = heartbeatSpawnedInstallation
+			catalog.contractFeatures = append(catalog.contractFeatures, keiruntime.FeatureSpawnedRunsV1)
+			var requests atomic.Int32
+			asked := make(chan struct{}, 9)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/runtime/whoami" {
+					first := requests.Add(1) == 1
+					asked <- struct{}{}
+					if !first {
+						<-r.Context().Done()
+						return
+					}
+				}
+				catalog.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			dir := t.TempDir()
+			store, err := policybundle.OpenStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle := bytes.ReplaceAll(releaseServeBundle(t), []byte("inst-fixture-0001"), []byte(earlier))
+			if _, err := store.Activate(bundle, earlier, "org-fixture-0001", "ws-fixture-0001", time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			queue := keiruntime.HarnessAuditPath(dir)
+			if err := os.MkdirAll(filepath.Dir(queue), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			unlock := holdRefresherAtStart(t, dir)
+			run := startServe(t, supervisedServeConfig(server.URL, dir))
+			receive(t, "the collector's identity request", asked)
+			eventually(t, "the queue's owner", func() bool {
+				_, err := os.Stat(queue + ".owner")
+				return err == nil
+			})
+			unlock()
+			// It asks after it has passed on the stored identity.
+			receive(t, "the refresher's identity request", asked)
+
+			parent := uuid.Must(uuid.NewV7()).String()
+			t.Setenv("KEI_PARENT_INSTALLATION_ID", tc.parentInstallation)
+			t.Setenv("KEI_PARENT_TRACE_SESSION_ID", parent)
+			t.Setenv("KEI_PARENT_AGENT_RUN_ID", uuid.Must(uuid.NewV7()).String())
+			claudeHook(t, dir, claudeRootPre)
+			run.cancel()
+			run.exit(t)
+			recs := catalog.records("tool_use_id", "tu-root")
+			if len(recs) == 0 {
+				t.Fatal("the record was not sent")
+			}
+			for _, rec := range recs {
+				if got := traceOf(t, rec).TraceSessionID; (got == parent) != tc.joined {
+					t.Errorf("trace_session_id = %s, parent session %s, want joined: %v", got, parent, tc.joined)
+				}
+			}
+		})
+	}
+}
+
 // holdRefresherAtStart keeps the policy refresher from reading the stored
 // identity until unlock: serve reports the trimmed session map before it starts
-// its workers, and the policy store is locked there.
+// its workers, and the policy store is locked there. unlock fails the test when
+// serve did not report it, because then nothing was held.
 func holdRefresherAtStart(t *testing.T, dir string) (unlock func()) {
 	t.Helper()
 	old := `{"version":1,"sessions":[{"trace_session_id":"0197f7a0-0000-7000-8000-000000000002","kind":"claude","harness_session_id":"old","source":"harness","last_used":"2020-01-01T00:00:00Z"}]}`
@@ -247,14 +325,24 @@ func holdRefresherAtStart(t *testing.T, dir string) (unlock func()) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lock.Close() })
+	const message = "runtime_session_map_trimmed"
+	var held atomic.Bool
 	before := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(before) })
-	slog.SetDefault(slog.New(afterLog{slog.NewTextHandler(io.Discard, nil), "runtime_session_map_trimmed", func() {
+	slog.SetDefault(slog.New(afterLog{slog.NewTextHandler(io.Discard, nil), message, func() {
 		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 			t.Error(err)
+			return
 		}
+		held.Store(true)
 	}}))
-	return func() { _ = lock.Close() }
+	return func() {
+		t.Helper()
+		if !held.Load() {
+			t.Fatalf("serve did not log %q, so the refresher was not held", message)
+		}
+		_ = lock.Close()
+	}
 }
 
 func receive[T any](t *testing.T, what string, ch <-chan T) T {
