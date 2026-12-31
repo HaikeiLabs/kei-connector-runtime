@@ -291,6 +291,7 @@ type LocalPDP struct {
 	toolRegistrar                  ToolRegistrar
 	mcpManifestRegistrar           mcpManifestSubmitter
 	modelConfigHandler             http.Handler
+	transcriptPush                 TranscriptPushSource
 	firstPartyDiagnostics          diagnostics.FirstPartyToolOutcomeRecorder
 	firstPartyDecisions            diagnostics.FirstPartyDecisionRecorder
 	piRunLifecycle                 diagnostics.PiRunLifecycleRecorder
@@ -1015,6 +1016,7 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		switch {
 		case r.URL.Path == "/v1/authorize" && r.Method == http.MethodPost:
 		case r.URL.Path == "/v1/session" && (r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodGet):
+		case r.URL.Path == "/v1/transcript-records" && r.Method == http.MethodPost && l.transcriptPush != nil:
 		case r.URL.Path == "/v1/policy-bundle/status" && r.Method == http.MethodGet:
 		case r.URL.Path == "/v1/commands:run" && r.Method == http.MethodPost && l.runner != nil:
 		case r.URL.Path == "/v1/credentials:release" && r.Method == http.MethodPost && l.creds != nil:
@@ -1066,6 +1068,8 @@ func (l *LocalPDP) newHandler(next http.Handler, checkConfig func() error, check
 		switch {
 		case r.URL.Path == "/v1/authorize":
 			l.handleAuthorize(w, r, authenticated)
+		case r.URL.Path == "/v1/transcript-records":
+			l.handleTranscriptRecords(w, r)
 		case r.URL.Path == "/v1/policy-bundle/status":
 			l.handlePolicyBundleStatus(w)
 		// The credentialed route runs inside this serve daemon with the

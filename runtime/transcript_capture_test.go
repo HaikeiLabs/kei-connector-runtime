@@ -49,8 +49,8 @@ func TestTranscriptCaptureFailsClosedUntilFreshEnabledConfig(t *testing.T) {
 	coordinator := NewTranscriptCaptureCoordinator(2)
 	spool := &transcriptCaptureTestSpool{}
 	redactor := transcriptCaptureTestRedactor(func(_ context.Context, in []byte) ([]byte, string, error) { return in, "test-redactor-v1", nil })
-	if err := coordinator.Capture(context.Background(), TranscriptCaptureAdmission{}, []byte(`{"raw":true}`), redactor, spool); !errors.Is(err, ErrTranscriptCaptureDisabled) {
-		t.Fatalf("capture without config = %v, want disabled", err)
+	if err := coordinator.Capture(context.Background(), TranscriptCaptureAdmission{}, []byte(`{"raw":true}`), redactor, spool); !errors.Is(err, ErrTranscriptCaptureUnavailable) {
+		t.Fatalf("capture without config = %v, want unavailable", err)
 	}
 
 	backlog := &transcriptCaptureTestBacklog{}
@@ -283,6 +283,25 @@ func TestHeartbeatAppliesTypedTranscriptConfigAndEpoch(t *testing.T) {
 	}
 	if len(backlog.configs) != 1 || backlog.configs[0].Epoch != 12 || backlog.configs[0].State != TranscriptCaptureEnabled {
 		t.Fatalf("heartbeat stale cleanup = %+v", backlog.configs)
+	}
+}
+
+func TestTranscriptCaptureCommitRechecksEpochAfterPurge(t *testing.T) {
+	coordinator := NewTranscriptCaptureCoordinator(1)
+	backlog := &transcriptCaptureTestBacklog{}
+	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCaptureEnabled, Epoch: 1, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	if err := coordinator.CommitCapture(1, func() error { committed = true; return nil }); err != nil || !committed {
+		t.Fatalf("current-epoch commit=%v committed=%v", err, committed)
+	}
+	if err := coordinator.ApplyConfig(context.Background(), TranscriptCaptureConfig{State: TranscriptCapturePurging, Epoch: 2, ExpiresAt: time.Now().Add(time.Hour)}, backlog); err != nil {
+		t.Fatal(err)
+	}
+	committed = false
+	if err := coordinator.CommitCapture(1, func() error { committed = true; return nil }); !errors.Is(err, ErrTranscriptCaptureStale) || committed {
+		t.Fatalf("stale post-purge commit err=%v committed=%v", err, committed)
 	}
 }
 

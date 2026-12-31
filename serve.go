@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -31,6 +32,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statecleanup"
+	transcriptupload "github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/pdp"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
@@ -94,12 +96,36 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	}
 	defer releaseStateDir()
 	auditCrypto := auditcrypto.NewProvider(cfg.RuntimeControlPlaneURL, cfg.RuntimeToken)
-	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto})
+	auditYieldGate := keiruntime.NewAuditYieldGate()
+	unregisterAuditYieldGate := keiruntime.RegisterAuditYieldGate(keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir), auditYieldGate)
+	defer unregisterAuditYieldGate()
+	canonicalSessions, err := keiruntime.OpenCanonicalSessionRegistry(cfg.RuntimeStateDir)
+	if err != nil {
+		slog.Warn("transcript canonical-session registry unavailable; transcript upload remains paused", "error", err)
+		canonicalSessions = nil
+	}
+	local, err := newServeLocalPDP(cfg, serveSeams{auditCrypto: auditCrypto, auditYieldGate: auditYieldGate})
 	if err != nil {
 		logFatal("runtime_credential_release_invalid", "error", err)
 		return 1
 	}
 	defer local.Close()
+	transcriptCapture := newTranscriptCaptureCoordinator(cfg)
+	transcriptBacklog, pushSource, transcriptErr := initServeTranscriptSpool(cfg.RuntimeStateDir)
+	if transcriptErr != nil {
+		slog.Warn("transcript source unavailable; retaining the durable backlog for upload and capture cleanup", "error", transcriptErr)
+		pushSource = nil
+	} else {
+		pushSource.SetCaptureCoordinator(transcriptCapture)
+	}
+	setServeTranscriptPushSource(local, pushSource, canonicalSessions != nil)
+	if canonicalSessions != nil && transcriptBacklog != nil {
+		canonicalSessions.SetReferenceProvider(func() (keiruntime.CanonicalRegistryReferences, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return transcriptBacklog.CanonicalReferences(ctx)
+		})
+	}
 	localOptOut := strings.EqualFold(strings.TrimSpace(os.Getenv(diagnostics.FirstPartyDisabledEnv)), "true")
 	credentialConfigured := !cfg.usesPlaceholder() && strings.TrimSpace(cfg.RuntimeToken) != "" && !strings.ContainsAny(cfg.RuntimeToken, "\r\n")
 	local.SetFirstPartyTelemetryConfig(localOptOut, credentialConfigured)
@@ -247,13 +273,20 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 					return id.ID
 				}
 				return ""
-			}))), keiruntime.WithCatalogFeatures(&features))
+			}))), keiruntime.WithCatalogFeatures(&features), keiruntime.WithCanonicalSessionRegistry(canonicalSessions), keiruntime.WithAuditYieldGate(auditYieldGate))
 	})
 	if sessions != nil {
 		children.Go("session map", saveSessionMap(sessions, sessionMapSaveInterval))
 	}
 	if cfg.IsRuntime() {
-		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics))
+		children.Go("heartbeat", serveHeartbeat(cfg, NewRuntimeClient(cfg.RuntimeControlPlaneURL, 15*time.Second), identity.Load, &features, firstPartyDiagnostics, serveTranscriptCapture{Coordinator: transcriptCapture, Backlog: transcriptBacklog, Registry: canonicalSessions}))
+		if canonicalSessions != nil && transcriptBacklog != nil {
+			children.Go("transcript worker", func(ctx context.Context) error {
+				return runTranscriptWorker(ctx, cfg, pushSource, transcriptBacklog, transcriptCapture, canonicalSessions, auditYieldGate, identity.Load)
+			})
+		} else if canonicalSessions == nil {
+			slog.Warn("transcript worker not started because canonical-session state is unavailable")
+		}
 	}
 	slog.Info("runtime_http_listener_started", "addr", addr)
 	slog.Info("runtime_unix_listener_started", "path", socketPath, "mode", "0600")
@@ -268,7 +301,46 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 // serveHeartbeat reports the daemon's liveness to the control plane with the
 // v2 body until ctx ends. Transient catalog failures are retried by the loop;
 // a rejected or revoked installation is fatal and stops the daemon.
-func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder) func(context.Context) error {
+type serveTranscriptCapture struct {
+	Coordinator *keiruntime.TranscriptCaptureCoordinator
+	Backlog     *transcriptupload.DurableBacklog
+	Registry    *keiruntime.CanonicalSessionRegistry
+}
+
+type unavailableTranscriptPushSource struct{}
+
+func (unavailableTranscriptPushSource) AppendTranscriptRecords(context.Context, string, []json.RawMessage) error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
+}
+
+func (unavailableTranscriptPushSource) PushTranscriptSession(context.Context, string, []json.RawMessage, bool) error {
+	return &keiruntime.TranscriptPushError{Status: http.StatusServiceUnavailable, Code: "transcript_capture_unavailable", Message: "transcript capture is temporarily unavailable", Retryable: true}
+}
+
+func initServeTranscriptSpool(stateDir string) (*transcriptupload.DurableBacklog, *transcriptupload.PushSource, error) {
+	backlog, err := transcriptupload.NewDurableBacklog(filepath.Join(stateDir, "transcripts", "backlog"), transcriptupload.DefaultTranscriptBacklog, false, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := transcriptupload.NewPushSource(backlog)
+	if err != nil {
+		return backlog, nil, err
+	}
+	return backlog, source, nil
+}
+
+func setServeTranscriptPushSource(local *keiruntime.LocalPDP, source *transcriptupload.PushSource, canonicalReady bool) {
+	if local == nil {
+		return
+	}
+	if source == nil || !canonicalReady {
+		local.SetTranscriptPushSource(unavailableTranscriptPushSource{})
+		return
+	}
+	local.SetTranscriptPushSource(source)
+}
+
+func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func() *keiruntime.Identity, features *keiruntime.CatalogFeatures, firstPartyLifecycle diagnostics.FirstPartyLifecycleRecorder, capture ...serveTranscriptCapture) func(context.Context) error {
 	return func(ctx context.Context) error {
 		runID, err := keiruntime.HeartbeatRunID(os.Getenv)
 		if err != nil {
@@ -284,12 +356,30 @@ func serveHeartbeat(cfg Config, client keiruntime.HeartbeatClient, identity func
 		if interval <= 0 {
 			interval = defaultRuntimeHeartbeatInterval
 		}
-		loop := newRuntimeHeartbeatLoop(cfg, client, interval)
+		var loop *keiruntime.HeartbeatLoop
+		if len(capture) > 0 {
+			var backlog keiruntime.TranscriptCaptureBacklog
+			if capture[0].Backlog != nil {
+				backlog = capture[0].Backlog
+			}
+			loop = newRuntimeHeartbeatLoopWithCapture(cfg, client, interval, capture[0].Coordinator, backlog)
+		} else {
+			loop = newRuntimeHeartbeatLoop(cfg, client, interval)
+		}
 		loop.Report = versionedHeartbeatReport(runID, interval, time.Now(), envelope)
 		loop.Versioned = true
 		loop.Warn = os.Stderr
 		if features != nil {
 			loop.OnResponse = func(r *keiruntime.HeartbeatResponse) { features.Set(r.ContractFeatures) }
+		}
+		if len(capture) > 0 && capture[0].Registry != nil {
+			loop.OnTranscriptCaptureConfig = func(config keiruntime.TranscriptCaptureConfig) {
+				if config.State == keiruntime.TranscriptCapturePurging {
+					if err := capture[0].Registry.ClearAfterTranscriptPurge(); err != nil {
+						slog.Warn("canonical transcript registry purge cleanup failed", "error", err)
+					}
+				}
+			}
 		}
 		loop.PolicyBundle = func() *policybundlehealth.Health {
 			id := identity()
@@ -364,6 +454,7 @@ func saveSessionMap(sessions *sessionid.Resolver, interval time.Duration) func(c
 // recipients fresh.
 type serveSeams struct {
 	auditCrypto       *auditcrypto.Provider
+	auditYieldGate    *keiruntime.AuditYieldGate
 	providerTransport http.RoundTripper
 }
 
@@ -378,11 +469,13 @@ func newServeLocalPDP(cfg Config, seams serveSeams) (*keiruntime.LocalPDP, error
 		return nil, err
 	}
 	auditPath := keiruntime.ResolveAuditPath(cfg.AuditPath, cfg.RuntimeStateDir)
+	auditSpool := keiruntime.NewAuditSpool(auditPath, cfg.AuditMaxBytes)
+	auditSpool.SetAuditYieldGate(seams.auditYieldGate)
 	emitFunc := func(data json.RawMessage) {
 		if auditPath == "" {
 			return
 		}
-		if err := keiruntime.NewAuditSpool(auditPath, cfg.AuditMaxBytes).Append(keiruntime.EventClassDecision, data); err != nil {
+		if err := auditSpool.Append(keiruntime.EventClassDecision, data); err != nil {
 			slog.Error("runtime decision audit append failed", "path", auditPath, "error", err)
 		}
 	}

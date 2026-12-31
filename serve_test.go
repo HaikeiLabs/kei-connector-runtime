@@ -21,8 +21,99 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/collector"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/socket"
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/statedir"
+	transcriptupload "github.com/HaikeiLabs/kei-connector-runtime/internal/transcript"
 	keiruntime "github.com/HaikeiLabs/kei-connector-runtime/runtime"
 )
+
+type cancelingTranscriptHeartbeatClient struct {
+	cancel func()
+	state  keiruntime.TranscriptCaptureState
+}
+
+func (c cancelingTranscriptHeartbeatClient) Heartbeat(context.Context, string, keiruntime.HeartbeatReport) (*keiruntime.HeartbeatResponse, error) {
+	c.cancel()
+	return &keiruntime.HeartbeatResponse{Features: &keiruntime.HeartbeatFeatureBundle{TranscriptCapture: &keiruntime.TranscriptCaptureFeature{State: c.state, CaptureEpoch: 1}}}, nil
+}
+
+func TestServeHeartbeatNilBacklogFailsClosedWithoutPanic(t *testing.T) {
+	for _, state := range []keiruntime.TranscriptCaptureState{keiruntime.TranscriptCaptureDisabled, keiruntime.TranscriptCapturePurging} {
+		t.Run(string(state), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			coordinator := keiruntime.NewTranscriptCaptureCoordinator(1)
+			loop := serveHeartbeat(Config{RuntimeHeartbeatInterval: time.Millisecond}, cancelingTranscriptHeartbeatClient{cancel: cancel, state: state}, func() *keiruntime.Identity { return nil }, nil, nil, serveTranscriptCapture{Coordinator: coordinator, Backlog: (*transcriptupload.DurableBacklog)(nil)})
+			if err := loop(ctx); err != nil {
+				t.Fatalf("heartbeat with unavailable backlog panicked/failed: %v", err)
+			}
+			if got := coordinator.Snapshot().State; got != keiruntime.TranscriptCaptureUnknown {
+				t.Fatalf("failed %s fence left capture state %q, want unknown", state, got)
+			}
+		})
+	}
+}
+
+func TestServeRetainsBacklogWhenPushSourceInitializationFails(t *testing.T) {
+	stateDir := t.TempDir()
+	sdkDir := filepath.Join(stateDir, "transcripts", "backlog", "sdk")
+	if err := os.MkdirAll(sdkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sdkDir, "replay-hmac.key"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backlog, source, err := initServeTranscriptSpool(stateDir)
+	if err == nil || backlog == nil || source != nil {
+		t.Fatalf("initialization backlog=%v source=%v err=%v; backlog must remain available", backlog, source, err)
+	}
+}
+
+func TestNilPushSourceUsesRetryableUnavailableRoute(t *testing.T) {
+	local := keiruntime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	setServeTranscriptPushSource(local, (*transcriptupload.PushSource)(nil), true)
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body := `{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","records":[{"trace":{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"}}]}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body)))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "30" {
+		t.Fatalf("nil push source status=%d retry-after=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+}
+
+func TestServeTranscriptPushIsUnavailableWhenCanonicalRegistryIsCorrupt(t *testing.T) {
+	stateDir := t.TempDir()
+	registryPath := filepath.Join(stateDir, "transcripts", "canonical-sessions.json")
+	if err := os.MkdirAll(filepath.Dir(registryPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(registryPath, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if registry, err := keiruntime.OpenCanonicalSessionRegistry(stateDir); err == nil || registry != nil {
+		t.Fatalf("corrupt registry opened: registry=%v err=%v", registry, err)
+	}
+	backlog, err := transcriptupload.NewDurableBacklog(filepath.Join(stateDir, "transcripts", "backlog"), 1<<20, false, nil)
+	if err != nil {
+		t.Fatalf("backlog init failed unexpectedly: %v", err)
+	}
+	pushSource, err := transcriptupload.NewPushSource(backlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := keiruntime.NewLocalPDP(nil, nil)
+	defer local.Close()
+	setServeTranscriptPushSource(local, pushSource, false)
+	handler := local.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	body := `{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70","records":[{"trace":{"agent_run_id":"0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70"}}]}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/transcript-records", strings.NewReader(body)))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "30" || !strings.Contains(response.Body.String(), "transcript_capture_unavailable") {
+		t.Fatalf("unavailable transcript push status=%d retry-after=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+	spoolPath := filepath.Join(stateDir, "transcripts", "backlog", "sdk", "0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70.jsonl")
+	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
+		t.Fatalf("transcript route accepted durable source without registry: %v", err)
+	}
+}
 
 func TestRuntimeHTTPHandlerHealthAndReadiness(t *testing.T) {
 	handler := newRuntimeHTTPHandler(Config{}, nil)
@@ -70,7 +161,7 @@ func TestServeUnixSocketHTTPPermissionsAndCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	finished := make(chan struct{})
-	cfg := Config{RuntimeToken: "kh_live_12345678901234567890", RuntimeControlPlaneURL: "http://127.0.0.1:1"}
+	cfg := Config{RuntimeToken: "kh_live_12345678901234567890", RuntimeControlPlaneURL: "http://127.0.0.1:1", RuntimeStateDir: filepath.Join(t.TempDir(), "state")}
 	go func() {
 		defer close(finished)
 		done <- runServeContext(ctx, cfg, socketPath, "127.0.0.1:0")

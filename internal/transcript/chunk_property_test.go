@@ -285,7 +285,7 @@ func TestChunkLimitsHoldAtTheEdge(t *testing.T) {
 
 	t.Run("record", func(t *testing.T) {
 		padded := record(1, "run_1", nil, 0)
-		room := 512<<10 - recordInputBound(padded)
+		room := MaxRecordInputBytes - recordInputBound(padded)
 		for over := range 2 {
 			chunks, err := chunk([]Record{record(1, "run_1", nil, 1), record(2, "run_1", nil, room+over)})
 			if over == 0 && (err != nil || len(chunks) != 1 || len(chunks[0].Records) != 2) {

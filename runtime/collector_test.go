@@ -18,6 +18,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
+	"github.com/google/uuid"
 )
 
 // retryFlushClient accepts remainingFailures failures before succeeding.
@@ -1168,6 +1171,26 @@ func writeDecisionSpool(t *testing.T, lines ...string) string {
 
 func decisionSpoolLine(spanID, subject string) string {
 	return `{"event_class":"decision","span_id":"` + spanID + `","invoked_at":"2026-10-30T10:00:00Z","invoking_subject":"` + subject + `","agent_id":"agent-1","framework":"claude","tool_name":"web_search","decision":"allow"}`
+}
+
+func TestDecisionFlushDoesNotAcknowledgeSubBatchWithUnattributedSkips(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"upserted":1,"skipped":1,"received":2,"canonical_sessions":[{"submitted":"` + coordSessionA + `","canonical":"` + coordSessionB + `"}],"canonical_runs":[{"submitted":"` + coordSessionA + `","canonical":"` + coordSessionB + `"}]}`))
+	}))
+	defer server.Close()
+	client := &abacFlushClient{baseURL: server.URL, path: "/flush", client: server.Client()}
+	traces := []DecisionEvent{
+		{Trace: &traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionA), AgentRunID: uuid.MustParse(coordSessionA), Linkage: traceref.LinkageNone}},
+		{Trace: &traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionB), AgentRunID: uuid.MustParse(coordSessionB), Linkage: traceref.LinkageNone}},
+	}
+	result, err := client.Flush(context.Background(), traces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Skipped != 1 || len(result.Accepted) != 0 || len(result.Canonical.Sessions) != 1 || len(result.Canonical.Runs) != 1 || result.Canonical.Sessions[0].Submitted != coordSessionA {
+		t.Fatalf("ambiguous decision sub-batch lost explicit aliases or acknowledged records: %+v", result)
+	}
 }
 
 // TestCollectorQuarantinesDecisionRecordTheCatalogRejects pins the unwedge

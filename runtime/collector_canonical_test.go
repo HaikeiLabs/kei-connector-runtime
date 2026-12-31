@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
+	"github.com/HaikeiLabs/kei-connector-runtime/internal/traceref"
 	"github.com/google/uuid"
 )
 
@@ -115,6 +116,78 @@ func (c *canonicalCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // with one session resolver, as two flushes of the serve daemon. It returns
 // the number of requests the catalog got during the first run (decisions and
 // harness records go in separate audit:flush requests).
+type canonicalResultClient struct{ result DecisionFlushResult }
+
+func (c canonicalResultClient) Flush(context.Context, []DecisionEvent) (DecisionFlushResult, error) {
+	return c.result, nil
+}
+
+func TestCollectorRegistryAcknowledgesOnlyAcceptedDecisionIDs(t *testing.T) {
+	accepted := uuid.MustParse(coordSessionA)
+	rejected := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d50")
+	registry := NewCanonicalSessionRegistry()
+	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
+	collector.CanonicalSessions = registry
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Accepted: []traceref.TraceRef{{TraceSessionID: accepted, AgentRunID: accepted, Linkage: traceref.LinkageNone}}}}
+	traces := []DecisionEvent{
+		{Trace: &traceref.TraceRef{TraceSessionID: accepted, AgentRunID: accepted, Linkage: traceref.LinkageNone}},
+		{Trace: &traceref.TraceRef{TraceSessionID: rejected, AgentRunID: rejected, Linkage: traceref.LinkageNone}},
+	}
+	if _, err := collector.flushBatch(context.Background(), parsedBatch{decisions: traces}, &skippedRecords{}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), accepted.String()); err != nil || !ok {
+		t.Fatalf("accepted normal ID canonical=%v err=%v", ok, err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), rejected.String()); err != nil || ok {
+		t.Fatalf("rejected ID canonical=%v err=%v; want unacknowledged", ok, err)
+	}
+}
+
+func TestCanonicalRegistryPersistenceFailureDoesNotFailCoreAuditFlush(t *testing.T) {
+	registry := NewCanonicalSessionRegistry()
+	registry.path = filepath.Join(t.TempDir(), "missing-parent", "canonical.json")
+	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
+	collector.CanonicalSessions = registry
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Canonical: CanonicalIDs{Sessions: []CanonicalID{{Submitted: coordSessionA, Canonical: coordSessionA}}}}}
+	trace := &traceref.TraceRef{TraceSessionID: uuid.MustParse(coordSessionA), AgentRunID: uuid.MustParse(coordSessionA), Linkage: traceref.LinkageNone}
+	if _, err := collector.flushBatch(context.Background(), parsedBatch{decisions: []DecisionEvent{{Trace: trace}}}, &skippedRecords{}); err != nil {
+		t.Fatalf("optional transcript registry failure failed the audit flush: %v", err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), coordSessionA); err == nil || ok {
+		t.Fatalf("registry failure did not remain fail-closed: canonical=%v err=%v", ok, err)
+	}
+}
+
+func TestCollectorHandsSuccessfulCanonicalFlushToTranscriptRegistry(t *testing.T) {
+	submittedSession := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4e")
+	canonicalSession := uuid.MustParse("0193f6a2-7c1e-7b3a-9d2e-4f8a1c2b3d4f")
+	submittedRun := uuid.MustParse("0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f70")
+	canonicalRun := uuid.MustParse("0193f6a2-7c1f-7d10-8a11-2b3c4d5e6f71")
+	registry := NewCanonicalSessionRegistry()
+	collector := NewCollector(filepath.Join(t.TempDir(), "audit.jsonl"), nil, 1)
+	collector.CanonicalSessions = registry
+	collector.FlushClient = canonicalResultClient{result: DecisionFlushResult{Upserted: 1, Accepted: []traceref.TraceRef{{TraceSessionID: submittedSession, AgentRunID: submittedRun, Linkage: traceref.LinkageNone}}, Canonical: CanonicalIDs{
+		Sessions: []CanonicalID{{Submitted: submittedSession.String(), Canonical: canonicalSession.String()}},
+		Runs:     []CanonicalID{{Submitted: submittedRun.String(), Canonical: canonicalRun.String()}},
+	}}}
+	trace := &traceref.TraceRef{TraceSessionID: submittedSession, AgentRunID: submittedRun, Linkage: traceref.LinkageNone}
+	_, err := collector.flushBatch(context.Background(), parsedBatch{decisions: []DecisionEvent{{Trace: trace}}}, &skippedRecords{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := registry.IsCanonicalSession(context.Background(), submittedSession.String()); err != nil || ok {
+		t.Fatalf("submitted alias canonical=%v err=%v", ok, err)
+	}
+	resolved, ready, err := registry.ResolveCanonicalTrace(context.Background(), *trace)
+	if err != nil || !ready {
+		t.Fatalf("canonical trace ready=%v err=%v", ready, err)
+	}
+	if resolved.TraceSessionID != canonicalSession || resolved.AgentRunID != canonicalRun {
+		t.Fatalf("resolved trace = %+v", resolved)
+	}
+}
+
 func shipTwice(t *testing.T, catalog http.Handler, lines []string, requests func() int) (firstRun int) {
 	t.Helper()
 	server := httptest.NewServer(catalog)

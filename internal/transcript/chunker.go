@@ -23,7 +23,7 @@ const (
 	MaxBatchRecords     = 15_000
 	MaxChunkBytes       = 4 << 20
 	MaxRecordBytes      = 2 << 20
-	MaxRecordInputBytes = MaxRecordBytes / 4
+	MaxRecordInputBytes = MaxRecordBytes
 	MaxBatchBytes       = MaxChunkBytes
 )
 
@@ -170,12 +170,12 @@ func ContentDigest(key []byte, keyID string, plaintext []byte) (string, error) {
 }
 
 // ChunkRecords rejects inputs whose conservative pre-marshal JSON bound exceeds
-// MaxRecordInputBytes (512 KiB), including worst-case HTML escaping of
+// MaxRecordInputBytes (2 MiB), including worst-case HTML escaping of
 // RawMessage values, then redacts and retains at most MaxBatchBytes (4 MiB) of
 // JSONL and MaxBatchRecords records. The field payload retained in
 // Records is no larger than its JSONL payload, so both payload copies total at
 // most 8 MiB, plus bounded record/slice headers (15,000 records). Per-record
-// marshal/redaction starts from at most 512 KiB of conservative encoded input;
+// marshal/redaction starts from at most 2 MiB of conservative encoded input;
 // redactor output is explicitly capped at MaxRecordBytes (2 MiB).
 func ChunkRecords(records []Record, digestKey []byte, digestKeyID string) ([]Chunk, error) {
 	if len(records) > 0 && (len(digestKey) == 0 || digestKeyID == "") {

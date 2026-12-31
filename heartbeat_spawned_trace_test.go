@@ -46,6 +46,11 @@ func TestHeartbeatCollectorStampsSpawnedIntoTheParentSession(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 
 	stop := startHeartbeatService(t, supervisedServeConfig(url, dir), "--output", "jsonl")
+	// startHeartbeatService returns before its goroutine has resolved identity,
+	// opened the collector, or applied the first contract-feature response.
+	// Two beats ensure the first response has been handled before the hook is
+	// spooled and the service is stopped.
+	catalog.waitForBeats(t, 2, 2)
 	claudeHook(t, dir, `{"hook_event_name":"PreToolUse","session_id":"sess-spawned","tool_use_id":"tu-spawn","tool_name":"Bash","tool_input":{"command":"date"}}`)
 	stop()
 

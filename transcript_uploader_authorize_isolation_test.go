@@ -26,7 +26,10 @@ func (f canonicalSessionFunc) IsCanonicalSession(ctx context.Context, id string)
 
 type auditYieldFunc func(context.Context) (bool, error)
 
-func (f auditYieldFunc) UnderOneFlushBatch(ctx context.Context) (bool, error) { return f(ctx) }
+func (f auditYieldFunc) BeginTranscriptBatch(ctx context.Context) (func(), bool, error) {
+	admitted, err := f(ctx)
+	return func() {}, admitted, err
+}
 
 func uploaderFixture(t *testing.T) (transcript.UploadItem, transcript.UploadMetadata) {
 	t.Helper()
@@ -52,7 +55,7 @@ func uploaderFixture(t *testing.T) (transcript.UploadItem, transcript.UploadMeta
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata := transcript.UploadMetadata{Trace: keiruntimeTrace(binding), SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: binding.ContentDigest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, PlainBytes: len(plain), FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: transcript.PipelineVersion}
+	metadata := transcript.UploadMetadata{Trace: keiruntimeTrace(binding), SourceID: binding.SourceID, ChunkSeq: binding.ChunkSeq, ContentDigest: binding.ContentDigest, RecipientKeyIDs: []string{"rk_01"}, RecordCount: 1, PlainBytes: len(plain), FirstRecordSeq: 1, LastRecordSeq: 1, HarnessKind: "claude_code", PipelineVersion: transcript.PipelineVersion, CaptureEpoch: 1}
 	sealed := transcript.SealedChunk{Envelope: envelope, PipelineVersion: transcript.PipelineVersion, PlainBytes: metadata.PlainBytes, RecordCount: 1, FirstRecordSeq: 1, LastRecordSeq: 1}
 	item, err := transcript.NewUploadItemFromSealedChunk(sealed, metadata)
 	if err != nil {
