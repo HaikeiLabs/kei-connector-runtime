@@ -117,18 +117,16 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	// features are the catalog's advertised contract features, from whoami
 	// and every heartbeat; new audit fields are sent only when advertised.
 	var features keiruntime.CatalogFeatures
-	// answered is the identity of whoami's last answer. The audit queue waits
-	// for an answer too, so this is set before the first record is sent.
-	var answered atomic.Pointer[keiruntime.Identity]
-	whoami := features.UpdateFrom(func(ctx context.Context) (*keiruntime.Identity, error) {
+	// answers has the identity of whoami's last answer. The audit queue waits
+	// for an answer too, so it is there before the first record is sent.
+	answers := keiruntime.NewIdentityAnswers()
+	whoami := answers.Record(features.UpdateFrom(func(ctx context.Context) (*keiruntime.Identity, error) {
 		root, err := NewRuntimeClient(cfg.RuntimeControlPlaneURL, 10*time.Second).WhoAmI(ctx, cfg.RuntimeToken)
 		if err != nil {
 			return nil, err
 		}
-		id := identityFromRoot(root)
-		answered.Store(id)
-		return id, nil
-	})
+		return identityFromRoot(root), nil
+	}))
 	local.SetIdentityResolver(whoami)
 	unixListener, err := listenServeSocket(cfg, socketPath, os.Geteuid())
 	if err != nil {
@@ -169,6 +167,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 	if local != nil {
 		local.SetFirstPartyTraceResolver(sessions)
 		local.SetCatalogFeatures(&features)
+		local.SetIdentityAnswers(answers)
 	}
 	if sessions != nil {
 		// Deferred before the supervisor waits, so it runs after the
@@ -248,7 +247,7 @@ func runServeContext(ctx context.Context, cfg Config, socketPath, addr string) i
 			keiruntime.WithTraceStamping(keiruntime.NewTraceStamper(sessions, &features, keiruntime.WithInstallationSource(func() string {
 				// A spawned harness joins its parent only when the parent ran
 				// on this installation (eng spec spawned-harness-subagent §6).
-				if id := answered.Load(); id != nil {
+				if id := answers.Last(); id != nil {
 					return id.ID
 				}
 				return ""

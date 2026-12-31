@@ -361,6 +361,13 @@ its own connector credentials, and nothing it holds is visible to another.
   `POST /v1/credentials:release` accept `trace`. Requests are decoded strictly,
   so send an optional field only when its feature is listed: a runtime without
   `features` answers `400` to a request with `trace`. Ignore unknown features.
+  Right after `serve` starts, `GET /v1/session` can wait up to 2 seconds for
+  the control plane's first answer, so that `trace` is there for a harness
+  spawned at once. It does not wait when that request has failed.
+  Harness hooks with a session ID, and `kei-proxy run` for a credential of the
+  signed-in user, read this route too. While that first request hangs, such a
+  command, or a tool call whose harness waits for its hook, can take up to 2
+  seconds longer. Pi does not wait for its hook and is not delayed.
   `session_id` is opaque and unguessable (`ks_` + 32 random bytes,
   base64url), held in daemon memory only.
 - **Use:** send `X-Kei-Session: <session_id>` on `POST /v1/authorize`,
