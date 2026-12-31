@@ -12,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/sessionid"
 	"github.com/HaikeiLabs/kei-connector-runtime/pkg/policybundle"
@@ -119,28 +122,13 @@ func TestServeTakesFeaturesFromAnswersOnly(t *testing.T) {
 	activate("ws-fixture-0001")
 	cfg := supervisedServeConfig(server.URL, dir)
 	cfg.RuntimeToken, cfg.AuditPath = credTestToken, filepath.Join(dir, "audit.jsonl")
-	old := `{"version":1,"sessions":[{"trace_session_id":"0197f7a0-0000-7000-8000-000000000002","kind":"claude","harness_session_id":"old","source":"harness","last_used":"2020-01-01T00:00:00Z"}]}`
-	for path, data := range map[string]string{cfg.AuditPath: harnessToolLine + "\n", filepath.Join(dir, sessionid.FileName): old} {
-		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(cfg.AuditPath, []byte(harnessToolLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// The refresher reads the stored identity only after the collector has used
-	// its answer: serve reports the trimmed session map before it starts its
-	// workers, and the store is locked there.
-	lock, err := os.OpenFile(filepath.Join(dir, "policy", "state.lock"), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Close()
-	before := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(before) })
-	slog.SetDefault(slog.New(afterLog{slog.NewTextHandler(io.Discard, nil), "runtime_session_map_trimmed", func() {
-		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-			t.Error(err)
-		}
-	}}))
+	// its answer.
+	unlock := holdRefresherAtStart(t, dir)
 	run := startServe(t, cfg)
 	client := run.client()
 	client.Timeout = 20 * time.Second
@@ -158,7 +146,7 @@ func TestServeTakesFeaturesFromAnswersOnly(t *testing.T) {
 	if record := receive(t, "the queued record", shipped); !strings.Contains(record, "trace_session_id") {
 		t.Errorf("the collector did not use the features of its answer: %s", record)
 	}
-	_ = lock.Close()
+	unlock()
 	receive(t, "the refresher's identity request", asked)
 	wantTrace("after the stored identity", true)
 	answers <- answer{"ws-fixture-0001", nil}
@@ -167,6 +155,106 @@ func TestServeTakesFeaturesFromAnswersOnly(t *testing.T) {
 	activate("ws-new")
 	answers <- answer{"ws-new", named}
 	wantTrace("after the answer for the moved workspace", true)
+}
+
+// TestServeJoinsQueuedSpawnedRecords: a spawned harness's record that is queued
+// before serve starts joins its parent, however early it is sent. The
+// collector's own identity request lets the queue go, while the policy
+// refresher does not know the installation yet.
+func TestServeJoinsQueuedSpawnedRecords(t *testing.T) {
+	const otherInstallation = "018f1c22-3a4b-4c6d-8e9f-0a1b2c3d4e60"
+	for _, tc := range []struct {
+		name, parentInstallation string
+		stopAtOnce, joined       bool
+	}{
+		{"running", heartbeatSpawnedInstallation, false, true},
+		{"stopped at once", heartbeatSpawnedInstallation, true, true},
+		{"running, parent on another installation", otherInstallation, false, false},
+		{"stopped at once, parent on another installation", otherInstallation, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog, _ := newTraceCatalog(t)
+			catalog.installationID = heartbeatSpawnedInstallation
+			catalog.contractFeatures = append(catalog.contractFeatures, keiruntime.FeatureSpawnedRunsV1)
+			var answer atomic.Bool
+			asked := make(chan struct{}, 9)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/runtime/whoami" && !answer.Load() {
+					asked <- struct{}{}
+					<-r.Context().Done()
+					return
+				}
+				catalog.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			dir, parent := t.TempDir(), uuid.Must(uuid.NewV7()).String()
+			t.Setenv("KEI_PARENT_INSTALLATION_ID", tc.parentInstallation)
+			t.Setenv("KEI_PARENT_TRACE_SESSION_ID", parent)
+			t.Setenv("KEI_PARENT_AGENT_RUN_ID", uuid.Must(uuid.NewV7()).String())
+			claudeHook(t, dir, claudeRootPre)
+			sent := func() []map[string]json.RawMessage { return catalog.records("tool_use_id", "tu-root") }
+
+			if tc.stopAtOnce {
+				run := startServe(t, supervisedServeConfig(server.URL, dir))
+				receive(t, "the first identity request", asked)
+				receive(t, "the second identity request", asked)
+				answer.Store(true) // only for the final flush: the stop ends these two
+				run.cancel()
+				run.exit(t)
+			} else {
+				store, err := policybundle.OpenStore(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle := bytes.ReplaceAll(releaseServeBundle(t), []byte("inst-fixture-0001"), []byte(heartbeatSpawnedInstallation))
+				if _, err := store.Activate(bundle, heartbeatSpawnedInstallation, "org-fixture-0001", "ws-fixture-0001", time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+				unlock := holdRefresherAtStart(t, dir)
+				answer.Store(true)
+				run := startServe(t, supervisedServeConfig(server.URL, dir))
+				eventually(t, "the queued record", func() bool { return len(sent()) > 0 })
+				unlock()
+				run.cancel()
+				run.exit(t)
+			}
+
+			recs := sent()
+			if len(recs) == 0 {
+				t.Fatal("the queued record was not sent")
+			}
+			for _, rec := range recs {
+				if got := traceOf(t, rec).TraceSessionID; (got == parent) != tc.joined {
+					t.Errorf("trace_session_id = %s, parent session %s, want joined: %v", got, parent, tc.joined)
+				}
+			}
+		})
+	}
+}
+
+// holdRefresherAtStart keeps the policy refresher from reading the stored
+// identity until unlock: serve reports the trimmed session map before it starts
+// its workers, and the policy store is locked there.
+func holdRefresherAtStart(t *testing.T, dir string) (unlock func()) {
+	t.Helper()
+	old := `{"version":1,"sessions":[{"trace_session_id":"0197f7a0-0000-7000-8000-000000000002","kind":"claude","harness_session_id":"old","source":"harness","last_used":"2020-01-01T00:00:00Z"}]}`
+	if err := os.WriteFile(filepath.Join(dir, sessionid.FileName), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "policy", "state.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	before := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(before) })
+	slog.SetDefault(slog.New(afterLog{slog.NewTextHandler(io.Discard, nil), "runtime_session_map_trimmed", func() {
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+			t.Error(err)
+		}
+	}}))
+	return func() { _ = lock.Close() }
 }
 
 func receive[T any](t *testing.T, what string, ch <-chan T) T {
