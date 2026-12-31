@@ -76,6 +76,24 @@ type gatedAuthority struct {
 	err     error
 }
 
+type observedContext struct {
+	context.Context
+	doneCalled chan struct{}
+	once       sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.doneCalled) })
+	return c.Context.Done()
+}
+
+func startObservedCheck(s *Session, ctx context.Context) (<-chan struct{}, <-chan error) {
+	observed := &observedContext{Context: ctx, doneCalled: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- s.Check(observed) }()
+	return observed.doneCalled, result
+}
+
 func (a gatedAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
 	a.entered <- struct{}{}
 	<-a.release
@@ -360,6 +378,120 @@ func TestStatusRefreshArrivingAfterRequestLeaseCapRetiresSession(t *testing.T) {
 	}
 	if err := s.Check(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("session after late refresh = %v, want ErrClosed", err)
+	}
+}
+
+func TestRetireZeroValueSessionIsSafeAndIdempotent(t *testing.T) {
+	s := &Session{}
+	s.Retire()
+	s.Retire()
+	if _, err := s.VerifiedProvenance(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zero-value session after retirement = %v, want ErrClosed", err)
+	}
+}
+
+func TestCheckWaiterCancellationDoesNotCancelStalledRefresh(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(MaxStatusLease)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: now.Add(MaxStatusLease)},
+	}
+	refreshResult := make(chan error, 1)
+	go func() { refreshResult <- s.Check(context.Background()) }()
+	<-entered
+
+	const waiterCount = 2
+	cancels := make([]context.CancelFunc, waiterCount)
+	waiters := make([]<-chan error, waiterCount)
+	for i := range waiters {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		enteredWait, result := startObservedCheck(s, ctx)
+		waiters[i] = result
+		<-enteredWait // Each waiter reached the refresh wait select.
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, waiterResult := range waiters {
+		select {
+		case err := <-waiterResult:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiting Check = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("canceled waiter remained blocked behind stalled authority")
+		}
+	}
+	select {
+	case err := <-refreshResult:
+		t.Fatalf("waiter cancellation canceled the owner's refresh: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-refreshResult; err != nil {
+		t.Fatalf("owner refresh after release: %v", err)
+	}
+}
+
+func TestRetireWakesCheckWaiterBehindStalledRefresh(t *testing.T) {
+	manager, _, _, _, now := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(MaxStatusLease)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	manager.opts.Authority = gatedAuthority{
+		entered: entered,
+		release: release,
+		result:  StatusResult{Active: true, ValidUntil: now.Add(MaxStatusLease)},
+	}
+	refreshResult := make(chan error, 1)
+	go func() { refreshResult <- s.Check(context.Background()) }()
+	<-entered
+
+	const waiterCount = 2
+	waiters := make([]<-chan error, waiterCount)
+	for i := range waiters {
+		enteredWait, result := startObservedCheck(s, context.Background())
+		waiters[i] = result
+		<-enteredWait // Each waiter reached the refresh wait select.
+	}
+	s.Retire()
+	for _, waiterResult := range waiters {
+		select {
+		case err := <-waiterResult:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("waiting Check after retirement = %v, want ErrClosed", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("retirement did not wake waiting Check")
+		}
+	}
+	close(release)
+	if err := <-refreshResult; !errors.Is(err, ErrClosed) {
+		t.Fatalf("owner refresh after retirement = %v, want ErrClosed", err)
+	}
+}
+
+func TestCheckRejectsCanceledContextWithCachedLease(t *testing.T) {
+	manager, _, _, _, _ := setup(t)
+	s, err := manager.Open(context.Background(), []byte("opaque"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Check with valid cached lease and canceled context = %v, want context.Canceled", err)
 	}
 }
 
