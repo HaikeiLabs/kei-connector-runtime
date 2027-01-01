@@ -36,8 +36,8 @@ func TestExplicitHarnessSpawnUsesTokenlessRuntimeProcessSpanProtocol(t *testing.
 		if got := r.Header.Get("Authorization"); got != "" {
 			t.Errorf("request included runtime authorization header")
 		}
-		if got := r.Header.Get("X-Kei-Session"); got != "named-session" {
-			t.Errorf("X-Kei-Session = %q, want named-session", got)
+		if got := r.Header.Get("X-Kei-Session"); got != "" {
+			t.Errorf("X-Kei-Session = %q, want default session (no header)", got)
 		}
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -76,7 +76,7 @@ func TestExplicitHarnessSpawnUsesTokenlessRuntimeProcessSpanProtocol(t *testing.
 		}
 	}()
 	var out, stderr bytes.Buffer
-	code := Run([]string{"--harness", "codex", "--", "/bin/sh", "-c", "exit 7"}, &out, &stderr, Config{SocketPath: socket, SessionID: "named-session"})
+	code := Run([]string{"--harness", "codex", "--", "/bin/sh", "-c", "exit 7"}, &out, &stderr, Config{SocketPath: socket})
 	if code != 7 || !strings.Contains(endBody, `"exit_class":"nonzero"`) || strings.Contains(endBody, "argv") {
 		t.Fatalf("code=%d end=%s stderr=%q", code, endBody, stderr.String())
 	}
