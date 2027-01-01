@@ -18,8 +18,9 @@ span ID. The same local-only boundary applies to handle consume and process-span
 start/end routes. These routes are not served tokenlessly over TCP.
 
 The handle is bound to the active pair and the local `X-Kei-Session`, expires
-after 15 seconds, and is consumed atomically. The session header selects the
-local session scope; it is not authentication. `spawn` passes a newly minted
+after 15 seconds, and is consumed atomically. An absent session header selects
+the default (empty-ID) session; a named header selects that session. Either
+value scopes the handle but is not authentication. `spawn` passes a newly minted
 one-use handle to its child in `KEI_PROXY_PROCESS_SPAWN_HANDLE`; root run-key
 variables and any prior handle are removed from the child environment. A nested
 spawn consumes that handle and receives a fresh one only after re-resolving

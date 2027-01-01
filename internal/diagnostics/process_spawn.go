@@ -46,7 +46,7 @@ func NewProcessSpawnHandles() *ProcessSpawnHandles {
 }
 
 func (h *ProcessSpawnHandles) Mint(parent ProcessParentRef, session string) (string, bool) {
-	if h == nil || parent.TraceSessionID == "" || parent.AgentRunID == "" || parent.TraceID == "" || parent.SpanID == "" || session == "" {
+	if h == nil || parent.TraceSessionID == "" || parent.AgentRunID == "" || parent.TraceID == "" || parent.SpanID == "" {
 		return "", false
 	}
 	var raw [32]byte
@@ -67,7 +67,7 @@ func (h *ProcessSpawnHandles) Mint(parent ProcessParentRef, session string) (str
 // Consume atomically removes the handle before returning its reference. Any
 // scope mismatch burns the handle, so it cannot be retried in another session.
 func (h *ProcessSpawnHandles) Consume(token, session string) (ProcessParentRef, bool) {
-	if h == nil || token == "" || session == "" {
+	if h == nil || token == "" {
 		return ProcessParentRef{}, false
 	}
 	h.mu.Lock()

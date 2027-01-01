@@ -24,6 +24,18 @@ func (r *activeProcessParent) RecordPiRunLifecycle(event diagnostics.PiRunEvent)
 func (r *activeProcessParent) ResolveProcessParent(sessionID, runID string) (diagnostics.ProcessParentRef, bool) {
 	return r.parent, r.active && sessionID == r.parent.TraceSessionID && runID == r.parent.AgentRunID
 }
+func (r *activeProcessParent) StartProcessSpan(parent diagnostics.ProcessParentRef, _ string) (diagnostics.ProcessParentRef, bool) {
+	if !r.active || parent != r.parent {
+		return diagnostics.ProcessParentRef{}, false
+	}
+	child := parent
+	child.AgentRunID = "child-run"
+	child.SpanID = "child-span"
+	return child, true
+}
+func (r *activeProcessParent) EndProcessSpan(runID, exitClass string) bool {
+	return runID == "child-run" && exitClass == "normal"
+}
 
 func processSpawnSocketRig(parent diagnostics.ProcessParentRef) (*LocalPDP, *activeProcessParent, http.Handler) {
 	resolver := &activeProcessParent{parent: parent, active: true}
@@ -34,9 +46,15 @@ func processSpawnSocketRig(parent diagnostics.ProcessParentRef) (*LocalPDP, *act
 }
 
 func processSpawnRequest(h http.Handler, path, body string) *httptest.ResponseRecorder {
+	return processSpawnRequestForSession(h, path, body, "local-session")
+}
+
+func processSpawnRequestForSession(h http.Handler, path, body, sessionID string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Kei-Session", "local-session")
+	if sessionID != "" {
+		req.Header.Set("X-Kei-Session", sessionID)
+	}
 	response := httptest.NewRecorder()
 	h.ServeHTTP(response, req)
 	return response
@@ -127,6 +145,31 @@ func TestProcessSpawnEndpointsAreTokenlessOnlyOnOwnerSocket(t *testing.T) {
 		if response := processSpawnRequest(tcpHandler, request.path, request.body); response.Code != http.StatusNotFound {
 			t.Errorf("non-owner route %s status=%d, want route unavailable (404)", request.path, response.Code)
 		}
+	}
+}
+
+func TestProcessSpawnEndpointsSupportTokenlessDefaultSession(t *testing.T) {
+	parent := diagnostics.ProcessParentRef{TraceSessionID: "trace-session", AgentRunID: "run-a", TraceID: "runtime-trace", SpanID: "runtime-span"}
+	l, _, ownerSocket := processSpawnSocketRig(parent)
+	l.identity.Store(&Identity{FirstPartyDiagnosticsEnabled: true, DiagnosticsPolicyFetchedAt: time.Now().UTC()})
+
+	mintBody := `{"schema":"kei.process-spawn-context/v1","trace_session_id":"trace-session","agent_run_id":"run-a"}`
+	minted := processSpawnRequestForSession(ownerSocket, diagnostics.ProcessSpawnMintPath, mintBody, "")
+	if minted.Code != http.StatusOK {
+		t.Fatalf("default-session mint status=%d body=%q", minted.Code, minted.Body.String())
+	}
+	handle := processSpawnHandle(t, minted)
+	startBody := `{"schema":"kei.process-spawn-context/v1","handle":"` + handle + `","harness":"codex"}`
+	started := processSpawnRequestForSession(ownerSocket, diagnostics.ProcessSpanStartPath, startBody, "")
+	if started.Code != http.StatusOK || !strings.Contains(started.Body.String(), `"agent_run_id":"child-run"`) {
+		t.Fatalf("default-session start status=%d body=%q", started.Code, started.Body.String())
+	}
+	endBody := `{"schema":"kei.process-spawn-context/v1","agent_run_id":"child-run","exit_class":"normal"}`
+	if ended := processSpawnRequestForSession(ownerSocket, diagnostics.ProcessSpanEndPath, endBody, ""); ended.Code != http.StatusNoContent {
+		t.Fatalf("default-session end status=%d body=%q", ended.Code, ended.Body.String())
+	}
+	if replay := processSpawnRequestForSession(ownerSocket, diagnostics.ProcessSpawnConsumePath, `{"schema":"kei.process-spawn-context/v1","handle":"`+handle+`"}`, ""); replay.Code != http.StatusConflict {
+		t.Fatalf("default-session replay status=%d", replay.Code)
 	}
 }
 

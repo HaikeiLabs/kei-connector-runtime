@@ -100,3 +100,29 @@ func TestProcessSpawnHandleConsumeIsAtomic(t *testing.T) {
 		t.Fatalf("accepted consumes = %d, want 1", accepted)
 	}
 }
+
+func TestProcessSpawnHandlesBindDefaultSession(t *testing.T) {
+	h := NewProcessSpawnHandles()
+	parent := ProcessParentRef{TraceSessionID: "trace-session", AgentRunID: "run-a", TraceID: "trace-id", SpanID: "span-a"}
+	token, ok := h.Mint(parent, "")
+	if !ok {
+		t.Fatal("mint default-session handle")
+	}
+	if _, ok := h.Consume(token, "session-a"); ok {
+		t.Fatal("accepted default-session handle from named session")
+	}
+	if _, ok := h.Consume(token, ""); ok {
+		t.Fatal("mismatched-session handle was not burned")
+	}
+
+	token, ok = h.Mint(parent, "")
+	if !ok {
+		t.Fatal("mint second default-session handle")
+	}
+	if got, ok := h.Consume(token, ""); !ok || got != parent {
+		t.Fatalf("consume default-session handle = %+v, %v", got, ok)
+	}
+	if _, ok := h.Consume(token, ""); ok {
+		t.Fatal("accepted replayed default-session handle")
+	}
+}
