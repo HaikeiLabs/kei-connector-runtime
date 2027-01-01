@@ -26,7 +26,7 @@ const (
 	AgentRunEnv     = "KEI_PROXY_AGENT_RUN_ID"
 )
 
-type Config struct{ SocketPath, RuntimeToken, SessionID string }
+type Config struct{ SocketPath, SessionID string }
 type request struct {
 	Schema         string `json:"schema"`
 	TraceSessionID string `json:"trace_session_id,omitempty"`
@@ -130,7 +130,7 @@ func runChildClassified(ctx context.Context, argv, childEnv []string, stdout, st
 }
 
 func call(cfg Config, path string, body request) *response {
-	if cfg.SocketPath == "" || cfg.RuntimeToken == "" {
+	if cfg.SocketPath == "" {
 		return nil
 	}
 	encoded, err := json.Marshal(body)
@@ -144,7 +144,6 @@ func call(cfg Config, path string, body request) *response {
 		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.RuntimeToken)
 	session.SetHeader(req, cfg.SessionID)
 	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", cfg.SocketPath)

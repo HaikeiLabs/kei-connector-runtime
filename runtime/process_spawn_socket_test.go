@@ -29,7 +29,7 @@ func processSpawnSocketRig(parent diagnostics.ProcessParentRef) (*LocalPDP, *act
 	resolver := &activeProcessParent{parent: parent, active: true}
 	l := NewLocalPDP(nil, nil)
 	l.SetPiRunLifecycleRecorder(resolver)
-	h := l.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return true })
+	h := l.NewSocketHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
 	return l, resolver, h
 }
 
@@ -100,6 +100,32 @@ func TestPiRunLifecycleInvalidOrMismatchedHandleStaysUnlinked(t *testing.T) {
 	for i, event := range resolver.events {
 		if event.Parent != nil || event.ProcessSpawnHandle != "" {
 			t.Errorf("event %d retained invalid correlation material: %+v", i, event)
+		}
+	}
+}
+
+func TestProcessSpawnEndpointsAreTokenlessOnlyOnOwnerSocket(t *testing.T) {
+	parent := diagnostics.ProcessParentRef{TraceSessionID: "trace-session", AgentRunID: "run-a", TraceID: "runtime-trace", SpanID: "runtime-span"}
+	l, _, ownerSocket := processSpawnSocketRig(parent)
+	requests := []struct {
+		path string
+		body string
+	}{
+		{diagnostics.ProcessSpawnMintPath, `{"schema":"kei.process-spawn-context/v1","trace_session_id":"trace-session","agent_run_id":"run-a"}`},
+		{diagnostics.ProcessSpawnConsumePath, `{"schema":"kei.process-spawn-context/v1","handle":"invalid"}`},
+		{diagnostics.ProcessSpanStartPath, `{"schema":"kei.process-spawn-context/v1","handle":"invalid","harness":"codex"}`},
+		{diagnostics.ProcessSpanEndPath, `{"schema":"kei.process-spawn-context/v1","agent_run_id":"invalid","exit_class":"normal"}`},
+	}
+	for _, request := range requests {
+		if response := processSpawnRequest(ownerSocket, request.path, request.body); response.Code == http.StatusUnauthorized {
+			t.Errorf("owner-only Unix socket route %s required a bearer token", request.path)
+		}
+	}
+
+	tcpHandler := l.NewHandler(http.NotFoundHandler(), func() error { return nil }, func(*http.Request) bool { return false })
+	for _, request := range requests {
+		if response := processSpawnRequest(tcpHandler, request.path, request.body); response.Code != http.StatusNotFound {
+			t.Errorf("non-owner route %s status=%d, want route unavailable (404)", request.path, response.Code)
 		}
 	}
 }

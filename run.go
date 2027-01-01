@@ -97,8 +97,7 @@ func Main(buildVersion string, args []string) int {
 	} else if args[0] == "run" {
 		code = runProxyRun(args[1:])
 	} else if args[0] == "spawn" {
-		cfg := configFromEnv()
-		code = processspawn.Run(args[1:], os.Stdout, os.Stderr, processspawn.Config{SocketPath: runtimeSocketPathFromEnv(), RuntimeToken: cfg.RuntimeToken, SessionID: session.IDFromEnv()})
+		code = processspawn.Run(args[1:], os.Stdout, os.Stderr, processspawn.Config{SocketPath: runtimeSocketPathFromEnv(), SessionID: session.IDFromEnv()})
 	} else if args[0] == "identity" {
 		code = keiruntime.RunIdentity(args[1:], os.Stdout, os.Stderr, configFromEnv(), NewRuntimeClient)
 	} else if args[0] == "runtime" {
