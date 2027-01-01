@@ -65,8 +65,13 @@ type StatusResult struct {
 	ValidUntil time.Time // authoritative freshness deadline, not a revocation SLA
 }
 
+// Authority must bind every status request to the independently authenticated
+// receiver and the one session secret used for initial activation. Implementors
+// must not retain or log sessionSecret, and must clear their parameter copy
+// after the request. The secret is a bearer value and must
+// travel only through the authenticated protected runtime-to-issuer channel.
 type Authority interface {
-	ReceiverStatus(context.Context, Claims) (StatusResult, error)
+	ReceiverStatus(context.Context, Claims, [32]byte) (StatusResult, error)
 }
 
 // LocalPolicy performs an independent receiver-local decision for each action;
@@ -159,8 +164,10 @@ func (m *Manager) Open(ctx context.Context, proof []byte) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	statusSecret := activationSecret
 	statusRequestedAt := m.opts.Now()
-	status, err := m.opts.Authority.ReceiverStatus(ctx, claims)
+	status, err := m.opts.Authority.ReceiverStatus(ctx, claims, statusSecret)
+	clearBytes(statusSecret[:])
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -251,9 +258,11 @@ func (s *Session) Check(ctx context.Context) error {
 	checkDone := make(chan struct{})
 	s.checkDone = checkDone
 	claims := s.claims
+	statusSecret := s.activationSecret
 	s.mu.Unlock()
+	defer clearBytes(statusSecret[:])
 	statusRequestedAt := s.manager.opts.Now()
-	status, err := s.manager.opts.Authority.ReceiverStatus(ctx, claims)
+	status, err := s.manager.opts.Authority.ReceiverStatus(ctx, claims, statusSecret)
 	now = s.manager.opts.Now()
 	s.mu.Lock()
 	s.checking = false

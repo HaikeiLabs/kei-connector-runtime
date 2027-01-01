@@ -57,17 +57,19 @@ func (a *testActivation) ClaimReceiver(_ context.Context, _ Claims, digest [sha2
 }
 
 type testAuthority struct {
-	mu     sync.Mutex
-	result StatusResult
-	err    error
-	calls  int
-	cancel context.CancelFunc
+	mu      sync.Mutex
+	result  StatusResult
+	err     error
+	calls   int
+	cancel  context.CancelFunc
+	secrets [][]byte
 }
 
-func (a *testAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
+func (a *testAuthority) ReceiverStatus(_ context.Context, _ Claims, secret [sha256.Size]byte) (StatusResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
+	a.secrets = append(a.secrets, append([]byte(nil), secret[:]...))
 	if a.cancel != nil {
 		a.cancel()
 	}
@@ -99,7 +101,7 @@ func startObservedCheck(s *Session, ctx context.Context) (<-chan struct{}, <-cha
 	return observed.doneCalled, result
 }
 
-func (a gatedAuthority) ReceiverStatus(context.Context, Claims) (StatusResult, error) {
+func (a gatedAuthority) ReceiverStatus(context.Context, Claims, [sha256.Size]byte) (StatusResult, error) {
 	a.entered <- struct{}{}
 	<-a.release
 	return a.result, a.err
@@ -159,7 +161,7 @@ func TestOpenIsDefaultOffAndMissingTrustInterfacesDeny(t *testing.T) {
 }
 
 func TestOpenGeneratesPerSessionSecretAndClaimsOnlyItsDigest(t *testing.T) {
-	manager, activation, _, _, _ := setup(t)
+	manager, activation, authority, _, now := setup(t)
 	secret := bytes.Repeat([]byte{0x5a}, 32)
 	manager.opts.random = bytes.NewReader(secret)
 
@@ -172,6 +174,16 @@ func TestOpenGeneratesPerSessionSecretAndClaimsOnlyItsDigest(t *testing.T) {
 	}
 	if len(activation.digests) != 1 || activation.digests[0] != sha256.Sum256(secret) {
 		t.Fatal("activation did not receive the SHA-256 digest of the generated secret")
+	}
+	if len(authority.secrets) != 1 || !bytes.Equal(authority.secrets[0], secret) {
+		t.Fatal("initial status did not receive the session secret")
+	}
+	*now = now.Add(MaxStatusLease)
+	if err := s.Check(context.Background()); err != nil {
+		t.Fatalf("status refresh: %v", err)
+	}
+	if len(authority.secrets) != 2 || !bytes.Equal(authority.secrets[1], secret) {
+		t.Fatal("status refresh did not receive the same session secret")
 	}
 	serialized, err := json.Marshal(s)
 	if err != nil {
