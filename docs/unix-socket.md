@@ -31,9 +31,15 @@ accepts tokenless `POST /v1/diagnostics/tool-outcome` as a separate local,
 content-free hook relay; it validates a bounded event, requires fresh cached
 admin eligibility, and best-effort forwards through the daemon's fixed
 first-party exporter. The route is never served on TCP, does not use the
-owner-session setting, and never changes audit or authorization. The subject is
-rebound on bundle refresh and its session is ended if the subject disappears
-or changes. If the current v2 bundle
+owner-session setting, and never changes audit or authorization. The owner-only
+Unix socket also accepts tokenless process-context routes:
+`POST /v1/process-spawn:mint`, `POST /v1/process-spawn:consume`,
+`POST /v1/process-spans:start`, and `POST /v1/process-spans:end`. These carry
+only run correlation, a one-use handle, the explicit harness tag, and bounded
+exit classification. The daemon validates active parents and first-party
+eligibility; these routes do not authorize tools, resolve credentials, or run
+on TCP. The subject is rebound on bundle refresh and its session is ended if
+the subject disappears or changes. If the current v2 bundle
 does not provide a usable subject, tokenless calls fail closed with
 `owner_subject_unavailable`. `PUT /v1/session` and `POST /v1/commands:run` stay
 token-only; token callers remain unchanged. The TCP listener never accepts
@@ -192,8 +198,8 @@ back. Inference **never** goes through kei-proxy, and the harness calls the
 provider directly. Governed tool authorization — the PEP — uses the local PDP on the
 socket (PRs #78, #79, #80 merged). `POST /v1/authorize` is the only authorization route that does not require a
 bearer token on the Unix socket; mode `0600` limits access to processes running
-as the proxy's OS user. The diagnostics event route is a separate tokenless,
-content-free local relay and never returns a policy decision. The tokenless
+as the proxy's OS user. The diagnostics and process-context routes are separate
+tokenless local relays and never return a policy decision. The tokenless
 `GET /v1/telemetry/status` reports only cached eligibility, local veto and
 credential-availability flags, and bounded receive/delivery counts and times
 since daemon startup. It returns no event fields, credentials, or raw errors,

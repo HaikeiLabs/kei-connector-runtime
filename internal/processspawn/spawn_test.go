@@ -16,7 +16,7 @@ import (
 	"github.com/HaikeiLabs/kei-connector-runtime/internal/diagnostics"
 )
 
-func TestExplicitHarnessSpawnUsesRuntimeProcessSpanProtocol(t *testing.T) {
+func TestExplicitHarnessSpawnUsesTokenlessRuntimeProcessSpanProtocol(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix sockets and /bin/sh")
 	}
@@ -33,6 +33,12 @@ func TestExplicitHarnessSpawnUsesRuntimeProcessSpanProtocol(t *testing.T) {
 	defer listener.Close()
 	var endBody string
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("request included runtime authorization header")
+		}
+		if got := r.Header.Get("X-Kei-Session"); got != "named-session" {
+			t.Errorf("X-Kei-Session = %q, want named-session", got)
+		}
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch r.URL.Path {
@@ -70,7 +76,7 @@ func TestExplicitHarnessSpawnUsesRuntimeProcessSpanProtocol(t *testing.T) {
 		}
 	}()
 	var out, stderr bytes.Buffer
-	code := Run([]string{"--harness", "codex", "--", "/bin/sh", "-c", "exit 7"}, &out, &stderr, Config{SocketPath: socket, RuntimeToken: "local-test-token", SessionID: "named-session"})
+	code := Run([]string{"--harness", "codex", "--", "/bin/sh", "-c", "exit 7"}, &out, &stderr, Config{SocketPath: socket, SessionID: "named-session"})
 	if code != 7 || !strings.Contains(endBody, `"exit_class":"nonzero"`) || strings.Contains(endBody, "argv") {
 		t.Fatalf("code=%d end=%s stderr=%q", code, endBody, stderr.String())
 	}
